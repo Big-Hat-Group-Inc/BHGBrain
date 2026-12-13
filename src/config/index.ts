@@ -211,6 +211,15 @@ const ConfigSchema = z.object({
       // activity before an unref'd sweep closes it; `max_sessions` is a hard
       // capacity enforced at session creation (oldest-idle eviction, or 503 if
       // none is safely evictable); `sweep_interval_ms` paces that sweep.
+      //
+      // fix-streaming-session-idle-eviction (BIG-1261): "activity" is a
+      // request or an open standalone event stream (`GET /mcp`). A session is
+      // never swept while its stream is open, and `idle_timeout_ms` runs from
+      // the later of its last request and its last stream close.
+      // `sweep_interval_ms` has a second use as the quiet period for capacity
+      // eviction: at `max_sessions` the session evicted is the
+      // least-recently-active one with no open stream and no activity for at
+      // least `sweep_interval_ms`, else the least-recently-active one overall.
       mcp_session: z.object({
         idle_timeout_ms: z.number().int().positive().default(30 * 60_000),
         max_sessions: z.number().int().positive().default(1000),
