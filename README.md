@@ -383,12 +383,16 @@ The file is created automatically on first run with all defaults applied. Edit i
       // Bounds the in-memory MCP HTTP session registry (see "MCP Session
       // Lifecycle" under Health & Metrics).
       "mcp_session": {
-        // A session with no request this long is closed automatically.
+        // A session with no request and no open event stream (GET /mcp)
+        // for this long is closed automatically.
         "idle_timeout_ms": 1800000,
         // Hard cap on resident sessions; a new session at capacity evicts
-        // the least-recently-active one to make room.
+        // one to make room: a quiet session with no open event stream if
+        // there is one, otherwise the least-recently-active one.
         "max_sessions": 1000,
-        // How often the independent idle-session sweep runs.
+        // How often the independent idle-session sweep runs. Also how long
+        // a session with no open event stream must have been inactive
+        // before capacity eviction picks it first.
         "sweep_interval_ms": 60000
       }
     },
@@ -849,9 +853,10 @@ The server listens at `http://127.0.0.1:3721` by default. Available HTTP endpoin
 Every `/mcp` session is a fresh, in-memory MCP server sharing the same underlying
 storage as every other session and the REST endpoints — restarting the process drops
 all sessions, and spec-conformant clients re-initialize automatically. A session idle
-longer than `transport.http.mcp_session.idle_timeout_ms` is closed automatically; see
-[Health & Metrics](#health--metrics) for the full session-lifecycle and endpoint-split
-details.
+longer than `transport.http.mcp_session.idle_timeout_ms` is closed automatically. A
+session whose client still holds its event stream (`GET /mcp`) open is not idle, however
+long ago its last request was. See [Health & Metrics](#health--metrics) for the full
+session-lifecycle and endpoint-split details.
 
 Health check examples:
 
@@ -2669,13 +2674,23 @@ process. `transport.http.mcp_session` bounds that registry so an HTTP MCP client
 disconnects without ever sending `DELETE /mcp` (the common case for an ordinary client
 crash or network drop) cannot leak sessions forever:
 
-- `idle_timeout_ms` (default 1,800,000 = 30 minutes) — a session with no request in this
-  long is closed by an independent, unref'd sweep (`sweep_interval_ms`, default 60000).
-  Any request through a session refreshes its activity, postponing expiry.
+- `idle_timeout_ms` (default 1,800,000 = 30 minutes) — a session with no request and no
+  open event stream (`GET /mcp`) for this long is closed by an independent, unref'd sweep
+  (`sweep_interval_ms`, default 60000). Any request through a session refreshes its
+  activity, postponing expiry. A session is never closed as idle while its client holds
+  the event stream open, and the interval restarts when that stream closes: a client that
+  drops without `DELETE /mcp` is evicted one full `idle_timeout_ms` after the disconnect.
+  A `GET /mcp` that is refused (for example `409` for a second stream on one session)
+  does not keep a session alive.
 - `max_sessions` (default 1000) — a hard cap on resident sessions. A new `initialize`
-  once at capacity evicts the single least-recently-active session to make room; if the
-  registry is somehow already empty and still "at capacity" (only possible with a
-  `max_sessions: 0` misconfiguration), the request fails closed with `503`.
+  once at capacity evicts a single session to make room: the least-recently-active
+  session that has no open event stream and has been inactive for at least
+  `sweep_interval_ms`, or, when no session meets both conditions, the
+  least-recently-active session overall. The cap therefore holds even when every session
+  is connected, and a client that has just made a request, or has initialized but not yet
+  opened its stream, is not evicted ahead of a quiet one. If the registry is somehow
+  already empty and still "at capacity" (only possible with a `max_sessions: 0`
+  misconfiguration), the request fails closed with `503`.
 - Reusing an id after either eviction path gets the same `404 Session not found`
   response as `DELETE /mcp` already produced — no separate error shape to handle.
 
@@ -2683,6 +2698,14 @@ Current and evicted session counts are published as the `bhgbrain_mcp_sessions_a
 gauge and `bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` counter (see
 [Metrics](#metrics)). `closeAll()` (process shutdown) stops the sweep timer and closes
 every live session's transport.
+
+The event stream's lifecycle is logged at `info`, each event carrying the `session_id`:
+`mcp_stream_requested` when a `GET /mcp` is handed to the session,
+`mcp_stream_closed` when an accepted stream ends for any reason, and
+`mcp_stream_refused` (with the response `status`) when the request did not become a
+stream. A refusal is never logged as a close. Together with
+`mcp_session_evicted` (`reason: "idle"` or `"capacity"`), these show whether a client
+that went away was noticed and when its session expired.
 
 ### Metrics
 

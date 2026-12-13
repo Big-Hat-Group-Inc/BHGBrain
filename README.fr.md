@@ -376,12 +376,18 @@ Le fichier est créé automatiquement au premier démarrage avec toutes les vale
       // Borne le registre en mémoire des sessions MCP HTTP (voir « Cycle de
       // vie des sessions MCP » sous Santé et métriques).
       "mcp_session": {
-        // Une session sans requête pendant cette durée est fermée automatiquement.
+        // Une session sans requête et sans flux d'événements ouvert (GET /mcp)
+        // pendant cette durée est fermée automatiquement.
         "idle_timeout_ms": 1800000,
         // Plafond strict de sessions résidentes ; une nouvelle session à
-        // capacité maximale évince la moins récemment active pour faire de la place.
+        // capacité maximale en évince une pour faire de la place : une
+        // session calme sans flux d'événements ouvert s'il y en a une, sinon
+        // la moins récemment active.
         "max_sessions": 1000,
         // Fréquence d'exécution du balayage indépendant des sessions inactives.
+        // C'est aussi la durée d'inactivité qu'une session sans flux
+        // d'événements ouvert doit avoir atteinte pour que l'éviction par
+        // capacité la choisisse en premier.
         "sweep_interval_ms": 60000
       },
       // Temps autorisé pour recevoir entièrement une requête ; ne borne pas les
@@ -855,7 +861,9 @@ Chaque session `/mcp` est un serveur MCP neuf, en mémoire, partageant le même 
 sous-jacent que toute autre session et les points de terminaison REST — redémarrer le
 processus supprime toutes les sessions, et les clients conformes à la spécification se
 réinitialisent automatiquement. Une session inactive plus longtemps que
-`transport.http.mcp_session.idle_timeout_ms` est fermée automatiquement ; voir
+`transport.http.mcp_session.idle_timeout_ms` est fermée automatiquement. Une session
+dont le client garde son flux d'événements (`GET /mcp`) ouvert n'est pas inactive,
+quelle que soit l'ancienneté de sa dernière requête. Voir
 [Santé et métriques](#santé-et-métriques) pour le détail complet du cycle de vie des
 sessions et de la répartition des points de terminaison.
 
@@ -2706,14 +2714,24 @@ d'un plantage client ou d'une coupure réseau ordinaire) ne puisse pas faire fui
 sessions indéfiniment :
 
 - `idle_timeout_ms` (1 800 000 par défaut, soit 30 minutes) — une session sans
-  requête pendant cette durée est fermée par un balayage indépendant et `unref`
-  (`sweep_interval_ms`, 60000 par défaut). Toute requête à travers une session
-  rafraîchit son activité, repoussant l'expiration.
+  requête et sans flux d'événements ouvert (`GET /mcp`) pendant cette durée est fermée
+  par un balayage indépendant et `unref` (`sweep_interval_ms`, 60000 par défaut).
+  Toute requête à travers une session rafraîchit son activité, repoussant
+  l'expiration. Une session n'est jamais fermée pour inactivité tant que son client
+  garde le flux d'événements ouvert, et l'intervalle repart quand ce flux se ferme :
+  un client qui disparaît sans `DELETE /mcp` est évincé un `idle_timeout_ms` complet
+  après la déconnexion. Un `GET /mcp` refusé (par exemple `409` pour un second flux
+  sur la même session) ne maintient pas une session en vie.
 - `max_sessions` (1000 par défaut) — un plafond strict sur les sessions résidentes.
-  Un nouvel `initialize` à capacité maximale évince la session la moins récemment
-  active pour faire de la place ; si le registre est déjà vide et pourtant « à
-  capacité » (seulement possible avec une mauvaise configuration `max_sessions: 0`),
-  la requête échoue de manière fermée avec `503`.
+  Un nouvel `initialize` à capacité maximale évince une seule session pour faire de la
+  place : la session la moins récemment active qui n'a pas de flux d'événements ouvert
+  et qui est inactive depuis au moins `sweep_interval_ms`, ou, quand aucune session ne
+  remplit ces deux conditions, la session la moins récemment active de toutes. Le
+  plafond tient donc même quand toutes les sessions sont connectées, et un client qui
+  vient de faire une requête, ou qui est initialisé mais n'a pas encore ouvert son
+  flux, n'est pas évincé avant une session calme. Si le registre est déjà vide et
+  pourtant « à capacité » (seulement possible avec une mauvaise configuration
+  `max_sessions: 0`), la requête échoue de manière fermée avec `503`.
 - Réutiliser un identifiant après l'une ou l'autre voie d'éviction obtient la même
   réponse `404 Session not found` que produisait déjà `DELETE /mcp` — pas de forme
   d'erreur distincte à gérer.
@@ -2723,6 +2741,14 @@ Les décomptes de sessions actuelles et évincées sont publiés sous forme de j
 `bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` (voir
 [Métriques](#métriques)). `closeAll()` (arrêt du processus) arrête le minuteur de
 balayage et ferme le transport de chaque session vivante.
+
+Le cycle de vie du flux d'événements est journalisé au niveau `info`, chaque événement
+portant le `session_id` : `mcp_stream_requested` quand un `GET /mcp` est transmis à la
+session, `mcp_stream_closed` quand un flux accepté se termine pour quelque raison que
+ce soit, et `mcp_stream_refused` (avec le `status` de la réponse) quand la requête
+n'est pas devenue un flux. Un refus n'est jamais journalisé comme une fermeture. Avec
+`mcp_session_evicted` (`reason: "idle"` ou `"capacity"`), ces événements montrent si
+un client disparu a été détecté et quand sa session a expiré.
 
 ### Métriques
 

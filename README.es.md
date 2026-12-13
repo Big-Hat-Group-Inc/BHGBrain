@@ -381,12 +381,18 @@ El archivo se crea automáticamente en el primer arranque con todos los valores 
       // Acota el registro en memoria de sesiones MCP HTTP (ver "Ciclo de Vida
       // de las Sesiones MCP" bajo Salud y Métricas).
       "mcp_session": {
-        // Una sesión sin solicitudes durante este tiempo se cierra automáticamente.
+        // Una sesión sin solicitudes y sin flujo de eventos abierto (GET /mcp)
+        // durante este tiempo se cierra automáticamente.
         "idle_timeout_ms": 1800000,
         // Tope máximo de sesiones residentes; una nueva sesión al llegar a la
-        // capacidad desaloja la menos recientemente activa para hacer espacio.
+        // capacidad desaloja una para hacer espacio: una sesión tranquila sin
+        // flujo de eventos abierto si la hay; si no, la menos recientemente
+        // activa.
         "max_sessions": 1000,
-        // Con qué frecuencia se ejecuta el barrido independiente de sesiones inactivas.
+        // Con qué frecuencia se ejecuta el barrido independiente de sesiones
+        // inactivas. También es el tiempo que una sesión sin flujo de eventos
+        // abierto debe llevar inactiva para que el desalojo por capacidad la
+        // elija primero.
         "sweep_interval_ms": 60000
       }
     },
@@ -853,7 +859,9 @@ Cada sesión `/mcp` es un servidor MCP nuevo, en memoria, que comparte el mismo
 almacenamiento subyacente que cualquier otra sesión y los endpoints REST — reiniciar el
 proceso elimina todas las sesiones, y los clientes conformes con la especificación se
 reinicializan automáticamente. Una sesión inactiva más tiempo que
-`transport.http.mcp_session.idle_timeout_ms` se cierra automáticamente; ver
+`transport.http.mcp_session.idle_timeout_ms` se cierra automáticamente. Una sesión cuyo
+cliente mantiene abierto su flujo de eventos (`GET /mcp`) no está inactiva, por mucho
+tiempo que haya pasado desde su última solicitud. Ver
 [Salud y Métricas](#salud-y-métricas) para el ciclo de vida completo de las sesiones y
 el desglose de endpoints.
 
@@ -2692,14 +2700,24 @@ MCP HTTP que se desconecta sin enviar nunca `DELETE /mcp` (el caso común ante u
 caída del cliente o corte de red ordinarios) no pueda filtrar sesiones para siempre:
 
 - `idle_timeout_ms` (por defecto 1.800.000 = 30 minutos) — una sesión sin solicitudes
-  durante este tiempo se cierra mediante un barrido independiente y `unref`
-  (`sweep_interval_ms`, por defecto 60000). Cualquier solicitud a través de una sesión
-  refresca su actividad, posponiendo la expiración.
+  y sin flujo de eventos abierto (`GET /mcp`) durante este tiempo se cierra mediante un
+  barrido independiente y `unref` (`sweep_interval_ms`, por defecto 60000). Cualquier
+  solicitud a través de una sesión refresca su actividad, posponiendo la expiración.
+  Una sesión nunca se cierra por inactividad mientras su cliente mantiene abierto el
+  flujo de eventos, y el intervalo se reinicia cuando ese flujo se cierra: un cliente
+  que desaparece sin `DELETE /mcp` es desalojado un `idle_timeout_ms` completo después
+  de la desconexión. Un `GET /mcp` rechazado (por ejemplo `409` por un segundo flujo en
+  la misma sesión) no mantiene viva una sesión.
 - `max_sessions` (por defecto 1000) — un tope máximo de sesiones residentes. Un nuevo
-  `initialize` al llegar a la capacidad desaloja la sesión menos recientemente activa
-  para hacer espacio; si el registro ya está vacío y aun así "en capacidad" (solo
-  posible con una mala configuración `max_sessions: 0`), la solicitud falla de forma
-  cerrada con `503`.
+  `initialize` al llegar a la capacidad desaloja una sola sesión para hacer espacio: la
+  sesión menos recientemente activa que no tiene flujo de eventos abierto y lleva
+  inactiva al menos `sweep_interval_ms`, o, cuando ninguna sesión cumple ambas
+  condiciones, la sesión menos recientemente activa en general. Así el tope se mantiene
+  aunque todas las sesiones estén conectadas, y un cliente que acaba de hacer una
+  solicitud, o que se ha inicializado pero aún no ha abierto su flujo, no es desalojado
+  antes que una sesión tranquila. Si el registro ya está vacío y aun así "en capacidad"
+  (solo posible con una mala configuración `max_sessions: 0`), la solicitud falla de
+  forma cerrada con `503`.
 - Reutilizar un id tras cualquiera de las dos vías de desalojo obtiene la misma
   respuesta `404 Session not found` que ya producía `DELETE /mcp` — no hay una forma
   de error separada que manejar.
@@ -2709,6 +2727,14 @@ Los conteos de sesiones actuales y desalojadas se publican como el gauge
 `bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` (ver
 [Métricas](#métricas)). `closeAll()` (apagado del proceso) detiene el temporizador de
 barrido y cierra el transporte de cada sesión activa.
+
+El ciclo de vida del flujo de eventos se registra en nivel `info`, y cada evento lleva
+el `session_id`: `mcp_stream_requested` cuando un `GET /mcp` se entrega a la sesión,
+`mcp_stream_closed` cuando un flujo aceptado termina por cualquier motivo, y
+`mcp_stream_refused` (con el `status` de la respuesta) cuando la solicitud no llegó a
+ser un flujo. Un rechazo nunca se registra como un cierre. Junto con
+`mcp_session_evicted` (`reason: "idle"` o `"capacity"`), estos eventos muestran si se
+detectó a un cliente que desapareció y cuándo expiró su sesión.
 
 ### Métricas
 

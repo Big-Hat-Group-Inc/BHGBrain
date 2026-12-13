@@ -378,13 +378,17 @@ Die Datei wird beim ersten Start automatisch mit allen Standardwerten erstellt. 
       // Begrenzt die In-Memory-MCP-HTTP-Sitzungsregistry (siehe
       // "MCP-Sitzungslebenszyklus" unter Gesundheitszustand & Metriken).
       "mcp_session": {
-        // Eine Sitzung ohne Anfrage über diese Dauer wird automatisch geschlossen.
+        // Eine Sitzung ohne Anfrage und ohne offenen Event-Stream (GET /mcp)
+        // über diese Dauer wird automatisch geschlossen.
         "idle_timeout_ms": 1800000,
         // Harte Obergrenze für residente Sitzungen; eine neue Sitzung bei
-        // erreichter Kapazität verdrängt die am längsten inaktive, um Platz
-        // zu schaffen.
+        // erreichter Kapazität verdrängt eine, um Platz zu schaffen: eine
+        // ruhige Sitzung ohne offenen Event-Stream, falls es eine gibt,
+        // sonst die am längsten inaktive.
         "max_sessions": 1000,
-        // Wie oft der unabhängige Idle-Sitzungs-Sweep läuft.
+        // Wie oft der unabhängige Idle-Sitzungs-Sweep läuft. Zugleich die
+        // Dauer, die eine Sitzung ohne offenen Event-Stream inaktiv gewesen
+        // sein muss, bevor die Kapazitätsverdrängung sie zuerst wählt.
         "sweep_interval_ms": 60000
       }
     },
@@ -848,9 +852,10 @@ Jede `/mcp`-Sitzung ist ein frischer, In-Memory-MCP-Server, der denselben zugrun
 liegenden Speicher wie jede andere Sitzung und die REST-Endpunkte nutzt — ein Neustart
 des Prozesses verwirft alle Sitzungen, und spezifikationskonforme Clients
 initialisieren sich automatisch neu. Eine Sitzung, die länger als
-`transport.http.mcp_session.idle_timeout_ms` inaktiv ist, wird automatisch geschlossen;
-Details zur Lebensdauer von Sitzungen und zur Endpunkt-Aufteilung siehe
-[Health & Metrics](#health--metrics).
+`transport.http.mcp_session.idle_timeout_ms` inaktiv ist, wird automatisch geschlossen.
+Eine Sitzung, deren Client seinen Event-Stream (`GET /mcp`) noch offen hält, gilt nicht
+als inaktiv, egal wie lange ihre letzte Anfrage zurückliegt. Details zur Lebensdauer
+von Sitzungen und zur Endpunkt-Aufteilung siehe [Health & Metrics](#health--metrics).
 
 Beispiele für Gesundheitsprüfungen:
 
@@ -2689,14 +2694,25 @@ senden (der übliche Fall bei einem gewöhnlichen Client-Absturz oder Netzwerkab
 nicht dauerhaft Sitzungen leaken kann:
 
 - `idle_timeout_ms` (Standard 1.800.000 = 30 Minuten) — eine Sitzung ohne Anfrage
-  über diese Dauer wird von einem unabhängigen, `unref`'ten Sweep geschlossen
-  (`sweep_interval_ms`, Standard 60000). Jede Anfrage über eine Sitzung aktualisiert
-  deren Aktivität und verschiebt so den Ablauf.
+  und ohne offenen Event-Stream (`GET /mcp`) über diese Dauer wird von einem
+  unabhängigen, `unref`'ten Sweep geschlossen (`sweep_interval_ms`, Standard 60000).
+  Jede Anfrage über eine Sitzung aktualisiert deren Aktivität und verschiebt so den
+  Ablauf. Eine Sitzung wird nie als inaktiv geschlossen, solange ihr Client den
+  Event-Stream offen hält, und das Intervall beginnt neu, wenn dieser Stream schließt:
+  Ein Client, der ohne `DELETE /mcp` verschwindet, wird ein volles `idle_timeout_ms`
+  nach der Trennung verdrängt. Ein abgelehntes `GET /mcp` (zum Beispiel `409` für
+  einen zweiten Stream auf derselben Sitzung) hält eine Sitzung nicht am Leben.
 - `max_sessions` (Standard 1000) — eine harte Obergrenze für residente Sitzungen. Ein
-  neues `initialize` bei erreichter Kapazität verdrängt die am längsten inaktive
-  Sitzung, um Platz zu schaffen; ist die Registry dabei bereits leer und trotzdem "an
-  der Kapazitätsgrenze" (nur bei einer Fehlkonfiguration `max_sessions: 0` möglich),
-  schlägt die Anfrage geschlossen mit `503` fehl.
+  neues `initialize` bei erreichter Kapazität verdrängt genau eine Sitzung, um Platz
+  zu schaffen: die am längsten inaktive Sitzung, die keinen offenen Event-Stream hat
+  und seit mindestens `sweep_interval_ms` inaktiv ist, oder, wenn keine Sitzung beide
+  Bedingungen erfüllt, die am längsten inaktive Sitzung insgesamt. Die Obergrenze
+  gilt damit auch dann, wenn jede Sitzung verbunden ist, und ein Client, der gerade
+  eine Anfrage gestellt hat oder initialisiert ist, aber seinen Stream noch nicht
+  geöffnet hat, wird nicht vor einer ruhigen Sitzung verdrängt. Ist die Registry
+  dabei bereits leer und trotzdem "an der Kapazitätsgrenze" (nur bei einer
+  Fehlkonfiguration `max_sessions: 0` möglich), schlägt die Anfrage geschlossen mit
+  `503` fehl.
 - Die Wiederverwendung einer ID nach einem der beiden Verdrängungspfade liefert
   dieselbe `404 Session not found`-Antwort, die auch `DELETE /mcp` bereits erzeugt —
   keine separate Fehlerform, die behandelt werden müsste.
@@ -2705,6 +2721,14 @@ Aktuelle und verdrängte Sitzungszahlen werden als Gauge `bhgbrain_mcp_sessions_
 und Zähler `bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}`
 veröffentlicht (siehe [Metriken](#metriken)). `closeAll()` (Prozess-Shutdown) stoppt
 den Sweep-Timer und schließt jede lebende Sitzungs-Transport.
+
+Der Lebenszyklus des Event-Streams wird auf `info` protokolliert, jedes Ereignis mit
+der `session_id`: `mcp_stream_requested`, wenn ein `GET /mcp` an die Sitzung übergeben
+wird, `mcp_stream_closed`, wenn ein angenommener Stream aus beliebigem Grund endet, und
+`mcp_stream_refused` (mit dem Antwort-`status`), wenn aus der Anfrage kein Stream
+wurde. Eine Ablehnung wird nie als Schließen protokolliert. Zusammen mit
+`mcp_session_evicted` (`reason: "idle"` oder `"capacity"`) zeigen diese Ereignisse, ob
+ein verschwundener Client bemerkt wurde und wann seine Sitzung abgelaufen ist.
 
 ### Metriken
 

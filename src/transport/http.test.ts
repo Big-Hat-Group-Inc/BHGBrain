@@ -163,7 +163,7 @@ describe('createHttpServer', () => {
       logger as never,
     );
 
-    return { app, resources, mcpSessions, metrics: ctx.metrics };
+    return { app, resources, mcpSessions, metrics: ctx.metrics, logger };
   }
 
   afterEach(() => {
@@ -982,6 +982,369 @@ describe('createHttpServer /mcp routes', () => {
       } finally {
         closeSpy.mockRestore();
       }
+    });
+  });
+
+  // fix-streaming-session-idle-eviction (BIG-1261): a session whose client is
+  // still connected on the standalone event stream (`GET /mcp`) is not idle.
+  describe('MCP session liveness (fix-streaming-session-idle-eviction)', () => {
+    // supertest buffers a response until it ends, so it cannot hold an event
+    // stream open. The stream itself is therefore read with `fetch` and an
+    // `AbortController` against a real listener (`listenAsync(app, 0)`);
+    // every other request still goes through supertest(app), which reaches
+    // the same session manager. Each built app registers a cleanup that
+    // aborts its streams, stops its sweep timer, and closes its listener, so
+    // no socket or timer leaks into a later test (the leak `buildTrackedApp`
+    // above exists to prevent).
+    const cleanups: Array<() => Promise<void>> = [];
+
+    afterEach(async () => {
+      await Promise.all(cleanups.map(cleanup => cleanup()));
+      cleanups.length = 0;
+    });
+
+    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+    interface OpenedStream {
+      status: number;
+      /** True once the response body has ended, for any reason. */
+      hasEnded: () => boolean;
+      /** Resolves once the response body has ended, for any reason. */
+      ended: Promise<void>;
+      /** Drops the connection the way a client that goes away does (no DELETE). */
+      abort: () => void;
+    }
+
+    async function buildListeningApp(config: BrainConfig) {
+      const built = await buildApp(config);
+      const { listenAsync } = await import('./http.js');
+      const server = await listenAsync(built.app, 0, '127.0.0.1');
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error('expected the test listener to report a port');
+      }
+      const baseUrl = `http://127.0.0.1:${address.port}`;
+      const controllers: AbortController[] = [];
+
+      cleanups.push(async () => {
+        for (const controller of controllers) controller.abort();
+        await built.mcpSessions.closeAll();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      });
+
+      async function openStream(sessionId: string): Promise<OpenedStream> {
+        const controller = new AbortController();
+        controllers.push(controller);
+        const res = await fetch(`${baseUrl}/mcp`, {
+          headers: {
+            Accept: 'text/event-stream',
+            Authorization: 'Bearer secret-token',
+            'mcp-session-id': sessionId,
+          },
+          signal: controller.signal,
+        });
+        let hasEnded = false;
+        const reader = res.body?.getReader();
+        const ended = (async () => {
+          try {
+            while (reader) {
+              const { done } = await reader.read();
+              if (done) break;
+            }
+          } catch {
+            // An aborted or reset stream rejects the pending read. Either
+            // way the stream is over, which is all the tests need to know.
+          } finally {
+            hasEnded = true;
+          }
+        })();
+        return { status: res.status, hasEnded: () => hasEnded, ended, abort: () => controller.abort() };
+      }
+
+      return { ...built, openStream };
+    }
+
+    async function newSession(app: import('express').Express): Promise<string> {
+      const res = await initializeSession(app);
+      expect(res.status).toBe(200);
+      return res.headers['mcp-session-id'] as string;
+    }
+
+    function toolsList(app: import('express').Express, sessionId: string) {
+      return request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Authorization', 'Bearer secret-token')
+        .set('mcp-session-id', sessionId)
+        .send(toolsListBody());
+    }
+
+    interface LoggedEvent { event?: string; session_id?: string; reason?: string; status?: number | null }
+
+    /** Every `logger.info` payload naming this session, in call order. */
+    function eventsFor(logger: { info: ReturnType<typeof vi.fn> }, sessionId: string): LoggedEvent[] {
+      return logger.info.mock.calls
+        .map(call => call[0] as LoggedEvent)
+        .filter(payload => payload?.session_id === sessionId);
+    }
+
+    function eventNames(logger: { info: ReturnType<typeof vi.fn> }, sessionId: string): string[] {
+      return eventsFor(logger, sessionId).map(payload => payload.event ?? '');
+    }
+
+    it('keeps a session with an open event stream and no requests through several idle intervals (2.2)', async () => {
+      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+        createConfig(false, true, { mcpSession: { idle_timeout_ms: 60, sweep_interval_ms: 20 } }),
+      );
+      const sessionId = await newSession(app);
+      const stream = await openStream(sessionId);
+      expect(stream.status).toBe(200);
+
+      // More than six idle intervals and about twenty sweeps, with no request.
+      await sleep(400);
+
+      expect(mcpSessions.size).toBe(1);
+      expect(stream.hasEnded()).toBe(false);
+      expect(eventNames(logger, sessionId)).not.toContain('mcp_session_evicted');
+
+      const listRes = await toolsList(app, sessionId);
+      expect(listRes.status).toBe(200);
+      expect(Array.isArray(listRes.body.result.tools)).toBe(true);
+    });
+
+    it('restarts the idle interval when the client drops the stream, then evicts the session as idle (2.3)', async () => {
+      const idleTimeoutMs = 300;
+      const { app, mcpSessions, logger, metrics, openStream } = await buildListeningApp(
+        createConfig(false, true, { mcpSession: { idle_timeout_ms: idleTimeoutMs, sweep_interval_ms: 20 } }),
+      );
+      const sessionId = await newSession(app);
+      const stream = await openStream(sessionId);
+      expect(stream.status).toBe(200);
+
+      // Hold the stream for longer than idle_timeout_ms, so the session's
+      // last request is already "expired" by the time the client goes away.
+      await sleep(idleTimeoutMs + 200);
+      expect(mcpSessions.size).toBe(1);
+
+      // The client vanishes without DELETE /mcp.
+      const abortedAt = Date.now();
+      stream.abort();
+      await vi.waitFor(() => {
+        expect(eventNames(logger, sessionId)).toContain('mcp_stream_closed');
+      }, { timeout: 2000, interval: 5 });
+
+      // Still resident right after the disconnect: the interval restarted.
+      expect(mcpSessions.size).toBe(1);
+
+      await vi.waitFor(() => {
+        expect(mcpSessions.size).toBe(0);
+      }, { timeout: 5000, interval: 10 });
+
+      // Not before a full idle_timeout_ms had passed since the disconnect.
+      expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(idleTimeoutMs);
+      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: sessionId, reason: 'idle' });
+      expect(metrics.incCounter).toHaveBeenCalledWith(
+        'bhgbrain_mcp_sessions_evicted_total', 1, { reason: 'idle' },
+      );
+
+      const afterEviction = await toolsList(app, sessionId);
+      expect(afterEviction.status).toBe(404);
+    });
+
+    it('does not let a refused second GET /mcp (409) pin the session (2.4)', async () => {
+      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+        createConfig(false, true, { mcpSession: { idle_timeout_ms: 150, sweep_interval_ms: 20 } }),
+      );
+      const sessionId = await newSession(app);
+      const first = await openStream(sessionId);
+      expect(first.status).toBe(200);
+
+      const second = await openStream(sessionId);
+      expect(second.status).toBe(409);
+      await second.ended;
+
+      // The refusal did not close the first stream or uncount it: the
+      // session is still protected well past idle_timeout_ms.
+      await sleep(400);
+      expect(mcpSessions.size).toBe(1);
+      expect(first.hasEnded()).toBe(false);
+
+      // Once the first stream closes, nothing is left holding the session.
+      // A count left raised by the refused request would keep it resident
+      // forever and this wait would time out.
+      first.abort();
+      await vi.waitFor(() => {
+        expect(mcpSessions.size).toBe(0);
+      }, { timeout: 5000, interval: 10 });
+      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: sessionId, reason: 'idle' });
+    });
+
+    describe('capacity with max_sessions: 2 and a third initialize (2.5)', () => {
+      it('evicts a quiet disconnected session ahead of an older connected one', async () => {
+        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+          createConfig(false, true, { mcpSession: { max_sessions: 2, idle_timeout_ms: 60_000, sweep_interval_ms: 40 } }),
+        );
+        const connected = await newSession(app);
+        const connectedStream = await openStream(connected);
+        expect(connectedStream.status).toBe(200);
+        await sleep(10);
+        const disconnected = await newSession(app);
+
+        // Quiet for longer than sweep_interval_ms (the capacity quiet period).
+        await sleep(150);
+
+        const newcomer = await newSession(app);
+
+        expect(mcpSessions.size).toBe(2);
+        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: disconnected, reason: 'capacity' });
+        expect((await toolsList(app, disconnected)).status).toBe(404);
+        expect((await toolsList(app, connected)).status).toBe(200);
+        expect((await toolsList(app, newcomer)).status).toBe(200);
+        expect(connectedStream.hasEnded()).toBe(false);
+      });
+
+      it('evicts a quiet connected session ahead of a disconnected one that has just completed a request', async () => {
+        // Default sweep_interval_ms (60 s): nothing here is quiet for that long.
+        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
+        );
+        const connected = await newSession(app);
+        const connectedStream = await openStream(connected);
+        expect(connectedStream.status).toBe(200);
+        await sleep(10);
+        const active = await newSession(app);
+        expect((await toolsList(app, active)).status).toBe(200);
+
+        const newcomer = await newSession(app);
+
+        expect(mcpSessions.size).toBe(2);
+        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: connected, reason: 'capacity' });
+        expect((await toolsList(app, connected)).status).toBe(404);
+        await connectedStream.ended;
+
+        // The recently active session still works and can open its stream.
+        expect((await toolsList(app, active)).status).toBe(200);
+        expect((await openStream(active)).status).toBe(200);
+        expect((await toolsList(app, newcomer)).status).toBe(200);
+      });
+
+      it('evicts the least-recently-active session when every session is connected, and stays at the cap', async () => {
+        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
+        );
+        const oldest = await newSession(app);
+        const oldestStream = await openStream(oldest);
+        expect(oldestStream.status).toBe(200);
+        await sleep(10);
+        const newer = await newSession(app);
+        const newerStream = await openStream(newer);
+        expect(newerStream.status).toBe(200);
+        await sleep(10);
+
+        const newcomer = await newSession(app);
+
+        expect(mcpSessions.size).toBe(2);
+        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: oldest, reason: 'capacity' });
+        expect((await toolsList(app, oldest)).status).toBe(404);
+        expect((await toolsList(app, newer)).status).toBe(200);
+        expect((await toolsList(app, newcomer)).status).toBe(200);
+        expect(newerStream.hasEnded()).toBe(false);
+
+        // Eviction closes the transport, which ends the evicted session's
+        // stream. Its `close` arrives after the entry has left the registry
+        // and must change nothing there.
+        await oldestStream.ended;
+        await vi.waitFor(() => {
+          expect(eventNames(logger, oldest)).toContain('mcp_stream_closed');
+        }, { timeout: 2000, interval: 5 });
+        expect(mcpSessions.size).toBe(2);
+        expect((await toolsList(app, newer)).status).toBe(200);
+      });
+
+      it('lets the first of two back-to-back new clients still open its stream when every resident session is connected', async () => {
+        const { app, mcpSessions, openStream } = await buildListeningApp(
+          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
+        );
+        const residentA = await newSession(app);
+        expect((await openStream(residentA)).status).toBe(200);
+        await sleep(10);
+        const residentB = await newSession(app);
+        expect((await openStream(residentB)).status).toBe(200);
+        await sleep(10);
+
+        // Two new clients initialize before either opens its stream. The
+        // second must not evict the first just because it has no stream yet.
+        const firstNew = await newSession(app);
+        const secondNew = await newSession(app);
+
+        expect(mcpSessions.size).toBe(2);
+        expect((await openStream(firstNew)).status).toBe(200);
+        expect((await toolsList(app, firstNew)).status).toBe(200);
+        expect((await toolsList(app, secondNew)).status).toBe(200);
+        expect((await toolsList(app, residentA)).status).toBe(404);
+        expect((await toolsList(app, residentB)).status).toBe(404);
+      });
+    });
+
+    it('serves a new stream on the same session after the old one closes, and the session outlives the original deadline (2.6)', async () => {
+      const idleTimeoutMs = 200;
+      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
+        createConfig(false, true, { mcpSession: { idle_timeout_ms: idleTimeoutMs, sweep_interval_ms: 20 } }),
+      );
+      const sessionId = await newSession(app);
+      const first = await openStream(sessionId);
+      expect(first.status).toBe(200);
+      await sleep(idleTimeoutMs + 100);
+
+      first.abort();
+      await vi.waitFor(() => {
+        expect(eventNames(logger, sessionId)).toContain('mcp_stream_closed');
+      }, { timeout: 2000, interval: 5 });
+
+      // Reconnect well inside idle_timeout_ms of the close.
+      const second = await openStream(sessionId);
+      expect(second.status).toBe(200);
+
+      // Past the deadline counted from the close of the first stream.
+      await sleep(idleTimeoutMs * 3);
+      expect(mcpSessions.size).toBe(1);
+      expect(second.hasEnded()).toBe(false);
+      expect(eventNames(logger, sessionId)).not.toContain('mcp_session_evicted');
+      expect((await toolsList(app, sessionId)).status).toBe(200);
+    });
+
+    it('logs stream requests, closes, and refusals as separate events (2.7)', async () => {
+      const { app, logger, openStream } = await buildListeningApp(createConfig(false, true));
+      const sessionId = await newSession(app);
+      const streamEvents = () => eventNames(logger, sessionId).filter(name => name.startsWith('mcp_stream_'));
+
+      const first = await openStream(sessionId);
+      expect(first.status).toBe(200);
+      expect(streamEvents()).toEqual(['mcp_stream_requested']);
+
+      // A second stream on the same session is refused by the SDK transport.
+      const second = await openStream(sessionId);
+      expect(second.status).toBe(409);
+      await second.ended;
+      await vi.waitFor(() => {
+        expect(streamEvents()).toContain('mcp_stream_refused');
+      }, { timeout: 2000, interval: 5 });
+
+      // The refusal is not reported as a close while the first stream is open.
+      expect(streamEvents()).toEqual(['mcp_stream_requested', 'mcp_stream_requested', 'mcp_stream_refused']);
+      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_stream_refused', session_id: sessionId, status: 409 });
+      expect(first.hasEnded()).toBe(false);
+
+      first.abort();
+      await vi.waitFor(() => {
+        expect(streamEvents()).toContain('mcp_stream_closed');
+      }, { timeout: 2000, interval: 5 });
+      expect(streamEvents()).toEqual([
+        'mcp_stream_requested', 'mcp_stream_requested', 'mcp_stream_refused', 'mcp_stream_closed',
+      ]);
+      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_stream_closed', session_id: sessionId });
     });
   });
 });
