@@ -621,6 +621,7 @@ unless-stopped`) and `tailscale serve` come back on their own.
 | Works on the VM (`127.0.0.1:3721`) but not over the tailnet | `tailscale serve` isn't configured, or it forwards to the wrong port. |
 | `bhgbrain` doesn't resolve | MagicDNS is off, or the client (often WSL2 or a container) doesn't use Tailscale's DNS. Use `bhgbrain.<tailnet>` or the VM's `100.x.y.z` address. In WSL, installing Tailscale inside the distro also works. |
 | `401 Unauthorized` | Missing or out-of-date `Authorization: Bearer` header. Compare the client's token with `BHGBRAIN_TOKEN` in `/opt/bhgbrain/.env`. |
+| `403 FORBIDDEN` (`origin_rejected` or `host_rejected` in the logs) | The request carried a non-loopback `Origin` (add it to `security.allowed_origins`), or a `Host` check failed. Because this setup sets a bearer token, `Host` is only checked when `security.allowed_hosts` is non-empty — if you fill in that list, include `bhgbrain` and `bhgbrain.<tailnet>`. See README § [Origin and Host Checks](../README.md#origin-and-host-checks). |
 | `429 RATE_LIMITED` with several devices active | See the rate-limit note in [section 11](#11-security-notes-and-limits). Raise `security.rate_limit_rpm` in `config.json`. |
 | Container restarts in a loop; logs mention `EACCES` on `/data` | `/opt/bhgbrain/data` isn't owned by uid 1000. Run `sudo chown -R 1000:1000 /opt/bhgbrain/data`. |
 | `/health` shows `embedding` degraded | Missing or wrong API key in `.env`, or the provider settings in `config.json` are wrong. After editing `.env`, run `up -d --force-recreate bhgbrain`; a plain `restart` doesn't reload it. |
@@ -639,6 +640,15 @@ unless-stopped`) and `tailscale serve` come back on their own.
   revoke one person's API access without rotating it for everyone. Use
   Tailscale to cut off a device or a person, and rotate the token when someone
   leaves.
+- **Origin and Host checks.** Every route refuses a present `Origin` that is
+  neither a loopback origin nor listed in `security.allowed_origins` (CLI and
+  agent clients send no `Origin` and are unaffected). Because a bearer token is
+  always set in this guide, `Host` is not checked unless you fill in
+  `security.allowed_hosts`, so clients can reach the server as
+  `http://bhgbrain:3721` or `http://bhgbrain.<tailnet>:3721` with no config
+  change. If you do set `security.allowed_hosts` (optional here), list every
+  name clients use. The `/health/live` and `/health/ready` probes are exempt
+  from the `Host` check.
 - **Rate limiting can't tell devices apart in this setup.** BHGBrain rate-limits
   per client IP (`security.rate_limit_rpm`, 100 requests per minute by
   default). Connections pass through `tailscale serve` and Docker's port

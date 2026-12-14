@@ -37,6 +37,10 @@ export function authRequired(message: string): BrainError {
   return new BrainError('AUTH_REQUIRED', message, false);
 }
 
+export function forbidden(message: string): BrainError {
+  return new BrainError('FORBIDDEN', message, false);
+}
+
 export function rateLimited(message: string): BrainError {
   return new BrainError('RATE_LIMITED', message, true);
 }
@@ -133,6 +137,7 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
   NOT_FOUND: 404,
   CONFLICT: 409,
   AUTH_REQUIRED: 401,
+  FORBIDDEN: 403,
   RATE_LIMITED: 429,
   EMBEDDING_UNAVAILABLE: 503,
   INTERNAL: 500,
