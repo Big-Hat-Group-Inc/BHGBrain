@@ -27,9 +27,10 @@ interface ShutdownDeps {
   backupService: BackupService;
   transport: 'http' | 'stdio';
   /**
-   * Transport-specific drain step: for HTTP, close live MCP sessions then the
-   * listener; for stdio, close the MCP `Server` (which closes its transport).
-   * Runs between the immediate synchronous flush and the final `sqlite.close()`.
+   * Transport-specific drain step: for HTTP, close in-flight MCP request
+   * transports then the listener; for stdio, close the MCP `Server` (which
+   * closes its transport). Runs between the immediate synchronous flush and
+   * the final `sqlite.close()`.
    */
   drain: () => Promise<void>;
 }
@@ -39,7 +40,8 @@ interface ShutdownDeps {
  * branches (harden-http-server-lifecycle design.md "Shutdown ordering" /
  * "Stdio parity"). Ordering: (1) synchronous `flushIfDirty()` immediately —
  * cheap when clean, caps the loss window before the async drain can hang;
- * (2) the transport-specific drain (session/listener or MCP server close);
+ * (2) the transport-specific drain (in-flight request transports/listener or
+ * MCP server close);
  * (3) stop the lifecycle-timer schedulers and the backup retry timer; (4)
  * `sqlite.close()` (cancels the deferred-flush timer, flushes if dirty,
  * checkpoints WAL, closes); (5) exit. A 10 s unref'd hard deadline runs in
@@ -217,7 +219,7 @@ async function main() {
   } else {
     // HTTP transport — also serves real MCP (Streamable HTTP) at /mcp
     // alongside the REST convenience endpoints.
-    const { app, mcpSessions } = createHttpServer(config, ctx, resources, logger);
+    const { app, mcp } = createHttpServer(config, ctx, resources, logger);
     const { host, port } = config.transport.http;
 
     // Awaited, not fire-and-forget: a bind failure (most commonly
@@ -250,13 +252,13 @@ async function main() {
     // Socket timeouts: Node's own defaults (5 s keep-alive, 300 s request,
     // 60 s headers) are wrong for this deployment shape — see
     // harden-http-server-lifecycle design.md "Timeout config keys".
-    // `requestTimeout` bounds only receiving the request, so long-lived SSE
-    // responses on `GET /mcp` are unaffected.
+    // `requestTimeout` bounds only receiving the request and writing the
+    // response, so it cannot cut short an in-flight tool call on `POST /mcp`.
     applyHttpServerTimeouts(httpServer, config);
 
-    // Clean teardown on shutdown: close every live MCP session's transport,
+    // Clean teardown on shutdown: close in-flight MCP request transports,
     // then the listener, then persist SQLite state before exiting — mirrors
-    // the ordering the SDK expects (sessions closed while the process can
+    // the ordering the SDK expects (transports closed while the process can
     // still flush their final I/O). See createShutdown's doc comment.
     const shutdown = createShutdown({
       logger,
@@ -266,7 +268,7 @@ async function main() {
       backupService,
       transport: 'http',
       drain: async () => {
-        await mcpSessions.closeAll();
+        await mcp.closeAll();
         await new Promise<void>((resolve) => httpServer.close(() => resolve()));
       },
     });

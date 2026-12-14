@@ -374,27 +374,16 @@ El archivo se crea automáticamente en el primer arranque con todos los valores 
       // valor que no cumpla esto).
       "keep_alive_timeout_ms": 65000,
       "headers_timeout_ms": 66000,
-      // Tiempo permitido para recibir completamente una solicitud; no limita las
-      // respuestas SSE de larga duración en GET /mcp, que solo reciben una
-      // solicitud, no envían una.
-      "request_timeout_ms": 300000,
-      // Acota el registro en memoria de sesiones MCP HTTP (ver "Ciclo de Vida
-      // de las Sesiones MCP" bajo Salud y Métricas).
-      "mcp_session": {
-        // Una sesión sin solicitudes y sin flujo de eventos abierto (GET /mcp)
-        // durante este tiempo se cierra automáticamente.
-        "idle_timeout_ms": 1800000,
-        // Tope máximo de sesiones residentes; una nueva sesión al llegar a la
-        // capacidad desaloja una para hacer espacio: una sesión tranquila sin
-        // flujo de eventos abierto si la hay; si no, la menos recientemente
-        // activa.
-        "max_sessions": 1000,
-        // Con qué frecuencia se ejecuta el barrido independiente de sesiones
-        // inactivas. También es el tiempo que una sesión sin flujo de eventos
-        // abierto debe llevar inactiva para que el desalojo por capacidad la
-        // elija primero.
-        "sweep_interval_ms": 60000
-      }
+      // Tiempo permitido para recibir completamente una solicitud y enviar la
+      // respuesta; no interrumpe una llamada a herramienta en curso en
+      // POST /mcp.
+      "request_timeout_ms": 300000
+      // El antiguo bloque "mcp_session" (idle_timeout_ms / max_sessions /
+      // sweep_interval_ms) se eliminó junto con la maquinaria de sesiones MCP
+      // HTTP. Un archivo de configuración que todavía lo contiene carga sin
+      // problema: el bloque se ignora, y el servidor registra exactamente un
+      // evento config_deprecated al arrancar si algún valor difería de su
+      // antiguo valor por defecto.
     },
     "stdio": {
       // Habilitar transporte MCP stdio
@@ -855,22 +844,21 @@ El servidor escucha en `http://127.0.0.1:3721` por defecto. Endpoints HTTP dispo
 | `GET /health/live` | No | Liveness: escueto, sin E/S de dependencias — se puede sondear a cualquier frecuencia |
 | `GET /health/ready` | No | Readiness: comprobación cacheada de SQLite/Qdrant; 503 si una dependencia requerida está degradada |
 | `GET /health` | Sí | Instantánea diagnóstica completa (embedding, retención, planificadores, circuit breakers, etc.) |
-| `POST /mcp` | Sí | MCP Streamable HTTP: solicitudes JSON-RPC; una solicitud `initialize` crea una nueva sesión |
-| `GET /mcp` | Sí | MCP Streamable HTTP: canal SSE independiente para una sesión existente |
-| `DELETE /mcp` | Sí | MCP Streamable HTTP: termina una sesión |
+| `POST /mcp` | Sí | MCP Streamable HTTP: solicitudes JSON-RPC, servidas sin estado — no se expide ni se exige un id de sesión |
+| `GET /mcp` | Sí | `405` — el transporte sin estado no ofrece un flujo de eventos independiente |
+| `DELETE /mcp` | Sí | `405` — no hay ninguna sesión que terminar |
 | `POST /tool/:name` | Sí | Capa de conveniencia REST: invocar una herramienta MCP por nombre directamente |
 | `GET /resource?uri=...` | Sí | Capa de conveniencia REST: leer un recurso MCP por URI directamente |
 | `GET /metrics` | Sí | Métricas en formato Prometheus (si `metrics_enabled: true`) |
 
-Cada sesión `/mcp` es un servidor MCP nuevo, en memoria, que comparte el mismo
-almacenamiento subyacente que cualquier otra sesión y los endpoints REST — reiniciar el
-proceso elimina todas las sesiones, y los clientes conformes con la especificación se
-reinicializan automáticamente. Una sesión inactiva más tiempo que
-`transport.http.mcp_session.idle_timeout_ms` se cierra automáticamente. Una sesión cuyo
-cliente mantiene abierto su flujo de eventos (`GET /mcp`) no está inactiva, por mucho
-tiempo que haya pasado desde su última solicitud. Ver
-[Salud y Métricas](#salud-y-métricas) para el ciclo de vida completo de las sesiones y
-el desglose de endpoints.
+Cada solicitud `POST /mcp` se sirve por sí misma: recibe un servidor MCP nuevo, en
+memoria, y un transporte que comparten el mismo almacenamiento subyacente que los
+endpoints REST, y al cerrarse la respuesta no queda nada retenido. No se expide ni se
+exige ninguna `Mcp-Session-Id` — una solicitud que lleva una (resto de antes de la
+actualización) se sirve y el encabezado se ignora —, así que un cliente inactivo, un
+reinicio del servidor o un cliente sin `initialize` previo nunca necesita
+reinicializarse. `GET /mcp` y `DELETE /mcp` responden `405`. Ver
+[Salud y Métricas](#salud-y-métricas) para los detalles completos sin estado.
 
 Ejemplos de verificación de salud:
 
@@ -2699,49 +2687,31 @@ registra y mide esa misma clasificación junto con el fallback `fulltext_only`, 
 que un operador puede distinguir un límite de tasa transitorio de un fallo de
 autenticación permanente en cualquiera de los dos modos.
 
-### Ciclo de Vida de las Sesiones MCP
+### MCP sobre HTTP es sin estado
 
-Cada llamada `POST /mcp initialize` abre una sesión mantenida en memoria durante la
-vida del proceso. `transport.http.mcp_session` acota ese registro para que un cliente
-MCP HTTP que se desconecta sin enviar nunca `DELETE /mcp` (el caso común ante una
-caída del cliente o corte de red ordinarios) no pueda filtrar sesiones para siempre:
+El transporte HTTP sirve MCP sin sesiones de protocolo (cambio incompatible en esta
+versión). Cada solicitud `POST /mcp` — `initialize`, `tools/call`, cualquiera — recibe
+un servidor MCP nuevo en memoria y un transporte SDK sin estado, y se responde por sí
+misma. El servidor no expide ninguna `Mcp-Session-Id`, no exige ninguna e ignora la que
+un cliente envíe, de modo que una llamada a herramienta tiene éxito sin un `initialize`
+previo, tras cualquier período de inactividad y a través de un reinicio del servidor.
+Cuando una solicitud termina — o su cliente corta la conexión a mitad de la solicitud —
+todo lo creado para ella se cierra y se libera.
 
-- `idle_timeout_ms` (por defecto 1.800.000 = 30 minutos) — una sesión sin solicitudes
-  y sin flujo de eventos abierto (`GET /mcp`) durante este tiempo se cierra mediante un
-  barrido independiente y `unref` (`sweep_interval_ms`, por defecto 60000). Cualquier
-  solicitud a través de una sesión refresca su actividad, posponiendo la expiración.
-  Una sesión nunca se cierra por inactividad mientras su cliente mantiene abierto el
-  flujo de eventos, y el intervalo se reinicia cuando ese flujo se cierra: un cliente
-  que desaparece sin `DELETE /mcp` es desalojado un `idle_timeout_ms` completo después
-  de la desconexión. Un `GET /mcp` rechazado (por ejemplo `409` por un segundo flujo en
-  la misma sesión) no mantiene viva una sesión.
-- `max_sessions` (por defecto 1000) — un tope máximo de sesiones residentes. Un nuevo
-  `initialize` al llegar a la capacidad desaloja una sola sesión para hacer espacio: la
-  sesión menos recientemente activa que no tiene flujo de eventos abierto y lleva
-  inactiva al menos `sweep_interval_ms`, o, cuando ninguna sesión cumple ambas
-  condiciones, la sesión menos recientemente activa en general. Así el tope se mantiene
-  aunque todas las sesiones estén conectadas, y un cliente que acaba de hacer una
-  solicitud, o que se ha inicializado pero aún no ha abierto su flujo, no es desalojado
-  antes que una sesión tranquila. Si el registro ya está vacío y aun así "en capacidad"
-  (solo posible con una mala configuración `max_sessions: 0`), la solicitud falla de
-  forma cerrada con `503`.
-- Reutilizar un id tras cualquiera de las dos vías de desalojo obtiene la misma
-  respuesta `404 Session not found` que ya producía `DELETE /mcp` — no hay una forma
-  de error separada que manejar.
+`GET /mcp` y `DELETE /mcp` responden `405` con `Allow: POST` (también un cambio
+incompatible): el transporte sin estado no mantiene abierto ningún flujo de eventos
+independiente, y no hay ninguna sesión que terminar. La autenticación, la limitación de
+tasa y el límite de tamaño de solicitud se siguen aplicando antes que nada de esto,
+exactamente como en cualquier otra ruta.
 
-Los conteos de sesiones actuales y desalojadas se publican como el gauge
-`bhgbrain_mcp_sessions_active` y el contador
-`bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` (ver
-[Métricas](#métricas)). `closeAll()` (apagado del proceso) detiene el temporizador de
-barrido y cierra el transporte de cada sesión activa.
-
-El ciclo de vida del flujo de eventos se registra en nivel `info`, y cada evento lleva
-el `session_id`: `mcp_stream_requested` cuando un `GET /mcp` se entrega a la sesión,
-`mcp_stream_closed` cuando un flujo aceptado termina por cualquier motivo, y
-`mcp_stream_refused` (con el `status` de la respuesta) cuando la solicitud no llegó a
-ser un flujo. Un rechazo nunca se registra como un cierre. Junto con
-`mcp_session_evicted` (`reason: "idle"` o `"capacity"`), estos eventos muestran si se
-detectó a un cliente que desapareció y cuándo expiró su sesión.
+En el plano operativo, el registro de sesiones, el barrido de inactividad, el tope de
+capacidad y el conteo de flujos se han eliminado, junto con sus métricas
+(`bhgbrain_mcp_sessions_active`, `bhgbrain_mcp_sessions_evicted_total`) y eventos de
+registro (`mcp_session_*`, `mcp_stream_*`) — quien los observaba debe pasar a
+`tool_call`/`tool_error` (por llamada, con `request_id`) y `/health/live`. Los antiguos
+ajustes `transport.http.mcp_session` ya no existen; un `config.json` que aún contenga el
+bloque carga (se ignora), y el servidor registra exactamente un evento
+`config_deprecated` al arrancar si algún valor difería de su antiguo valor por defecto.
 
 ### Métricas
 
@@ -2790,8 +2760,6 @@ en el registro.
 | `bhgbrain_http_origin_rejected_total` | contador | Total de solicitudes HTTP rechazadas con 403 `FORBIDDEN` por la verificación de Origin/Host, etiquetadas con `reason` (`origin` o `host`) |
 | `bhgbrain_qdrant_fanout_width` | medidor | Número de colecciones a las que se abrió en abanico la consulta `search`/`recall` sin colección más reciente, tras cualquier truncamiento por `qdrant.fanout.max_collections` |
 | `bhgbrain_qdrant_fanout_truncated_total` | contador | Se incrementa cada vez que se trunca la lista de colecciones objetivo de una consulta sin colección a `qdrant.fanout.max_collections` |
-| `bhgbrain_mcp_sessions_active` | medidor | Número actual de sesiones MCP HTTP residentes |
-| `bhgbrain_mcp_sessions_evicted_total` | contador | Total de sesiones MCP HTTP cerradas por el gestor de sesiones, etiquetado con `reason` (`idle` o `capacity`) |
 | `recall_zero_after_filter` | contador | Se incrementa cuando la revalidación defensiva de tipo/etiquetas/`after`/`before` posterior a la recuperación de `recall` elimina un resultado que el almacén ya había declarado coincidente — una señal de inanición de filtros que debería permanecer en 0 en estado estable |
 | `search_zero_after_filter` | contador | Se incrementa cuando la revalidación defensiva `after`/`before` posterior a la recuperación de `search` elimina un resultado que el almacén ya había declarado coincidente — una señal de inanición de filtros que debería permanecer en 0 en estado estable |
 | `search_embedding_degraded` | contador | Se incrementa cuando una búsqueda recae fuera de la puntuación semántica porque el proveedor de embeddings o el almacén de vectores no está disponible, etiquetado con `mode` (`semantic`/`hybrid`). **No** etiquetado con `namespace` — un valor no acotado y controlado por el llamador nunca se convierte en una etiqueta de métrica (ver abajo). |
@@ -2833,10 +2801,9 @@ entrante si está presente (para que una solicitud siga siendo rastreable a trav
 delantero), o generada de nuevo en caso contrario — y cada línea de registro que el servidor produce
 mientras atiende esa solicitud (la llamada a la herramienta en sí, y el manejador de errores terminal
 en caso de fallo) incluye el mismo campo `request_id`, más `client_id` cuando es derivable. Sobre MCP,
-los identificadores equivalentes son `session_id` (uno por sesión Streamable HTTP, constante durante su
-vida) y `call_id` (uno por llamada a herramienta dentro de esa sesión, o por llamada en stdio). Esto es
+cada llamada a herramienta además lleva un `call_id`. Esto es
 lo que permite a un operador extraer cada línea de registro de una solicitud fallida específica de un
-servidor concurrente y ocupado — mediante grep sobre el `request_id`/`session_id` visible para el
+servidor concurrente y ocupado — mediante grep sobre el `request_id` visible para el
 cliente desde una cabecera o error, no sobre una ventana de tiempo en la que varias llamadas
 concurrentes podrían encajar igualmente.
 
@@ -2999,9 +2966,9 @@ copia en caché obsoleta. Las acciones de lectura (`list`, `get`) y las mutacion
 fallidas nunca disparan una notificación; las escrituras de memoria simples
 (`remember`, `forget`, etc.) tampoco — `memory://list` cambia con demasiada
 frecuencia por llamada para que la notificación sea útil ahí. La capacidad se declara
-solo donde se entrega: el transporte por sesión Streamable HTTP `/mcp` no declara
-`resources.listChanged` (y nunca envía la notificación, ya que no está conectado a
-esas conexiones), por lo que un cliente HTTP ve una capacidad `resources` vacía en el
+solo donde se entrega: el transporte Streamable HTTP `/mcp` sin estado no declara
+`resources.listChanged` (y nunca envía la notificación, ya que sus solicitudes no
+mantienen ninguna conexión abierta), por lo que un cliente HTTP ve una capacidad `resources` vacía en el
 resultado de `initialize` del servidor.
 
 `category://list` y `collection://list` (así como la propia página `memories` de
@@ -4531,15 +4498,15 @@ Una vez que termina la comprobación de drift/excedente, se libera el bloqueo �
 - El `client_id` de los logs de auditoría/solicitud también se deriva de la identidad de solicitud confiable (`req.ip`), nunca del encabezado `x-client-id` proporcionado por el llamante; ese encabezado solo se acepta como una pista de depuración no autoritativa y nunca se confía en él para el registro de auditoría.
 - `memory://list` aplica límites de `limit` de `1..100`; los valores inválidos devuelven `INVALID_INPUT`.
 - Toda ruta de error HTTP — un manejador de ruta que lanza o rechaza, un cuerpo de solicitud JSON mal formado, un `?uri=` mal formado en `GET /resource` — devuelve el sobre estructurado `{error:{code,message,retryable}}`. Ningún stack trace ni página de error HTML sale jamás del proceso, sin importar `NODE_ENV`; un middleware de error terminal de Express respalda cualquier cosa que una ruta no maneje por sí misma, y los errores inesperados se siguen registrando en el servidor (solo que no se reflejan en el cuerpo de la respuesta).
-- Las respuestas deshabilitan el encabezado `X-Powered-By` y establecen `X-Content-Type-Options: nosniff`. Las respuestas se comprimen con gzip cuando el cliente envía `Accept-Encoding: gzip`, excepto `text/event-stream` (el stream SSE de `/mcp`), que nunca se almacena en búfer para compresión.
-- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms` (valores por defecto 65 s / 66 s / 300 s) reemplazan los valores por defecto de timeout de socket propios de Node, que son demasiado cortos para keep-alive detrás de un proxy inverso y demasiado permisivos frente a ataques slow-loris. `headers_timeout_ms` debe ser mayor que `keep_alive_timeout_ms` — la validación de configuración rechaza un valor que no cumpla esto. `request_timeout_ms` limita solo la recepción de una solicitud, por lo que no corta una respuesta SSE de larga duración en `GET /mcp`.
+- Las respuestas deshabilitan el encabezado `X-Powered-By` y establecen `X-Content-Type-Options: nosniff`. Las respuestas se comprimen con gzip cuando el cliente envía `Accept-Encoding: gzip`, excepto `text/event-stream`, que nunca se almacena en búfer para compresión.
+- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms` (valores por defecto 65 s / 66 s / 300 s) reemplazan los valores por defecto de timeout de socket propios de Node, que son demasiado cortos para keep-alive detrás de un proxy inverso y demasiado permisivos frente a ataques slow-loris. `headers_timeout_ms` debe ser mayor que `keep_alive_timeout_ms` — la validación de configuración rechaza un valor que no cumpla esto. `request_timeout_ms` limita solo la recepción de una solicitud y el envío de la respuesta, por lo que no puede cortar una llamada a herramienta en curso en `POST /mcp`.
 
 ### Apagado Ordenado (Graceful Shutdown)
 
 Ante `SIGINT`/`SIGTERM` (ambos transportes) — y, para stdio, cuando el cliente cierra su extremo de la tubería — el servidor:
 
 1. Vacía inmediatamente cualquier estado SQLite sucio a disco.
-2. Drena las conexiones activas: cierra cada sesión MCP abierta (HTTP) o el `Server`/transporte MCP (stdio).
+2. Drena las conexiones activas: cierra los transportes de las solicitudes MCP en curso (HTTP) o el `Server`/transporte MCP (stdio).
 3. Detiene los temporizadores programados de limpieza y destilación.
 4. Cierra la conexión SQLite (aplica checkpoint al write-ahead log y vuelve a vaciar si algo quedó sucio durante el drenaje).
 5. Termina con código de salida `0`.

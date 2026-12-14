@@ -78,10 +78,11 @@ src/
 
 ### Dual Transport Support
 - **HTTP Transport**: Default mode, Express server with authentication. Serves real
-  MCP via the Streamable HTTP transport at `POST/GET/DELETE /mcp` (per-session
-  `Server` + `StreamableHTTPServerTransport` pairs keyed by `Mcp-Session-Id`, built
-  through `src/transport/mcp-server.ts`'s `buildMcpServer` and managed by
-  `McpSessionManager` in `src/transport/mcp-http.ts`), alongside the REST convenience
+  MCP via the Streamable HTTP transport at `POST /mcp` — statelessly: each request
+  gets a fresh `Server` + `StreamableHTTPServerTransport` pair built through
+  `src/transport/mcp-server.ts`'s `buildMcpServer` and served by `McpHttpHandler` in
+  `src/transport/mcp-http.ts`. No `Mcp-Session-Id` is issued or required;
+  `GET /mcp` and `DELETE /mcp` answer `405`. Alongside it sit the REST convenience
   endpoints (`POST /tool/:name`, `GET /resource`).
 - **Stdio Transport**: MCP stdio protocol for CLI integration — also builds its
   `Server` via `buildMcpServer`, so both transports share identical tool/resource
