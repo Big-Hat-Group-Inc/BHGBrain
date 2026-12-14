@@ -1001,7 +1001,8 @@ describe('createHttpServer /mcp routes', () => {
     // 2.4: every completed request drops its transport from the in-flight
     // set, so the process holds nothing after any number of requests. The
     // rate limit is raised so 1,000 requests in one burst stay under it —
-    // this test is about retention, not limiting.
+    // this test is about retention, not limiting. 1,000 requests take about
+    // 4 s locally and can pass 5 s on CI runners, so it has a 30 s timeout.
     it('retains nothing after 1,000 sequential requests (2.4)', async () => {
       const { app, mcp } = await buildApp(createConfig(false, true, { rateLimitRpm: 100_000 }));
 
@@ -1016,7 +1017,7 @@ describe('createHttpServer /mcp routes', () => {
       }
 
       expect(mcp.inFlightCount).toBe(0);
-    });
+    }, 30_000);
 
     // 2.3: the shutdown drain in src/index.ts closes in-flight transports via
     // closeAll(). A slow tool call keeps its request transport in the set;
