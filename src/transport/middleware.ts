@@ -1,6 +1,7 @@
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type { BrainConfig } from '../config/index.js';
+import { forbidden } from '../errors/index.js';
 import { redactToken } from '../health/logger.js';
 import type pino from 'pino';
 import type { MetricsCollector } from '../health/metrics.js';
@@ -134,6 +135,108 @@ export function getRequestContext(req: Request): RequestContext | undefined {
 /** `getRequestContext(req)?.log`, falling back to `fallback` for a request the context middleware never saw (e.g. a unit test driving a route handler directly). */
 export function requestLogger(req: Request, fallback: pino.Logger): pino.Logger {
   return REQUEST_CONTEXTS.get(req)?.log ?? fallback;
+}
+
+// -- Origin and Host validation (DNS rebinding protection) --
+
+const LOOPBACK_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+const HEALTH_PROBE_PATH_RE = /^\/health\/(live|ready)\/?$/i;
+
+function isLoopbackHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTNAMES.has(hostname);
+}
+
+function normalizeAllowedOrigin(origin: string): string {
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return origin;
+  }
+}
+
+function isAllowedOrigin(origin: string, allowedOrigins: readonly string[]): boolean {
+  if (origin === 'null') return false;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
+  }
+  if ((url.protocol === 'http:' || url.protocol === 'https:') && isLoopbackHostname(url.hostname)) {
+    return true;
+  }
+  if (url.origin === 'null') return false;
+  return allowedOrigins.some(allowed => normalizeAllowedOrigin(allowed) === url.origin);
+}
+
+function isAllowedHost(host: string | undefined, allowedHosts: readonly string[]): boolean {
+  if (!host) return false;
+  let hostname: string;
+  try {
+    hostname = new URL(`http://${host}`).hostname;
+  } catch {
+    return false;
+  }
+  if (isLoopbackHostname(hostname)) return true;
+  return allowedHosts.some(allowed => allowed.toLowerCase() === hostname);
+}
+
+/**
+ * validate-http-origin-and-host (BIG-1262): refuses browser requests that
+ * could be driving this server through DNS rebinding. Registered directly
+ * after `createRequestContextMiddleware`, ahead of body parsing, the health
+ * probes, and auth, so a refused request reaches no handler and still carries
+ * `X-Request-Id`.
+ *
+ * - `Origin` (every mode): absent passes (CLI/agent clients); loopback origins
+ *   (`localhost`, `127.0.0.1`, `[::1]`, any port) pass; exact matches in
+ *   `security.allowed_origins` pass; everything else (including `null` and
+ *   unparseable values) gets 403 `FORBIDDEN`.
+ * - `Host` (no token configured): required on every binding to be a loopback
+ *   name or listed in `security.allowed_hosts` (port ignored), except on the
+ *   `/health/live` and `/health/ready` probes.
+ * - `Host` (token configured): checked only when `security.allowed_hosts` is
+ *   non-empty.
+ */
+export function createOriginHostMiddleware(
+  config: BrainConfig,
+  logger?: pino.Logger,
+  metrics?: MetricsCollector,
+) {
+  // Callers that build config by hand (bypassing Zod defaults) get empty lists.
+  const allowedOrigins = config.security.allowed_origins ?? [];
+  const allowedHosts = config.security.allowed_hosts ?? [];
+  const tokenEnv = config.transport.http.bearer_token_env;
+  const hasToken = Boolean(process.env[tokenEnv]);
+  const checkHost = !hasToken || allowedHosts.length > 0;
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const log = logger ? requestLogger(req, logger) : undefined;
+    const origin = req.headers.origin;
+
+    if (origin !== undefined && !isAllowedOrigin(origin, allowedOrigins)) {
+      log?.warn({ event: 'origin_rejected', origin, path: req.path });
+      metrics?.incCounter('bhgbrain_http_origin_rejected_total', 1, { reason: 'origin' });
+      res.status(403).json(
+        forbidden('Origin header is not allowed; use a loopback origin or add the origin to security.allowed_origins in config.json').toEnvelope(),
+      );
+      return;
+    }
+
+    if (checkHost && !HEALTH_PROBE_PATH_RE.test(req.path)) {
+      const host = req.headers.host;
+      if (!isAllowedHost(host, allowedHosts)) {
+        log?.warn({ event: 'host_rejected', host: host ?? 'none', path: req.path });
+        metrics?.incCounter('bhgbrain_http_origin_rejected_total', 1, { reason: 'host' });
+        res.status(403).json(
+          forbidden('Host header is not allowed; use a loopback host or add the host name to security.allowed_hosts in config.json').toEnvelope(),
+        );
+        return;
+      }
+    }
+
+    next();
+  };
 }
 
 // -- Rate limiting middleware --

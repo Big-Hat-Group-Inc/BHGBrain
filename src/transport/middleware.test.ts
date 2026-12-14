@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as nodeCrypto from 'node:crypto';
 import {
   createAuthMiddleware, createRateLimitMiddleware, validateExternalAuthBinding,
-  createRequestContextMiddleware, getRequestContext, requestLogger,
+  createRequestContextMiddleware, createOriginHostMiddleware, getRequestContext, requestLogger,
 } from './middleware.js';
 import type { BrainConfig } from '../config/index.js';
 import type { MetricsCollector } from '../health/metrics.js';
@@ -343,6 +343,212 @@ describe('transport middleware hardening', () => {
     const resBUnaffected = createResponseDouble() as unknown as Response;
     middlewareB(req, resBUnaffected, vi.fn());
     expect(resBUnaffected.status).toHaveBeenCalledWith(429);
+  });
+});
+
+// validate-http-origin-and-host (BIG-1262) tasks 2.1-2.4.
+describe('createOriginHostMiddleware (validate-http-origin-and-host)', () => {
+  const savedToken = process.env.BHGBRAIN_TOKEN;
+
+  afterEach(() => {
+    if (savedToken === undefined) {
+      delete process.env.BHGBRAIN_TOKEN;
+    } else {
+      process.env.BHGBRAIN_TOKEN = savedToken;
+    }
+  });
+
+  function buildMiddleware(overrides?: {
+    token?: string;
+    bindHost?: string;
+    security?: Record<string, unknown>;
+    omitLists?: boolean;
+  }) {
+    if (overrides?.token === undefined) {
+      delete process.env.BHGBRAIN_TOKEN;
+    } else {
+      process.env.BHGBRAIN_TOKEN = overrides.token;
+    }
+    const logger = { warn: vi.fn() } as unknown as pino.Logger;
+    const metrics = { incCounter: vi.fn() } as unknown as MetricsCollector;
+    const config = {
+      transport: { http: { host: overrides?.bindHost ?? '127.0.0.1', bearer_token_env: 'BHGBRAIN_TOKEN' } },
+      security: {
+        ...(overrides?.omitLists ? {} : { allowed_origins: [], allowed_hosts: [] }),
+        ...overrides?.security,
+      },
+    } as unknown as BrainConfig;
+    return { middleware: createOriginHostMiddleware(config, logger, metrics), logger, metrics };
+  }
+
+  function run(
+    middleware: ReturnType<typeof createOriginHostMiddleware>,
+    reqInit: { path?: string; headers?: Record<string, string> },
+  ) {
+    const req = { path: '/tool/recall', headers: {}, ...reqInit } as unknown as Request;
+    const res = createResponseDouble() as unknown as Response;
+    const next = vi.fn() as unknown as NextFunction;
+    middleware(req, res, next);
+    return { req, res, next };
+  }
+
+  describe('Origin rule (task 2.1)', () => {
+    it('allows a request with no Origin header', () => {
+      const { middleware } = buildMiddleware({ token: 'secret' });
+      const { next, res } = run(middleware, { headers: { host: 'localhost:3721' } });
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      'http://localhost:5173',
+      'http://localhost',
+      'http://127.0.0.1',
+      'http://127.0.0.1:3721',
+      'http://[::1]:8080',
+      'https://localhost:8443',
+    ])('allows loopback origin %s', (origin) => {
+      const { middleware } = buildMiddleware({ token: 'secret' });
+      const { next, res } = run(middleware, { headers: { origin } });
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+    });
+
+    it('allows an exact allow-listed origin', () => {
+      const { middleware } = buildMiddleware({
+        token: 'secret',
+        security: { allowed_origins: ['https://tools.example'] },
+      });
+      const allowed = run(middleware, { headers: { origin: 'https://tools.example' } });
+      expect(allowed.next).toHaveBeenCalledTimes(1);
+      expect(allowed.res.status).not.toHaveBeenCalled();
+
+      const otherPort = run(middleware, { headers: { origin: 'https://tools.example:8443' } });
+      expect(otherPort.next).not.toHaveBeenCalled();
+      expect(otherPort.res.status).toHaveBeenCalledWith(403);
+    });
+
+    it.each([
+      'null',
+      'not-a-url',
+      '',
+      'http://attacker.example:3721',
+      'http://localhost.attacker.example',
+      'http://127.0.0.1.attacker.example',
+      'http://localhost@attacker.example',
+    ])('refuses disallowed origin %j with 403 even when a token is set', (origin) => {
+      const { middleware, logger, metrics } = buildMiddleware({ token: 'secret' });
+      const { next, res } = run(middleware, { path: '/mcp', headers: { origin, host: 'localhost:3721' } });
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith({
+        error: { code: 'FORBIDDEN', message: expect.stringContaining('security.allowed_origins'), retryable: false },
+      });
+      expect(logger.warn).toHaveBeenCalledWith({ event: 'origin_rejected', origin, path: '/mcp' });
+      expect(metrics.incCounter).toHaveBeenCalledWith('bhgbrain_http_origin_rejected_total', 1, { reason: 'origin' });
+    });
+
+    it('treats missing allowed_origins / allowed_hosts keys on a hand-built config as empty', () => {
+      const { middleware } = buildMiddleware({ token: 'secret', omitLists: true });
+      const foreignOrigin = run(middleware, { headers: { origin: 'https://tools.example' } });
+      expect(foreignOrigin.next).not.toHaveBeenCalled();
+      expect(foreignOrigin.res.status).toHaveBeenCalledWith(403);
+
+      const arbitraryHost = run(middleware, { headers: { host: 'anything.example' } });
+      expect(arbitraryHost.next).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Host rule keyed on token presence (task 2.2)', () => {
+    it.each(['127.0.0.1', '0.0.0.0'])('without a token on bind %s, allows loopback Host values with any port', (bindHost) => {
+      const { middleware } = buildMiddleware({ bindHost });
+      for (const host of ['localhost:3721', '127.0.0.1:3721', '[::1]:3721', 'localhost', '[::1]']) {
+        const { next, res } = run(middleware, { headers: { host } });
+        expect(next).toHaveBeenCalledTimes(1);
+        expect(res.status).not.toHaveBeenCalled();
+      }
+    });
+
+    it.each(['127.0.0.1', '0.0.0.0'])('without a token on bind %s, refuses a non-loopback Host even with no Origin', (bindHost) => {
+      const { middleware } = buildMiddleware({ bindHost });
+      const { next, res } = run(middleware, { path: '/resource', headers: { host: 'attacker.example:3721' } });
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+      expect(res.json).toHaveBeenCalledWith({
+        error: { code: 'FORBIDDEN', message: expect.stringContaining('security.allowed_hosts'), retryable: false },
+      });
+    });
+
+    it('without a token, refuses a missing Host header', () => {
+      const { middleware } = buildMiddleware();
+      const { next, res } = run(middleware, { headers: {} });
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+    });
+
+    it('without a token, refuses a Host that only starts like a loopback name', () => {
+      const { middleware } = buildMiddleware();
+      const { next, res } = run(middleware, { headers: { host: 'localhost.attacker.example:3721' } });
+      expect(next).not.toHaveBeenCalled();
+      expect(res.status).toHaveBeenCalledWith(403);
+    });
+
+    it('without a token, allows a Host listed in allowed_hosts with any port', () => {
+      const { middleware } = buildMiddleware({ security: { allowed_hosts: ['brain.local'] } });
+      const { next, res } = run(middleware, { headers: { host: 'brain.local:3721' } });
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+    });
+
+    it('with a token and an empty allowed_hosts list, does not check Host', () => {
+      const { middleware } = buildMiddleware({ token: 'secret' });
+      const { next, res } = run(middleware, { headers: { host: 'attacker.example:3721' } });
+      expect(next).toHaveBeenCalledTimes(1);
+      expect(res.status).not.toHaveBeenCalled();
+    });
+
+    it('with a token and a non-empty allowed_hosts list, enforces Host including missing header', () => {
+      const { middleware } = buildMiddleware({ token: 'secret', security: { allowed_hosts: ['bhgbrain'] } });
+
+      expect(run(middleware, { headers: { host: 'bhgbrain' } }).next).toHaveBeenCalledTimes(1);
+      expect(run(middleware, { headers: { host: 'bhgbrain:3721' } }).next).toHaveBeenCalledTimes(1);
+
+      const other = run(middleware, { path: '/mcp', headers: { host: 'other.example' } });
+      expect(other.next).not.toHaveBeenCalled();
+      expect(other.res.status).toHaveBeenCalledWith(403);
+
+      const missing = run(middleware, { headers: {} });
+      expect(missing.next).not.toHaveBeenCalled();
+      expect(missing.res.status).toHaveBeenCalledWith(403);
+    });
+  });
+
+  describe('health probe exemption and observability (tasks 2.3, 2.4)', () => {
+    it.each(['/health/live', '/health/ready'])('exempts %s from the Host rule but not the Origin rule', (path) => {
+      const { middleware } = buildMiddleware();
+      const probe = run(middleware, { path, headers: { host: '10.0.0.12:3721' } });
+      expect(probe.next).toHaveBeenCalledTimes(1);
+      expect(probe.res.status).not.toHaveBeenCalled();
+
+      const foreignOrigin = run(middleware, {
+        path,
+        headers: { host: '10.0.0.12:3721', origin: 'http://attacker.example' },
+      });
+      expect(foreignOrigin.next).not.toHaveBeenCalled();
+      expect(foreignOrigin.res.status).toHaveBeenCalledWith(403);
+    });
+
+    it('logs host_rejected with the refused host and path and increments the host counter', () => {
+      const { middleware, logger, metrics } = buildMiddleware();
+      const { next } = run(middleware, { path: '/resource', headers: { host: 'attacker.example:3721' } });
+      expect(next).not.toHaveBeenCalled();
+      expect(logger.warn).toHaveBeenCalledWith({
+        event: 'host_rejected',
+        host: 'attacker.example:3721',
+        path: '/resource',
+      });
+      expect(metrics.incCounter).toHaveBeenCalledWith('bhgbrain_http_origin_rejected_total', 1, { reason: 'host' });
+    });
   });
 });
 

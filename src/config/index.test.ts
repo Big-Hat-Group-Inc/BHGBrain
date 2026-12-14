@@ -1109,6 +1109,57 @@ describe('security.rate_limit_max_buckets config (bound-qdrant-http-runtime)', (
   });
 });
 
+// validate-http-origin-and-host (BIG-1262) task 1.1: security.allowed_origins
+// and security.allowed_hosts config.
+describe('security.allowed_origins and security.allowed_hosts config (validate-http-origin-and-host)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function writeConfig(raw: unknown): string {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-config-'));
+    const path = join(dir, 'config.json');
+    tempDirs.push(dir);
+    writeFileSync(path, JSON.stringify(raw, null, 2), 'utf-8');
+    return path;
+  }
+
+  it('defaults both lists to empty when a config file omits them', () => {
+    const configPath = writeConfig({ security: { rate_limit_rpm: 50 } });
+    const config = loadConfig(configPath);
+    expect(config.security.allowed_origins).toEqual([]);
+    expect(config.security.allowed_hosts).toEqual([]);
+  });
+
+  it('loads configured origin and host lists', () => {
+    const configPath = writeConfig({
+      security: {
+        allowed_origins: ['https://tools.example', 'http://localhost:5173'],
+        allowed_hosts: ['brain.local', 'bhgbrain'],
+      },
+    });
+    const config = loadConfig(configPath);
+    expect(config.security.allowed_origins).toEqual(['https://tools.example', 'http://localhost:5173']);
+    expect(config.security.allowed_hosts).toEqual(['brain.local', 'bhgbrain']);
+  });
+
+  it('rejects non-array values for either list', () => {
+    const badOrigins = writeConfig({ security: { allowed_origins: 'https://tools.example' } });
+    expect(() => loadConfig(badOrigins)).toThrow(/allowed_origins/);
+
+    const badHosts = writeConfig({ security: { allowed_hosts: 'brain.local' } });
+    expect(() => loadConfig(badHosts)).toThrow(/allowed_hosts/);
+
+    const nonStringEntry = writeConfig({ security: { allowed_hosts: [3721] } });
+    expect(() => loadConfig(nonStringEntry)).toThrow(/allowed_hosts/);
+  });
+});
+
 function makeConfig(deviceId?: string): BrainConfig {
   return {
     device: { id: deviceId },
