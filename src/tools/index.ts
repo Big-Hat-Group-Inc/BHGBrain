@@ -101,7 +101,7 @@ function parseInput<T>(schema: { parse: (d: unknown) => T }, data: unknown): T {
 export async function handleTool(
   ctx: ToolContext,
   toolName: string,
-  args: unknown,
+  args: unknown = {}, // MCP `arguments` and the REST body are optional; omitted means "use the schema defaults"
   clientId = 'unknown',
   // strengthen-operational-observability task 1.5: a request/session-scoped
   // child logger (carrying `request_id`/`session_id`/trusted client

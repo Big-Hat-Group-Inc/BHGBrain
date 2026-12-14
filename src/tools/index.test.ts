@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { handleTool, type ToolContext } from './index.js';
+import { buildMcpServer } from '../transport/mcp-server.js';
+import type { ResourceHandler } from '../resources/index.js';
 import { embeddingUnavailable, internal } from '../errors/index.js';
 import type { StorageManager } from '../storage/index.js';
 import type { EmbeddingProvider } from '../embedding/index.js';
@@ -3134,6 +3138,43 @@ describe('read-only tool split (separate-read-and-write-tool-actions)', () => {
     expect(page2.items.map(i => i.id)).toEqual(['r2']);
     expect(page2.cursor).toBe('2026-01-02T00:00:00.000Z|r2');
     expect(page3).toEqual({ items: [], cursor: null });
+  });
+
+  for (const tool of ['collections_list', 'category_get', 'review_list']) {
+    it(`${tool} called over MCP without arguments uses its defaults`, async () => {
+      const { ctx, storage } = makeReadCtx();
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() };
+      logger.child.mockReturnValue(logger);
+      ctx.logger = logger as unknown as pino.Logger;
+
+      const server = buildMcpServer(ctx, { handle: vi.fn() } as unknown as ResourceHandler);
+      const client = new Client({ name: 'test-client', version: '0.0.0' });
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      const omitted = await client.callTool({ name: tool });
+      const empty = await client.callTool({ name: tool, arguments: {} });
+
+      expect(omitted.isError).toBeFalsy();
+      expect(omitted.structuredContent).toBeDefined();
+      expect(omitted.structuredContent).toEqual(empty.structuredContent);
+      if (tool === 'collections_list') {
+        expect(storage.sqlite.listCollections).toHaveBeenNthCalledWith(1, 'global');
+      }
+      if (tool === 'review_list') {
+        expect(storage.sqlite.listReviewDue).toHaveBeenNthCalledWith(1, 'global', expect.any(String), 20, undefined);
+      }
+
+      await client.close();
+      await server.close();
+    });
+  }
+
+  it('still rejects omitted arguments for a tool with required input', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'relate_list', undefined, 'c1') as BrainErrorEnvelope;
+
+    expect(result.error.code).toBe('INVALID_INPUT');
   });
 
   it('relate_list returns the legacy relate list payload', async () => {
