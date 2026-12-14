@@ -1833,7 +1833,7 @@ Der Server führt einen geplanten Bereinigungsauftrag aus (Standard: täglich um
 
 1. **Abgelaufene Erinnerungen identifizieren:** SQLite nach allen Erinnerungen abfragen, bei denen `decay_eligible = true` UND `expires_at < now()`. Nur `T2`/`T3` sind für direktes Archivieren-und-Löschen berechtigt:
    - `T0` ist immer ausgeschlossen (T0 ist nie verfallsberechtigt).
-   - `T1` wird nie direkt gelöscht. Abgelaufene oder `review_due`-überfällige `T1`-Erinnerungen werden stattdessen im GC-Ergebnis als **Review-Kandidaten** ausgewiesen, damit ein Operator entscheiden kann, ob sie befördert, neu gespeichert oder manuell gelöscht werden — oder sie über MCP mit dem Tool `review` (`action: "list"` / `"keep"` / `"archive"`; siehe [MCP-Tools-Referenz](#mcp-tools-referenz)) auflisten und disponieren.
+   - `T1` wird nie direkt gelöscht. Abgelaufene oder `review_due`-überfällige `T1`-Erinnerungen werden stattdessen im GC-Ergebnis als **Review-Kandidaten** ausgewiesen, damit ein Operator entscheiden kann, ob sie befördert, neu gespeichert oder manuell gelöscht werden — oder sie über MCP mit `review_list` auflisten und mit dem Tool `review` (`action: "keep"` / `"archive"`; siehe [MCP-Tools-Referenz](#mcp-tools-referenz)) disponieren.
 
 2. **Vor dem Löschen archivieren (wenn aktiviert):** Für jeden `T2`/`T3`-Kandidaten wird ein Zusammenfassungsdatensatz in die Tabelle `memory_archive` geschrieben und ein eigenständiges `ARCHIVE`-Audit-Ereignis protokolliert:
 
@@ -1886,7 +1886,7 @@ memory_revisions {
 
 Nur T0-Erinnerungen haben einen Revisionsverlauf. Die Vektoreinbettung in Qdrant spiegelt immer nur den aktuellen Inhalt wider.
 
-Der Revisionsverlauf ist über das Tool `revisions` (`action: "list"`) oder die Ressource `memory://{id}/revisions` lesbar, neueste zuerst. `revisions` (`action: "revert"`) stellt den Inhalt einer Erinnerung auf eine gewählte vorherige Revision zurück — mit erneutem Embedding, erneutem Upsert des Vektors und dem Anhängen (nicht Überschreiben) des Reverts selbst als neuer Verlaufseintrag — und protokolliert ein `REVISE`-Audit-Ereignis mit der Quellrevision. Siehe [MCP-Tools-Referenz](#mcp-tools-referenz) und [MCP-Ressourcen](#mcp-ressourcen).
+Der Revisionsverlauf ist über das Tool `revisions_list` oder die Ressource `memory://{id}/revisions` lesbar, neueste zuerst. `revisions` (`action: "revert"`) stellt den Inhalt einer Erinnerung auf eine gewählte vorherige Revision zurück — mit erneutem Embedding, erneutem Upsert des Vektors und dem Anhängen (nicht Überschreiben) des Reverts selbst als neuer Verlaufseintrag — und protokolliert ein `REVISE`-Audit-Ereignis mit der Quellrevision. Siehe [MCP-Tools-Referenz](#mcp-tools-referenz) und [MCP-Ressourcen](#mcp-ressourcen).
 
 #### Stale-Markierung (Konsolidierungsdurchgang)
 
@@ -3212,7 +3212,7 @@ wie die `results` von `recall` — `truncated: true` markiert eine Antwort, bei 
 nachfolgende (ältere) Revisionen bei einer Erinnerung mit langer Historie weggelassen
 werden mussten.
 
-Für stdio-Clients ohne Ressourcen-Unterstützung liefert die Aktion `list` des `revisions`-Tools dieselben Daten (siehe [MCP-Tools-Referenz](#mcp-tools-referenz)).
+Für stdio-Clients ohne Ressourcen-Unterstützung liefert das Tool `revisions_list` dieselben Daten (siehe [MCP-Tools-Referenz](#mcp-tools-referenz)).
 
 ---
 
@@ -3446,18 +3446,39 @@ Schreib-Tools, deren Änderungen über die Server-Tools rückgängig gemacht ode
 angewendet werden können, sind `destructiveHint: false` (`tag`, `feedback`, `relate`,
 `repair`).
 
-**outputSchema:** `recall`, `search`, `remember` und die fünf Read-only-Tools
-(`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`)
-deklarieren ein `outputSchema`, das die Form ihres `structuredContent` beschreibt,
-sodass MCP-Clients Ergebnisse validieren können, statt nur den Text-Block als JSON
-zu parsen. Die Ergebnisformen der übrigen Schreib-Tools sind aktionsabhängig und
-noch nicht schema-beschrieben.
+**Server-Anweisungen:** Auf beiden Transportwegen (stdio und Streamable HTTP `/mcp`)
+gibt der Server im MCP-`initialize`-Ergebnis einen `instructions`-String zurück
+(1.272 Zeichen, Budget ≤ 1.500). Er erklärt dem Modell, was BHGBrain speichert,
+vor Antworten auf Fragen zu früheren Sitzungen `recall` aufzurufen, `search` für
+Stichwort-/Volltextsuche, einen bestimmten Modus oder archivierte Erinnerungen zu
+bevorzugen, dauerhafte Fakten und Entscheidungen mit `remember` zu speichern (kein
+Smalltalk oder Geheimnisse), dass ein korrigierendes `remember` eine frühere
+Erinnerung ersetzen kann, und dass destruktive Aktionen die Anfrage des Benutzers
+erfordern. Außerdem nennt er die **Namensraum-Standardwerte**: `remember`, `recall`,
+`search`, `collections`, `collections_list`, `review_list` und `consolidate`
+verwenden standardmäßig `global`; `bootstrap` und `import` verwenden `profile`
+(übergeben Sie `namespace: "profile"` an `recall`/`search`, um deren Einträge zu
+finden); `forget`, `tag`, `revisions`, `revisions_list`, `review`, `feedback`,
+`relate` und `relate_list` suchen per `id` ohne Namensraum-Argument;
+`category`, `category_get`, `backup` und `repair` sind nicht namensraum-gebunden.
+
+**outputSchema:** Jedes Tool deklariert ein `outputSchema` mit Wurzeltyp
+`type: "object"`, das die Form seines `structuredContent` beschreibt, sodass
+MCP-Clients Ergebnisse validieren und typisieren können, statt nur den Text-Block
+als JSON zu parsen. Tools mit einer einzigen Ergebnisform verwenden ein einfaches
+Objektschema; Tools, deren Ergebnis je nach Aktion, Modus oder Option variiert
+(`collections`, `category`, `category_get`, `backup`, `bootstrap`, `import`,
+`review`, `relate`, `repair`, `consolidate`), verwenden `anyOf` mit einem benannten
+Zweig pro Form (niemals `oneOf`, weil sich Formen wie `collections`-`create` und
+`delete` überschneiden). Jeder Zweig lässt `additionalProperties` offen. Ein
+SDK-Client-Konformitätstest ruft jedes Tool für jede distincte Ergebnisform auf,
+und die serialisierte `tools/list`-Nutzlast ist durch einen Größentest begrenzt.
 
 ---
 
 ### `remember` — Erinnerung speichern
 
-Inhalt in BHGBrain mit automatischer Deduplizierung, Normalisierung, Einbettung und Stufenklassifizierung speichern.
+Eine dauerhafte Tatsache, Entscheidung oder Präferenz für spätere Sitzungen mit automatischer Deduplizierung, Normalisierung, Einbettung und Stufenklassifizierung speichern. Für dauerhaftes Benutzer- oder Projektwissen, nicht für flüchtigen Smalltalk oder Geheimnisse; eine Korrektur kann eine frühere Erinnerung ersetzen. Standardmäßig Namensraum `global` und Sammlung `general`. Über MCP wird `{ "results": [{ "id", "summary", "type", "operation", "merged_with_id"?, "created_at" }] }` zurückgegeben.
 
 **Eingabe:**
 
@@ -3576,7 +3597,7 @@ zwischen Array und Objekt zu unterscheiden, bevor `extraction_enabled` aktiviert
 
 ### `recall` — Semantischer Recall
 
-Die relevantesten Erinnerungen für eine Abfrage mithilfe semantischer (Vektor-) Ähnlichkeitssuche mit optionaler Filterung abrufen.
+Aktive Erinnerungen per semantischer (Vektor-)Ähnlichkeit zu einer natürlichsprachlichen Anfrage abrufen, optional gefiltert nach Sammlung, Typ, Tags, Zeitraum oder Ein-Hop-Verknüpfungen. Bevorzugen Sie `recall` vor Antworten auf Fragen, die von früheren Sitzungen abhängen; verwenden Sie stattdessen [`search`](#search--multi-modus-suche), wenn Sie Stichwörter, Volltext-/Hybrid-Modi oder archivierte Erinnerungen benötigen. Standardmäßig Namensraum `global`. Gibt `{ "results": [...], "truncated" }` zurück.
 
 **Eingabe:**
 
@@ -3647,7 +3668,7 @@ Treffer benötigt, sollte stattdessen die Abfrage eingrenzen oder `limit` senken
 
 ### `forget` — Erinnerung löschen
 
-Eine bestimmte Erinnerung dauerhaft per UUID löschen. Entfernt aus sowohl SQLite als auch Qdrant. Erstellt einen Audit-Protokolleintrag.
+Eine bestimmte Erinnerung und ihren Vektor dauerhaft per UUID löschen, ohne Archivierung, mit Audit-Protokolleintrag. Nur verwenden, wenn der Benutzer das Entfernen einer bestimmten Erinnerung verlangt; zum Entfernen einer ganzen Sammlung `collections` mit `action: "delete"` verwenden. Findet die Erinnerung namensraumübergreifend per ID (kein `namespace`-Argument). Gibt `{ "deleted", "id" }` zurück.
 
 **Eingabe:**
 
@@ -3670,7 +3691,7 @@ Gibt `NOT_FOUND`-Fehler zurück, wenn die ID nicht existiert oder bereits archiv
 
 ### `search` — Multi-Modus-Suche
 
-Erinnerungen mithilfe semantischer, Volltext- oder Hybrid-Modi durchsuchen. Bietet mehr Kontrolle als `recall` und unterstützt höhere Ergebnislimits.
+Erinnerungen im `semantic`-, `fulltext`- (Stichwort/BM25) oder `hybrid`-Modus (Standard) durchsuchen, optional mit `include_archived: true`, um archivierte Zusammenfassungstreffer anzuhängen. Bevorzugen Sie `search` für exakte Begriffe, einen gewählten Modus oder archivierte Erinnerungen; verwenden Sie stattdessen [`recall`](#recall--semantischer-recall) für semantische Suche mit Typ-/Tag-Filtern oder verknüpften Nachbarn. Standardmäßig Namensraum `global`. Gibt `{ "results": [...], "degraded", "truncated" }` zurück.
 
 **Eingabe:**
 
@@ -3691,7 +3712,7 @@ Erinnerungen mithilfe semantischer, Volltext- oder Hybrid-Modi durchsuchen. Biet
 
 ### `tag` — Tags verwalten
 
-Tags zu einer Erinnerung hinzufügen oder entfernen und/oder sie pinnen oder entpinnen. Tags und Pin-Status werden atomar aktualisiert; Inhalt und Einbettung der Erinnerung sind nicht betroffen.
+Tags an einer vorhandenen Erinnerung hinzufügen oder entfernen oder sie für `memory://inject` pinnen/entpinnen, ohne Inhalt oder Einbettung zu ändern. Dient zur Organisation und Kuratierung nach dem Speichern; Änderungen sind umkehrbar (`destructiveHint: false`). Findet die Erinnerung namensraumübergreifend per ID. Gibt `{ "id", "tags" }` mit der aktualisierten Tag-Liste zurück.
 
 **Eingabe:**
 
@@ -3717,9 +3738,7 @@ Gibt `INVALID_INPUT` zurück, wenn das Hinzufügen von Tags das Limit von 20 Tag
 
 ### `collections` — Sammlungen verwalten
 
-Sammlungen innerhalb eines Namensraums erstellen oder löschen. Zum Auflisten von
-Sammlungen verwenden Sie das Read-only-Tool
-[`collections_list`](#collections_list--sammlungen-auflisten).
+Verwaltet Sammlungen in einem Namensraum (Standard: `global`). `action: "create"` registriert eine Sammlung für `remember` oder `import`; `action: "delete"` entfernt eine Sammlung (mit `force: true` werden auch alle darin enthaltenen Erinnerungen dauerhaft gelöscht). Gibt `{ "ok", "namespace", "name" }` bei `create` zurück, bei `delete` zusätzlich `deleted_memory_count`. Zum Auflisten von Sammlungen und Anzahlen verwenden Sie [`collections_list`](#collections_list--sammlungen-auflisten).
 
 **Eingabe:**
 
@@ -3755,8 +3774,10 @@ Sammlungen verwenden Sie das Read-only-Tool
 
 ### `collections_list` — Sammlungen auflisten
 
-Read-only (`readOnlyHint: true`). Listet Sammlungen in einem Namensraum mit ihrer Anzahl
-aktiver Erinnerungen auf. Deklariert ein `outputSchema`.
+Read-only (`readOnlyHint: true`). Listet Sammlungen in einem Namensraum (Standard: `global`)
+mit ihrer Anzahl aktiver Erinnerungen auf. Nützlich vor dem Erstellen einer Sammlung oder
+beim Wählen eines `collection`-Filters für `remember`, `recall` oder `search`. Gibt
+`{ "collections": [{ "name", "count" }], "truncated" }` zurück.
 
 **Eingabe:**
 
@@ -3811,7 +3832,8 @@ zum Auflisten aller Kategorien verwenden Sie das Read-only-Tool
 
 Read-only (`readOnlyHint: true`). Liest den vollständigen Inhalt einer Kategorie, wenn
 `name` angegeben ist, oder listet alle Kategorien mit 200-Zeichen-Vorschauen auf, wenn
-`name` weggelassen wird. Deklariert ein `outputSchema`.
+`name` weggelassen wird. Prüfen Sie damit bestehende Regeln, bevor Sie sie mit `category`
+anwenden oder aktualisieren.
 
 **Eingabe:**
 
@@ -3909,7 +3931,7 @@ Die Aufbewahrung von Sicherungsdateien (`backup.retention.max_count`/`max_age_da
 
 ### `bootstrap` — Interaktives Onboarding
 
-Führt ein zustandsbehaftetes 10-Abschnitte-Interview durch, um Ihr Arbeitsprofil aufzubauen. Unterstützt Pause/Fortsetzung über Sitzungen hinweg.
+Führt ein zustandsbehaftetes 10-Abschnitte-Onboarding-Interview durch, das Profil-Erinnerungen speichert (Namensraum-Standard: `profile` — übergeben Sie `namespace: "profile"` an `recall` oder `search`, um gespeicherte Antworten zu lesen). Unterstützt Pause/Fortsetzung über Sitzungen hinweg. `start`/`submit` geben den aktuellen/nächsten Abschnitt mit Fragen und Fortschritt (oder einer Abschlusszusammenfassung) zurück, `status` gibt `{ "exists", ... }`-Fortschritt zurück (mit nullablem `last_updated`), und `reset` gibt `{ "section", "message", "memories_removed" }` zurück.
 
 **Eingabe:**
 
@@ -3936,6 +3958,7 @@ Führt ein zustandsbehaftetes 10-Abschnitte-Interview durch, um Ihr Arbeitsprofi
   "current_section": 1,
   "title": "Identity & Role",
   "questions": ["What is your full name...?", "..."],
+  "instructions": "Answer the questions for Section 1: Identity & Role. Then call bootstrap with action: \"submit\", section: 1, and your answers.",
   "progress": { "complete": 0, "total": 10 }
 }
 ```
@@ -3949,7 +3972,7 @@ Führt ein zustandsbehaftetes 10-Abschnitte-Interview durch, um Ihr Arbeitsprofi
 
 ### `import` — Massenimport von Profilen
 
-Importiert ein strukturiertes Profil- oder Freiform-Dokument in einem Schritt als einzelne Erinnerungen.
+Importiert ein 10-Abschnitte-`profile`- oder `freeform`-Dokument als einzelne Erinnerungen und teilt langen Text auf. Standardmäßig Namensraum `profile` (übergeben Sie `namespace: "profile"` an `recall` oder `search`, um sie zu finden). Gibt `{ "dry_run", "format", "memories_created", "duplicates_skipped", "collections", "sections_processed"?, "sections_ignored"?, "previews"? (Dry-Run), "failed"?, "failures"? }` zurück.
 
 **Eingabe:**
 
@@ -3977,7 +4000,22 @@ Importiert ein strukturiertes Profil- oder Freiform-Dokument in einem Schritt al
 - `format: "profile"` erkennt `## N.`-Abschnittsüberschriften und ordnet jede der korrekten Collection, Stufe, Typ, Wichtigkeit und Tags zu.
 - `format: "freeform"` teilt nach Überschriften und Absatzgrenzen mit Standard-Metadaten (Collection: `general`, Stufe: `T2`).
 - Die Duplikaterkennung greift über die bestehende Schreibpipeline — identischer Inhalt ergibt `NOOP`, aber Inhalt, der eine vorhandene Erinnerung invalidiert, ihr widerspricht oder ihr sehr ähnlich ist, kann sie `DELETE`en oder `UPDATE`n (überschreiben), daher ist `import` mit `destructiveHint: true` annotiert (verwenden Sie `dry_run: true` für eine Vorschau).
-- `dry_run: true` gibt Erinnerungsvorschauen ohne Schreibvorgänge zurück.
+- `dry_run: true` gibt Erinnerungsvorschauen ohne Schreibvorgänge zurück:
+
+  ```json
+  {
+    "dry_run": true,
+    "format": "profile",
+    "memories_created": 1,
+    "duplicates_skipped": 0,
+    "collections": ["identity"],
+    "sections_processed": 1,
+    "sections_ignored": [11],
+    "previews": [
+      { "content_snippet": "My name is Ada Lovelace...", "collection": "identity", "type": "semantic", "retention_tier": "T0", "tags": ["identity", "role", "profile"], "section": 1 }
+    ]
+  }
+  ```
 - Überschriften, die außerhalb der 10 speicher-zugeordneten Abschnitte nummeriert sind (z. B. ein Dokument, das gegen eine ältere 12-Abschnitte-Vorlage geschrieben wurde), werden nicht stillschweigend verworfen — ihre Nummern werden in `sections_ignored` gemeldet, damit Sie wissen, dass Inhalt übersprungen wurde, statt ihn unbemerkt zu verlieren.
 - Wenn [`remember`](#remember--erinnerung-speichern) Ihren Inhalt wegen Überschreitung von `pipeline.long_content_threshold_chars` abgelehnt hat, verwenden Sie stattdessen `import` mit `format: "freeform"` — es teilt das Dokument nach Überschriften-/Absatzgrenzen und bettet jeden Abschnitt einzeln ein, wodurch das Problem eines einzelnen Matsch-Vektors vermieden wird, vor dem der Schwellenwert von `remember` schützt.
 - Ein geparster Abschnitt, der länger als `import.max_chunk_chars` (Standard `8000`) ist, wird deterministisch in Stücke dieser Zeichenzahl aufgeteilt, statt als ein überlanger Abschnitt eingebettet oder ganz abgelehnt zu werden — jedes Stück wird weiterhin zu einem eigenen Erinnerungskandidaten.
@@ -4019,7 +4057,7 @@ Setzt den Inhalt einer Erinnerung auf eine vorherige Revision zurück. Die Namen
 
 ### `revisions_list` — Revisionsverlauf auflisten
 
-Read-only (`readOnlyHint: true`). Listet den Revisionsverlauf einer Erinnerung, neueste zuerst. Deklariert ein `outputSchema`.
+Read-only (`readOnlyHint: true`). Listet den Revisionsverlauf einer Erinnerung, neueste zuerst, mit vollständigem historischem Inhalt pro Revision. Rufen Sie es vor `revisions` mit `action: "revert"` auf, um eine Revisionsnummer zu wählen. Gibt `{ "id", "revisions": [...], "truncated" }` zurück.
 
 **Eingabe:**
 
@@ -4098,7 +4136,7 @@ Erstellt eine aktive Erinnerung aus der gespeicherten Zusammenfassung und den Ta
 
 ### `review_list` — Review-Warteschlange auflisten
 
-Read-only (`readOnlyHint: true`). Listet nicht archivierte T1-Erinnerungen auf, die in einem Namensraum zur Überprüfung fällig sind, am längsten fällige zuerst. Deklariert ein `outputSchema`.
+Read-only (`readOnlyHint: true`). Listet nicht archivierte T1-Erinnerungen auf, die in einem Namensraum (Standard: `global`) zur Überprüfung fällig sind, am längsten fällige zuerst, mit Cursor-Paginierung. Dient zum Finden von Erinnerungen zum `keep` oder `archive` mit `review`. Gibt `{ "items": [...], "cursor" }` zurück.
 
 **Eingabe:**
 
@@ -4240,7 +4278,9 @@ neue `AuditOperation` protokolliert — die Kantentabelle selbst, mit `created_a
 ### `relate_list` — Erinnerungskanten auflisten
 
 Read-only (`readOnlyHint: true`). Listet die typisierten Kanten auf, die mit einer
-Erinnerung verbunden sind. Deklariert ein `outputSchema`.
+Erinnerung verbunden sind, standardmäßig in beide Richtungen, optional gefiltert nach
+`relation` oder `direction`. Funktioniert für aktive und archivierte Erinnerungen.
+Gibt `{ "id", "links": [...] }` zurück.
 
 **Eingabe:**
 
@@ -4314,10 +4354,10 @@ Geräte. `mode: "re-embed"` migriert Erinnerungen, deren Embedding-Stempel von
   "points_scanned": 47,
   "already_in_sqlite": 12,
   "skipped_no_content": 3,
-  "recovered": 32,
-  "errors": 0
+  "recovered": 32
 }
 ```
+Bei Angabe von `device_id` enthält `device_id_filter` diese ID und `all_devices` ist `false`; `skipped_device_filter` gibt an, wie viele Punkte der Filter ausgelassen hat. `errors` wird bei leerer Liste weggelassen oder ist ein Array von Fehlerstrings (`["Failed to insert ...: ..."]`), wenn eine Seite oder Zeile fehlgeschlagen ist.
 
 **Hinweise:**
 - Nur Punkte mit `content` in ihrem Qdrant-Payload können wiederhergestellt werden. Vor-1.3-Erinnerungen ohne Inhalt in Qdrant werden als `skipped_no_content` gemeldet.
@@ -4326,7 +4366,22 @@ Geräte. `mode: "re-embed"` migriert Erinnerungen, deren Embedding-Stempel von
 - Die gleichzeitige Angabe von `device_id` und `all_devices: true` wird als ungültige Eingabe abgelehnt.
 - Nach der Wiederherstellung führen Sie `npm run build` aus und starten Sie den Server bei Bedarf neu. Die wiederhergestellten Erinnerungen sind sofort für Suche und Recall verfügbar.
 
-**Ausgabe (`mode: "re-embed"`):**
+**Ausgabe (`mode: "re-embed"`, `dry_run: true`):**
+
+```json
+{
+  "mode": "re-embed",
+  "dry_run": true,
+  "active_identity": "openai/text-embedding-3-small@1536",
+  "expected_identity": "openai/text-embedding-3-large@3072",
+  "include_legacy": false,
+  "would_re_embed": 118
+}
+```
+
+(`expected_identity` ist `null`, wenn noch keine Identität übernommen wurde.)
+
+**Ausgabe (`mode: "re-embed"`, `dry_run: false`):**
 
 ```json
 {
@@ -4412,7 +4467,7 @@ abgeschnitten hat, wird in diesem Aufruf keinem Cluster zugeordnet und beim näc
 **Ausgabe (`action: "merge"`):**
 
 ```json
-{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
+{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [], "failures": [] }
 ```
 
 Bei Erfolg werden die `tags` des Ziels zur Vereinigung seiner eigenen Tags und aller Quell-Tags, seine `importance` wird zum Maximum über Ziel und alle Quellen, und sein `merged_from`-Feld verzeichnet jede zusammengeführte Quell-ID (kommagetrennt, an einen etwaigen vorherigen Wert angehängt — eine Erinnerung kann im Laufe ihres Lebens Ziel mehrerer Konsolidierungen sein). Jede Quelle wird über denselben Übergang archiviert, den die `archive`-Aktion von `review` verwendet: Vektor und Kanten entfernt, nur Zusammenfassung/Tags/Stufe in `memory_archive` aufbewahrt, und ein `ARCHIVE`-Audit-Ereignis mit `action: "consolidate"` und `merged_into` (verweist auf das Ziel) wird aufgezeichnet. Auch die vorherigen `tags`/`importance` des Ziels werden nicht gesichert, daher ist `consolidate` mit `destructiveHint: true` annotiert — der vollständige Quellinhalt kann über die Server-Tools nicht wiederhergestellt werden (`review restore` liefert nur einen Zusammenfassungs-Stub). Lehnt mit `INVALID_INPUT` ab, wenn `target_id` in `source_ids` enthalten ist oder eine Quelle zu einem anderen Namensraum/einer anderen Collection als das Ziel gehört (in diesem Fall wird nichts archiviert), und mit `NOT_FOUND`, wenn eine Quell-ID nie existiert hat. Eine bereits archivierte Quelle wird stillschweigend übersprungen statt abgelehnt, sodass ein erneuter `merge`-Aufruf nach einem teilweise erfolgreichen Versuch sicher ist. Schlägt die Archivierung einer Quelle mittendrin fehl, unterscheiden die Arrays `merged`/`failed` in der Antwort, was erfolgreich war und was nicht — die fehlgeschlagene Quelle bleibt aktiv, nicht sowohl archiviert als auch nicht gelöscht.

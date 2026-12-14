@@ -1717,7 +1717,7 @@ camelCase/PascalCase 形态的品牌名称标记为标签（例如 `GitHub` → 
 
 1. **识别过期记忆：** 查询 SQLite 中所有满足 `decay_eligible = true` 且 `expires_at < now()` 的记忆。只有 `T2`/`T3` 有资格被直接归档并删除：
    - `T0` 始终被排除（T0 永远不具备衰减资格）。
-   - `T1` 永远不会被直接删除。已过期或 `review_due` 已超期的 `T1` 记忆会在 GC 结果中作为**待审核候选项**列出，由操作者决定是晋升、重新保存还是手动删除——或者通过 MCP 使用 `review` 工具（`action: "list"` / `"keep"` / `"archive"`；参见 [MCP 工具参考](#mcp-工具参考)）列出并处置它们。
+   - `T1` 永远不会被直接删除。已过期或 `review_due` 已超期的 `T1` 记忆会在 GC 结果中作为**待审核候选项**列出，由操作者决定是晋升、重新保存还是手动删除——或者通过 MCP 使用 `review_list` 列出它们，并使用 `review` 工具（`action: "keep"` / `"archive"`；参见 [MCP 工具参考](#mcp-工具参考)）进行处置。
 
 2. **删除前归档（若已启用）：** 对每条 `T2`/`T3` 候选记忆，将摘要记录写入 `memory_archive` 表，并记录一条独立的 `ARCHIVE` 审计事件：
 
@@ -1770,7 +1770,7 @@ memory_revisions {
 
 只有 T0 记忆有版本历史。Qdrant 中的向量嵌入始终反映当前内容。
 
-可以通过 `revisions` 工具（`action: "list"`）或 `memory://{id}/revisions` 资源读取版本历史，按最新优先排列。`revisions`（`action: "revert"`）会将记忆内容恢复到所选的历史版本——重新生成嵌入、重新写入向量存储，并将回退操作本身作为一条新的历史记录追加（而非覆盖历史）——同时记录一条携带来源版本号的 `REVISE` 审计事件。参见[MCP 工具参考](#mcp-工具参考)和[MCP 资源](#mcp-资源)。
+可以通过 `revisions_list` 工具或 `memory://{id}/revisions` 资源读取版本历史，按最新优先排列。`revisions`（`action: "revert"`）会将记忆内容恢复到所选的历史版本——重新生成嵌入、重新写入向量存储，并将回退操作本身作为一条新的历史记录追加（而非覆盖历史）——同时记录一条携带来源版本号的 `REVISE` 审计事件。参见[MCP 工具参考](#mcp-工具参考)和[MCP 资源](#mcp-资源)。
 
 #### 过期标记（整合阶段）
 
@@ -2974,7 +2974,7 @@ stdio 传输发送（每个 stdio 连接对应一个长期存活的 `Server`）�
 `revisions` 与 `recall` 的 `results` 一样在 `defaults.max_response_chars` 范围内
 组装——`truncated: true` 表示对于历史较长的记忆，响应省略了末尾（较旧）的版本。
 
-对于不支持资源的 stdio 客户端，可改用 `revisions` 工具的 `list` 动作读取相同数据（参见 [MCP 工具参考](#mcp-工具参考)）。
+对于不支持资源的 stdio 客户端，可改用 `revisions_list` 工具读取相同数据（参见 [MCP 工具参考](#mcp-工具参考)）。
 
 ---
 
@@ -3191,17 +3191,31 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 只保留摘要/标签存根。其更改可以通过服务器工具撤销或重新应用的写入工具标记为
 `destructiveHint: false`（`tag`、`feedback`、`relate`、`repair`）。
 
-**outputSchema：** `recall`、`search`、`remember` 以及五个只读工具
-（`collections_list`、`category_get`、`revisions_list`、`review_list`、`relate_list`）
-声明了描述其 `structuredContent` 形状的 `outputSchema`，使 MCP 客户端可以校验
-结果，而不必只依赖对文本块做 JSON 解析。其余写入工具的结果形状取决于具体动作，
-目前尚未提供 schema 描述。
+**服务器说明（Server instructions）：** 在两种传输方式（stdio 和 Streamable HTTP `/mcp`）下，
+服务器都会在 MCP `initialize` 结果中返回 `instructions` 字符串（1,272 字符，预算上限 ≤ 1,500）。
+它向模型说明 BHGBrain 存储的内容、在回答依赖早期会话的问题前先调用 `recall`、在需要关键词/
+全文匹配、特定搜索模式或已归档记忆时优先使用 `search`、用 `remember` 记录持久的事实与决策
+（而非闲聊或机密）、纠正性的 `remember` 可能会替换早期记忆，以及破坏性操作必须经用户要求才执行。
+它还说明了**命名空间默认值**：`remember`、`recall`、`search`、`collections`、`collections_list`、
+`review_list` 和 `consolidate` 默认使用 `global`；`bootstrap` 和 `import` 默认使用 `profile`
+（向 `recall`/`search` 传入 `namespace: "profile"` 即可找到它们存储的内容）；`forget`、`tag`、
+`revisions`、`revisions_list`、`review`、`feedback`、`relate` 和 `relate_list` 按 `id` 查找，
+无需命名空间参数；`category`、`category_get`、`backup` 和 `repair` 不按命名空间划分。
+
+**outputSchema：** 每个工具都声明了根类型为 `type: "object"` 的 `outputSchema`，描述其
+`structuredContent` 的形状，使 MCP 客户端可以校验并推导结果类型，而不必只依赖对文本块做 JSON
+解析。只有单一结果形状的工具使用普通对象 schema；结果随动作、模式或选项变化的工具
+（`collections`、`category`、`category_get`、`backup`、`bootstrap`、`import`、`review`、`relate`、
+`repair`、`consolidate`）使用 `anyOf`，为每种形状提供一个带标题的分支（绝不使用 `oneOf`，因为
+`collections` 的 `create` 与 `delete` 等形状存在重叠）。每个分支都保持 `additionalProperties`
+开放。SDK 客户端一致性测试会通过真实客户端为每种结果形状调用每个工具，序列化后的 `tools/list`
+大小也由专门的测试设定了上限。
 
 ---
 
 ### `remember`——存储记忆
 
-将内容存储到 BHGBrain，具备自动去重、规范化、嵌入和层级分类功能。
+为后续会话存储持久的事实、决策或偏好，具备自动去重、规范化、嵌入和层级分类功能。用于持久的用户或项目知识，而非短暂闲聊或机密；纠正内容可能会替换早期记忆。默认命名空间为 `global`，默认集合为 `general`。通过 MCP 返回 `{ "results": [{ "id", "summary", "type", "operation", "merged_with_id"?, "created_at" }] }`。
 
 **输入：**
 
@@ -3314,7 +3328,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `recall`——语义召回
 
-使用语义（向量）相似度搜索检索与查询最相关的记忆，支持可选过滤。
+按自然语言查询的语义（向量）相似度检索活跃记忆，可选按集合、类型、标签、日期范围或一跳链接过滤。在回答依赖早期会话的问题前优先使用 `recall`；当需要关键词、全文/混合模式或已归档记忆时，改用 [`search`](#search多模式搜索)。默认命名空间为 `global`。返回 `{ "results": [...], "truncated" }`。
 
 **输入：**
 
@@ -3379,7 +3393,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `forget`——删除记忆
 
-通过 UUID 永久删除特定记忆。从 SQLite 和 Qdrant 中同时移除。创建审计日志条目。
+通过 UUID 永久删除一条记忆及其向量，不归档，并创建审计日志条目。仅在用户要求删除特定记忆时使用；要删除整个集合，请使用 `collections` 的 `action: "delete"`。跨命名空间按 ID 查找记忆（无 `namespace` 参数）。返回 `{ "deleted", "id" }`。
 
 **输入：**
 
@@ -3402,7 +3416,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `search`——多模式搜索
 
-使用语义、全文或混合模式搜索记忆。比 `recall` 提供更多控制，支持更高的结果数量限制。
+使用 `semantic`、`fulltext`（关键词/BM25）或 `hybrid`（默认）模式搜索记忆，可选设置 `include_archived: true` 以追加已归档摘要匹配项。需要精确词条、指定模式或已归档记忆时优先使用 `search`；需要带类型/标签过滤或关联邻居的语义检索时改用 [`recall`](#recall语义召回)。默认命名空间为 `global`。返回 `{ "results": [...], "degraded", "truncated" }`。
 
 **输入：**
 
@@ -3423,7 +3437,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `tag`——管理标签
 
-向记忆添加或移除标签，和/或对其进行固定/取消固定。标签与固定状态会原子性地更新；记忆内容和嵌入不受影响。
+为已有记忆添加或移除标签，或为其固定/取消固定 `memory://inject`，而不改变其内容或嵌入。用于在存储后整理和筛选记忆；更改可逆（`destructiveHint: false`）。跨命名空间按 ID 查找记忆。返回更新后的 `{ "id", "tags" }`。
 
 **输入：**
 
@@ -3449,8 +3463,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `collections`——管理集合
 
-在命名空间内创建或删除集合。要列出集合，请使用只读工具
-[`collections_list`](#collections_list列出集合)。
+管理命名空间内的记忆集合（默认：`global`）。`action: "create"` 为 `remember` 或 `import` 注册集合；`action: "delete"` 删除集合（传入 `force: true` 可同时永久删除其中的记忆）。`create` 返回 `{ "ok", "namespace", "name" }`，`delete` 额外返回 `deleted_memory_count`。要列出集合并查看数量，请使用 [`collections_list`](#collections_list列出集合)。
 
 **输入：**
 
@@ -3486,7 +3499,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `collections_list`——列出集合
 
-只读（`readOnlyHint: true`）。列出命名空间内的集合及其活跃记忆数量。声明了 `outputSchema`。
+只读（`readOnlyHint: true`）。列出命名空间（默认：`global`）内的集合及其活跃记忆数量。可在创建集合前或选择 `remember`、`recall`、`search` 的 `collection` 过滤条件时使用。返回 `{ "collections": [{ "name", "count" }], "truncated" }`。
 
 **输入：**
 
@@ -3537,7 +3550,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 ### `category_get`——读取策略类别
 
 只读（`readOnlyHint: true`）。提供 `name` 时读取该类别的完整内容；省略 `name`
-时列出所有类别及 200 字符预览。声明了 `outputSchema`。
+时列出所有类别及 200 字符预览。可在用 `category` 应用或更新规则前查看现行规则。
 
 **输入：**
 
@@ -3634,7 +3647,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ### `bootstrap`——交互式引导
 
-驱动一个有状态的 10 节访谈来构建你的工作档案。支持跨会话暂停/恢复。
+运行有状态的 10 节引导访谈，将档案记忆存入存储（默认命名空间：`profile`——向 `recall` 或 `search` 传入 `namespace: "profile"` 即可读取已存答案）。支持跨会话暂停/恢复。`start`/`submit` 返回当前/下一节的问题与进度（或完成摘要），`status` 返回 `{ "exists", ... }` 进度（`last_updated` 可为 null），`reset` 返回 `{ "section", "message", "memories_removed" }`。
 
 **输入：**
 
@@ -3661,6 +3674,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
   "current_section": 1,
   "title": "Identity & Role",
   "questions": ["What is your full name...?", "..."],
+  "instructions": "Answer the questions for Section 1: Identity & Role. Then call bootstrap with action: \"submit\", section: 1, and your answers.",
   "progress": { "complete": 0, "total": 10 }
 }
 ```
@@ -3674,7 +3688,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ### `import`——批量档案导入
 
-一次性将结构化档案或自由格式文档导入为离散记忆。
+将 10 节 `profile` 或 `freeform` 文档导入为离散记忆，并拆分长文本。默认命名空间为 `profile`（向 `recall` 或 `search` 传入 `namespace: "profile"` 即可找到）。返回 `{ "dry_run", "format", "memories_created", "duplicates_skipped", "collections", "sections_processed"?, "sections_ignored"?, "previews"?（dry run）, "failed"?, "failures"? }`。
 
 **输入：**
 
@@ -3702,7 +3716,22 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 - `format: "profile"` 识别 `## N.` 节标题，并将每一节映射到正确的集合、层级、类型、重要性和标签。
 - `format: "freeform"` 按标题和段落边界拆分，使用默认元数据（集合：`general`，层级：`T2`）。
 - 去重通过现有写入管道生效——重复导入相同内容会返回 `NOOP`，但与现有记忆相近、使其失效或与其矛盾的内容可能触发 `DELETE` 或 `UPDATE`（覆盖），因此 `import` 标注为 `destructiveHint: true`（可先用 `dry_run: true` 预览）。
-- `dry_run: true` 返回记忆预览且不产生任何写入。
+- `dry_run: true` 返回记忆预览且不产生任何写入：
+
+  ```json
+  {
+    "dry_run": true,
+    "format": "profile",
+    "memories_created": 1,
+    "duplicates_skipped": 0,
+    "collections": ["identity"],
+    "sections_processed": 1,
+    "sections_ignored": [11],
+    "previews": [
+      { "content_snippet": "My name is Ada Lovelace...", "collection": "identity", "type": "semantic", "retention_tier": "T0", "tags": ["identity", "role", "profile"], "section": 1 }
+    ]
+  }
+  ```
 - 编号超出 10 个存储映射节范围的标题（例如按旧的 12 节模板编写的文档）不会被静默丢弃——其编号会记录在 `sections_ignored` 中，让你知道内容被跳过而不是在毫无提示的情况下丢失。
 - 如果 [`remember`](#remember存储记忆) 因内容超过 `pipeline.long_content_threshold_chars` 而拒绝了你的内容，改用 `format: "freeform"` 的 `import`——它会按标题/段落边界拆分文档并独立嵌入每个片段，从而避开 `remember` 的阈值所防范的单一混合向量问题。
 - 解析出的片段若长于 `import.max_chunk_chars`（默认 `8000`），会被确定性地按该字符数硬拆分为多块，而不是作为一个超长片段被嵌入或被直接拒绝——每一块仍会成为独立的记忆候选项。
@@ -3744,7 +3773,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ### `revisions_list`——列出记忆版本
 
-只读（`readOnlyHint: true`）。按从新到旧的顺序列出某条记忆的版本历史。声明了 `outputSchema`。
+只读（`readOnlyHint: true`）。按从新到旧的顺序列出某条记忆的版本历史，包含每个版本的完整历史内容。在使用 `revisions` 的 `action: "revert"` 前调用它来选择版本号。返回 `{ "id", "revisions": [...], "truncated" }`。
 
 **输入：**
 
@@ -3821,7 +3850,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ### `review_list`——列出审阅队列
 
-只读（`readOnlyHint: true`）。按到期时间从早到晚列出命名空间内到期待审阅的未归档 T1 记忆。声明了 `outputSchema`。
+只读（`readOnlyHint: true`）。按到期时间从早到晚列出命名空间（默认：`global`）内到期待审阅的未归档 T1 记忆，支持游标分页。用于查找需要通过 `review` 执行 `keep` 或 `archive` 的记忆。返回 `{ "items": [...], "cursor" }`。
 
 **输入：**
 
@@ -3949,7 +3978,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ### `relate_list`——列出记忆链接
 
-只读（`readOnlyHint: true`）。列出连接到某条记忆的类型化边。声明了 `outputSchema`。
+只读（`readOnlyHint: true`）。列出连接到某条记忆的类型化边，默认包含两个方向，可选按 `relation` 或 `direction` 过滤。适用于活跃和已归档记忆。返回 `{ "id", "links": [...] }`。
 
 **输入：**
 
@@ -4018,10 +4047,10 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
   "points_scanned": 47,
   "already_in_sqlite": 12,
   "skipped_no_content": 3,
-  "recovered": 32,
-  "errors": 0
+  "recovered": 32
 }
 ```
+传入 `device_id` 时，`device_id_filter` 为该 ID、`all_devices` 为 `false`，并由 `skipped_device_filter` 报告被过滤跳过的点数。`errors` 为空时省略；当某页或某行失败时，为错误字符串数组（`["Failed to insert ...: ..."]`）。
 
 **注意事项：**
 - 只有 Qdrant payload 中包含 `content` 的点才能被恢复。1.3 之前不包含 Qdrant 内容的记忆会被报告为 `skipped_no_content`。
@@ -4030,7 +4059,22 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
 - 同时传入 `device_id` 和 `all_devices: true` 将被拒绝，视为无效输入。
 - 恢复后，如需要请运行 `npm run build` 并重启服务器。恢复的记忆可立即用于搜索和召回。
 
-**输出（`mode: "re-embed"`）：**
+**输出（`mode: "re-embed"`，`dry_run: true`）：**
+
+```json
+{
+  "mode": "re-embed",
+  "dry_run": true,
+  "active_identity": "openai/text-embedding-3-small@1536",
+  "expected_identity": "openai/text-embedding-3-large@3072",
+  "include_legacy": false,
+  "would_re_embed": 118
+}
+```
+
+（尚未采用任何身份时，`expected_identity` 为 `null`。）
+
+**输出（`mode: "re-embed"`，`dry_run: false`）：**
 
 ```json
 {
@@ -4113,7 +4157,7 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
 **输出（`action: "merge"`）：**
 
 ```json
-{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
+{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [], "failures": [] }
 ```
 
 成功后，目标记忆的 `tags` 会变为其自身标签与所有来源标签的并集，其 `importance` 会变为目标与所有来源中的最大值，其 `merged_from` 字段会记录每一个被合并的来源 ID（以逗号连接，并追加在此前已有的值之后——一条记忆在其生命周期内可以多次成为合并目标）。每个来源都会通过与 `review` 工具 `archive` 动作相同的转换流程归档：移除向量和链接，仅在 `memory_archive` 中保留摘要/标签/层级，并记录一条 `ARCHIVE` 审计事件，其中 `action: "consolidate"`，`merged_into` 指向目标记忆。目标原有的 `tags`/`importance` 也不会保留快照，因此 `consolidate` 标注为 `destructiveHint: true`——完整来源内容无法通过服务器工具恢复（`review restore` 只返回摘要存根）。如果 `target_id` 出现在 `source_ids` 中，或某个来源与目标不属于同一命名空间/集合，请求会以 `INVALID_INPUT` 被拒绝（此时不会归档任何内容）；如果某个来源 ID 从未存在过，则返回 `NOT_FOUND`。已归档的来源会被静默跳过而非拒绝，因此对部分成功的合并重试是安全的。若某个来源在归档过程中途失败，响应中的 `merged`/`failed` 数组会区分成功与失败的部分——失败的来源保持存活状态，不会出现既归档又未删除的情况。

@@ -335,6 +335,31 @@ describe('buildMcpServer', () => {
     await server.close();
   });
 
+  it('returns the server instructions to an initializing client (add-server-instructions-and-tool-metadata tasks 2.2/2.3)', async () => {
+    const { buildMcpServer } = await import('./mcp-server.js');
+    const { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_MAX_CHARS } = await import('./instructions.js');
+    const ctx = {} as ToolContext;
+    const resources = { handle: vi.fn() } as unknown as ResourceHandler;
+
+    const server = buildMcpServer(ctx, resources);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    expect(client.getInstructions()).toBe(SERVER_INSTRUCTIONS);
+    expect(SERVER_INSTRUCTIONS.length).toBeLessThanOrEqual(SERVER_INSTRUCTIONS_MAX_CHARS);
+    for (const term of ['recall', 'search', 'remember', 'global', 'profile']) {
+      expect(SERVER_INSTRUCTIONS).toContain(term);
+    }
+
+    await client.close();
+    await server.close();
+  });
+
   it('reports serverInfo.version equal to package.json version (task 1.1)', async () => {
     const { buildMcpServer, MCP_SERVER_VERSION } = await import('./mcp-server.js');
     const { PACKAGE_VERSION } = await import('../version.js');

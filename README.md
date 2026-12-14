@@ -1825,7 +1825,7 @@ The server runs a scheduled cleanup job (default: daily at 2:00 AM UTC, configur
 
 1. **Identify expired memories:** Query SQLite for all memories where `decay_eligible = true` AND `expires_at < now()`. Only `T2`/`T3` are eligible for direct archive-and-delete:
    - `T0` is always excluded (T0 is never decay eligible).
-   - `T1` is never directly deleted. Expired or `review_due`-past `T1` memories are surfaced as **review candidates** in the GC result instead, so an operator can decide whether to promote, re-save, or manually delete them — or, via MCP, list and disposition them through the `review` tool (`action: "list"` / `"keep"` / `"archive"`; see [MCP Tools Reference](#mcp-tools-reference)).
+   - `T1` is never directly deleted. Expired or `review_due`-past `T1` memories are surfaced as **review candidates** in the GC result instead, so an operator can decide whether to promote, re-save, or manually delete them — or, via MCP, list them with `review_list` and disposition them through the `review` tool (`action: "keep"` / `"archive"`; see [MCP Tools Reference](#mcp-tools-reference)).
 
 2. **Archive before delete (if enabled):** For each `T2`/`T3` candidate, write a summary record to the `memory_archive` table and log a distinct `ARCHIVE` audit event:
 
@@ -1878,7 +1878,7 @@ memory_revisions {
 
 Only T0 memories have revision history. The vector embedding in Qdrant always reflects the current content only.
 
-Revision history is readable via the `revisions` tool (`action: "list"`) or the `memory://{id}/revisions` resource, newest first. `revisions` (`action: "revert"`) restores a memory's content to a chosen prior revision — re-embedding, re-upserting the vector, and appending (not rewriting) the revert itself as a new history entry — and records a `REVISE` audit event naming the source revision. See [MCP Tools Reference](#mcp-tools-reference) and [MCP Resources](#mcp-resources).
+Revision history is readable via the `revisions_list` tool or the `memory://{id}/revisions` resource, newest first. `revisions` (`action: "revert"`) restores a memory's content to a chosen prior revision — re-embedding, re-upserting the vector, and appending (not rewriting) the revert itself as a new history entry — and records a `REVISE` audit event naming the source revision. See [MCP Tools Reference](#mcp-tools-reference) and [MCP Resources](#mcp-resources).
 
 #### Stale Marking (Consolidation Pass)
 
@@ -3158,7 +3158,7 @@ Response:
 `results` are — `truncated: true` marks a response that left trailing (older)
 revisions out for a memory with a long history.
 
-To read this from a stdio client that lacks resource support, use the `revisions` tool's `list` action instead (same data — see [MCP Tools Reference](#mcp-tools-reference)).
+To read this from a stdio client that lacks resource support, use the `revisions_list` tool instead (same data — see [MCP Tools Reference](#mcp-tools-reference)).
 
 ---
 
@@ -3383,17 +3383,35 @@ keep only a summary/tags stub. Write tools whose changes can be undone or re-app
 through the server's tools are `destructiveHint: false` (`tag`, `feedback`, `relate`,
 `repair`).
 
-**outputSchema:** `recall`, `search`, `remember`, and the five read-only tools
-(`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`)
-declare an `outputSchema` describing their `structuredContent` shape, so MCP clients
-can validate results instead of only JSON-parsing the text block. The remaining write
-tools' result shapes are action-dependent and are not yet schema-described.
+**Server instructions:** on both transports (stdio and Streamable HTTP `/mcp`), the
+server returns an `instructions` string in the MCP `initialize` result (1,272 chars,
+budgeted at ≤ 1,500). It tells the model what BHGBrain stores, to call `recall` before
+answering questions that depend on earlier sessions, to prefer `search` for keyword/
+fulltext matching, a specific mode, or archived memories, to `remember` durable facts
+and decisions (not chatter or secrets), that a correcting `remember` can replace an
+earlier memory, and that destructive actions need the user's request. It also states
+the **namespace defaults**: `remember`, `recall`, `search`, `collections`,
+`collections_list`, `review_list`, and `consolidate` default to `global`; `bootstrap`
+and `import` default to `profile` (pass `namespace: "profile"` to `recall`/`search` to
+find what they stored); `forget`, `tag`, `revisions`, `revisions_list`, `review`,
+`feedback`, `relate`, and `relate_list` look up by `id` with no namespace argument;
+`category`, `category_get`, `backup`, and `repair` are not namespace-scoped.
+
+**outputSchema:** every tool declares an `outputSchema` with root `type: "object"`
+describing its `structuredContent` shape, so MCP clients can validate and type results
+instead of only JSON-parsing the text block. Tools with a single result shape use a
+plain object schema; tools whose result varies by action, mode, or option (`collections`,
+`category`, `category_get`, `backup`, `bootstrap`, `import`, `review`, `relate`,
+`repair`, `consolidate`) use `anyOf` with one titled branch per shape (never `oneOf`,
+because shapes such as `collections` create and delete overlap). Every branch leaves
+`additionalProperties` open. An SDK client conformance test calls every tool for every
+distinct result shape, and the serialized `tools/list` payload is capped by a size test.
 
 ---
 
 ### `remember` - Store a Memory
 
-Store content in BHGBrain with automatic deduplication, normalization, embedding, and tier classification.
+Store a durable fact, decision, or preference for later sessions with automatic deduplication, normalization, embedding, and tier classification. Use for lasting user or project knowledge, not transient chatter or secrets; a correction can replace an earlier memory. Defaults to namespace `global` and collection `general`. Over MCP, returns `{ "results": [{ "id", "summary", "type", "operation", "merged_with_id"?, "created_at" }] }`.
 
 **Input:**
 
@@ -3518,7 +3536,7 @@ must be updated to branch on array-vs-object before enabling `extraction_enabled
 
 ### `recall` - Semantic Recall
 
-Retrieve the most relevant memories for a query using semantic (vector) similarity search with optional filtering.
+Retrieve active memories by semantic (vector) similarity to a natural-language query, with optional collection, type, tag, date-range, and one-hop link filtering. Prefer `recall` before answering questions that depend on earlier sessions; use [`search`](#search---multi-mode-search) instead when you need keywords, fulltext/hybrid modes, or archived memories. Defaults to namespace `global`. Returns `{ "results": [...], "truncated" }`.
 
 **Input:**
 
@@ -3586,7 +3604,7 @@ match despite a large budget should narrow the query or lower `limit` instead.
 
 ### `forget` - Delete a Memory
 
-Permanently delete a specific memory by its UUID. Removes from both SQLite and Qdrant. Creates an audit log entry.
+Permanently delete one memory and its vector by UUID, with no archive, and write an audit log entry. Use only when the user asks to remove a specific memory; to remove a whole collection use `collections` with `action: "delete"`. Finds the memory by ID across namespaces (no `namespace` argument). Returns `{ "deleted", "id" }`.
 
 **Input:**
 
@@ -3609,7 +3627,7 @@ Returns `NOT_FOUND` error if the ID does not exist or is already archived.
 
 ### `search` - Multi-Mode Search
 
-Search memories using semantic, fulltext, or hybrid modes. Offers more control than `recall` and supports higher result limits.
+Search memories in `semantic`, `fulltext` (keyword/BM25), or `hybrid` (default) mode, optionally setting `include_archived: true` to append archived summary matches. Prefer `search` for exact terms, a chosen mode, or archived memories; use [`recall`](#recall---semantic-recall) instead for semantic lookup with type/tag filters or linked neighbors. Defaults to namespace `global`. Returns `{ "results": [...], "degraded", "truncated" }`.
 
 **Input:**
 
@@ -3630,7 +3648,7 @@ Search memories using semantic, fulltext, or hybrid modes. Offers more control t
 
 ### `tag` - Manage Tags
 
-Add or remove tags from a memory, and/or pin/unpin it. Tags and pin state are updated atomically; the memory content and embedding are not affected.
+Add or remove tags on an existing memory, or pin/unpin it for `memory://inject` without changing its content or embedding. Use to organize or curate memories after storing them; changes are reversible (`destructiveHint: false`). Finds the memory by ID across namespaces. Returns `{ "id", "tags" }` with the updated tag list.
 
 **Input:**
 
@@ -3656,8 +3674,7 @@ Returns `INVALID_INPUT` if adding tags would exceed the 20-tag limit, or if pinn
 
 ### `collections` - Manage Collections
 
-Create or delete collections within a namespace. To list collections, use the read-only
-[`collections_list`](#collections_list---list-collections) tool.
+Manage memory collections in a namespace (default: `global`). `action: "create"` registers a collection for `remember` or `import`; `action: "delete"` removes a collection (pass `force: true` to permanently delete its memories too). Returns `{ "ok", "namespace", "name" }` for create, plus `deleted_memory_count` for delete. To list collections and counts, use [`collections_list`](#collections_list---list-collections).
 
 **Input:**
 
@@ -3693,8 +3710,9 @@ Create or delete collections within a namespace. To list collections, use the re
 
 ### `collections_list` - List Collections
 
-Read-only (`readOnlyHint: true`). Lists collections in a namespace with their active
-memory counts. Declares an `outputSchema`.
+Read-only (`readOnlyHint: true`). Lists collections in a namespace (default: `global`)
+with their active memory counts. Use before creating a collection or choosing a
+`collection` filter for `remember`, `recall`, or `search`. Returns `{ "collections": [{ "name", "count" }], "truncated" }`.
 
 **Input:**
 
@@ -3747,7 +3765,7 @@ use the read-only [`category_get`](#category_get---read-policy-categories) tool.
 
 Read-only (`readOnlyHint: true`). Reads one category's full content when `name` is
 given, or lists all categories with 200-character previews when `name` is omitted.
-Declares an `outputSchema`.
+Use to check standing rules before applying or updating them with `category`.
 
 **Input:**
 
@@ -3844,7 +3862,7 @@ Backup file retention (`backup.retention.max_count`/`max_age_days`) runs automat
 
 ### `bootstrap` - Interactive Onboarding
 
-Drive a stateful 10-section interview to build your work profile. Supports pause/resume across sessions.
+Run the stateful 10-section onboarding interview that stores profile memories (namespace default: `profile` — pass `namespace: "profile"` to `recall` or `search` to read stored answers). Supports pause/resume across sessions. `start`/`submit` return the current/next section with questions and progress (or a completion summary), `status` returns `{ "exists", ... }` progress (with nullable `last_updated`), and `reset` returns `{ "section", "message", "memories_removed" }`.
 
 **Input:**
 
@@ -3871,6 +3889,7 @@ Drive a stateful 10-section interview to build your work profile. Supports pause
   "current_section": 1,
   "title": "Identity & Role",
   "questions": ["What is your full name...?", "..."],
+  "instructions": "Answer the questions for Section 1: Identity & Role. Then call bootstrap with action: \"submit\", section: 1, and your answers.",
   "progress": { "complete": 0, "total": 10 }
 }
 ```
@@ -3884,7 +3903,7 @@ Drive a stateful 10-section interview to build your work profile. Supports pause
 
 ### `import` - Bulk Profile Import
 
-Import a structured profile or freeform document as discrete memories in one shot.
+Import a 10-section `profile` or `freeform` document as discrete memories, chunking long text. Defaults to namespace `profile` (pass `namespace: "profile"` to `recall` or `search` to find them). Returns `{ "dry_run", "format", "memories_created", "duplicates_skipped", "collections", "sections_processed"?, "sections_ignored"?, "previews"? (dry run), "failed"?, "failures"? }`.
 
 **Input:**
 
@@ -3912,7 +3931,22 @@ Import a structured profile or freeform document as discrete memories in one sho
 - `format: "profile"` recognizes `## N.` section headings and maps each to the correct collection, tier, type, importance, and tags.
 - `format: "freeform"` splits by headings and paragraph boundaries with default metadata (collection: `general`, tier: `T2`).
 - Deduplication applies via the existing write pipeline — re-importing identical content is a `NOOP`, but content that invalidates, contradicts, or closely matches an existing memory can `DELETE` or `UPDATE` (overwrite) it, so `import` is annotated `destructiveHint: true` (pass `dry_run: true` to preview first).
-- `dry_run: true` returns memory previews with zero writes.
+- `dry_run: true` returns memory previews with zero writes:
+
+  ```json
+  {
+    "dry_run": true,
+    "format": "profile",
+    "memories_created": 1,
+    "duplicates_skipped": 0,
+    "collections": ["identity"],
+    "sections_processed": 1,
+    "sections_ignored": [11],
+    "previews": [
+      { "content_snippet": "My name is Ada Lovelace...", "collection": "identity", "type": "semantic", "retention_tier": "T0", "tags": ["identity", "role", "profile"], "section": 1 }
+    ]
+  }
+  ```
 - Headings numbered outside the 10 storage-mapped sections (e.g. a document written against an older 12-section template) are not silently dropped — their numbers are reported in `sections_ignored` so you know content was skipped instead of losing it without notice.
 - If [`remember`](#remember---store-a-memory) rejected your content for exceeding `pipeline.long_content_threshold_chars`, use `import` with `format: "freeform"` here instead — it splits the document by heading/paragraph boundaries and embeds each chunk independently, avoiding the single mush-vector problem `remember`'s threshold guards against.
 - A parsed chunk longer than `import.max_chunk_chars` (default `8000`) is deterministically hard-split into that many characters per piece instead of being embedded as one oversized chunk or rejected outright — every piece still becomes its own memory candidate.
@@ -3957,8 +3991,9 @@ memory's history, use the read-only [`revisions_list`](#revisions_list---list-me
 
 ### `revisions_list` - List Memory Revisions
 
-Read-only (`readOnlyHint: true`). Lists a memory's revision history, newest first.
-Declares an `outputSchema`.
+Read-only (`readOnlyHint: true`). Lists a memory's revision history, newest first,
+with full historical content per revision. Call before `revisions` with `action: "revert"`
+to pick a revision number. Returns `{ "id", "revisions": [...], "truncated" }`.
 
 **Input:**
 
@@ -4057,7 +4092,8 @@ the given ID.
 ### `review_list` - List Review Queue
 
 Read-only (`readOnlyHint: true`). Lists non-archived T1 memories due for review in a
-namespace, oldest-due-first. Declares an `outputSchema`.
+namespace (default: `global`), oldest-due-first, with cursor pagination. Use to find
+memories to `keep` or `archive` with `review`. Returns `{ "items": [...], "cursor" }`.
 
 **Input:**
 
@@ -4193,8 +4229,9 @@ itself, with `created_at`/`created_by` on each row, is the durable record.
 
 ### `relate_list` - List Memory Links
 
-Read-only (`readOnlyHint: true`). Lists the typed edges connected to a memory.
-Declares an `outputSchema`.
+Read-only (`readOnlyHint: true`). Lists the typed edges connected to a memory, in both
+directions by default, optionally filtered by `relation` or `direction`. Works for
+active and archived memories. Returns `{ "id", "links": [...] }`.
 
 **Input:**
 
@@ -4266,10 +4303,10 @@ whose embedding stamp differs from the active `embedding.provider`/`embedding.mo
   "points_scanned": 47,
   "already_in_sqlite": 12,
   "skipped_no_content": 3,
-  "recovered": 32,
-  "errors": 0
+  "recovered": 32
 }
 ```
+When `device_id` is passed, `device_id_filter` holds that ID and `all_devices` is `false`, and `skipped_device_filter` reports how many points were skipped by the filter. `errors` is omitted when empty, or is an array of error strings (`["Failed to insert ...: ..."]`) when any page or row failed.
 
 **Notes:**
 - Only points with `content` in their Qdrant payload can be recovered. Pre-1.3 memories without content in Qdrant are reported as `skipped_no_content`.
@@ -4278,7 +4315,22 @@ whose embedding stamp differs from the active `embedding.provider`/`embedding.mo
 - Passing both `device_id` and `all_devices: true` is rejected as invalid input.
 - After recovery, run `npm run build` and restart the server if needed. The recovered memories are immediately available for search and recall.
 
-**Output (`mode: "re-embed"`):**
+**Output (`mode: "re-embed"`, `dry_run: true`):**
+
+```json
+{
+  "mode": "re-embed",
+  "dry_run": true,
+  "active_identity": "openai/text-embedding-3-small@1536",
+  "expected_identity": "openai/text-embedding-3-large@3072",
+  "include_legacy": false,
+  "would_re_embed": 118
+}
+```
+
+(`expected_identity` is `null` when no identity has been adopted yet.)
+
+**Output (`mode: "re-embed"`, `dry_run: false`):**
 
 ```json
 {
@@ -4383,7 +4435,7 @@ on the next `list` call using that cursor.
 **Output (`action: "merge"`):**
 
 ```json
-{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
+{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [], "failures": [] }
 ```
 
 On success, the target's `tags` become the union of its own tags and every source's

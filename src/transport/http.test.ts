@@ -689,6 +689,15 @@ describe('createHttpServer /mcp routes', () => {
     expect(Array.isArray(listRes.body.result.tools)).toBe(true);
   });
 
+  it('includes the server instructions in the HTTP initialize result (add-server-instructions-and-tool-metadata task 2.4)', async () => {
+    const { SERVER_INSTRUCTIONS } = await import('./instructions.js');
+    const { app } = await buildApp(createConfig(false, true));
+
+    const initRes = await initializeSession(app);
+    expect(initRes.status).toBe(200);
+    expect(initRes.body.result.instructions).toBe(SERVER_INSTRUCTIONS);
+  });
+
   it('rejects an unknown session id with 404 and a sessionless non-initialize POST with 400 (3.3)', async () => {
     const { app } = await buildApp(createConfig(false, true));
 
