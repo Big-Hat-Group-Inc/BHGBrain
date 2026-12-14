@@ -197,9 +197,14 @@ ORDER BY VECTOR_DISTANCE('cosine', m.embedding, @q);
 
 ### 4.4 Full-text search
 
-A full-text index over `content`, `summary` and `tags_text`, keyed on `row_id`, created with `STOPLIST = OFF` to match FTS5, which has no stop words.
+A full-text index over `content`, `summary`, `tags_text` and a maintained `search_text` column (content, summary and tag text joined), keyed on `row_id`, created with `STOPLIST = OFF` to match FTS5, which has no stop words.
 
-The query mirrors today's sanitizer (`sqlite.ts:1809-1829`): the same tokenizer regex runs in the app, each term becomes a quoted phrase, and terms are joined with `AND`. It is issued through `CONTAINSTABLE`, once per column, and the three ranks are combined in the app with the current 1/2/2 weights.
+The query mirrors today's sanitizer (`sqlite.ts:1809-1829`): the same tokenizer regex runs in the app, each term becomes a quoted phrase, and terms are joined with `AND`. It runs in two parts:
+
+1. **Which rows match.** The AND-ed expression is run through `CONTAINSTABLE` against `search_text` only. Today's `memories_fts MATCH` is table-wide: a memory with one term in its tags and another in its content matches. Running the AND-ed expression against each column separately would drop that memory, which changes what is eligible and not just the order. One joined column keeps eligibility the same.
+2. **How they rank.** For the matching rows, each of `content`, `summary` and `tags_text` is queried with the terms joined by `OR`, and the three ranks are combined in the app with the current 1/2/2 weights.
+
+Whether `CONTAINSTABLE` with a column list applies `AND` across columns or within each one is confirmed in the spike; this design does not depend on the answer.
 
 Known differences, each to be measured rather than assumed away:
 
@@ -274,7 +279,8 @@ It has three uses and is built once:
 | `backup create` | Produces a logical export. Where it is written (the response, or a Blob Storage container reached with the managed identity) is decided in the proposal. |
 | `backup list` | Lists logical exports. |
 | `backup restore` | Imports a logical export into an empty database. Rolling the live database back in time is an operator action using Azure SQL point-in-time restore, and the tool says so. |
-| `repair` | Reports that there is no second store to repair; offers the embedding-pending re-embed only. |
+| `repair` with `mode: "from-qdrant"` | Reports that there is no second store to recover from. |
+| `repair` with `mode: "re-embed"` | Works as today: re-embeds memories whose embedding stamp differs from the active model (`reembedMismatchedVectors`), which is the documented recovery path when the mismatch guard refuses writes. It also fills rows whose embedding is still `NULL`. |
 
 Azure SQL takes automated backups and supports point-in-time restore; retention depends on the tier and is set at deployment. The `.bhgb` format and file-swap restore remain exactly as they are for `sqlite-qdrant`.
 
@@ -534,7 +540,7 @@ A short throwaway spike precedes the proposals. Each item has a pass condition.
 | 3 | Does a virtual-network environment have outbound internet with no NAT gateway? New subnets are [private by default](https://learn.microsoft.com/azure/virtual-network/ip-services/default-outbound-access). | The sidecar joins the tailnet and the app reaches Foundry with only the platform-managed outbound IP. If not, a NAT gateway is required and section 1.1's "nothing to manage" needs revisiting. |
 | 4 | Do the vector type, `VECTOR_DISTANCE` and full-text work on the DTU Standard tier, and how fast is exact search at current volume? | Hybrid recall on a copy of the live data meets a target latency on S0, or the tier that does is identified. |
 | 5 | How do vectors pass through `mssql`/`tedious`? | Insert and query of a 1,536-dimension vector with parameters, no string concatenation. |
-| 6 | Which full-text query form gets closest to FTS5 on the golden set? | A chosen form and a measured gap. |
+| 6 | Which full-text query form gets closest to FTS5 on the golden set, and does a memory with query terms spread across columns still match? | A chosen form, a measured gap, and a passing cross-column test. |
 | 7 | Which Foundry token scope is accepted, and do chat completions work with a managed-identity token on the `/openai/v1` endpoint? | One embedding call and one chat call succeed keyless. |
 | 8 | Can the app port be reached from elsewhere in the environment with ingress disabled? | Documented answer; the token is required either way. |
 | 9 | Stored Tailscale state with stop-then-start deploys, or ephemeral nodes behind a Tailscale Service? | One chosen, with the name `bhgbrain` stable across three deployments. |
