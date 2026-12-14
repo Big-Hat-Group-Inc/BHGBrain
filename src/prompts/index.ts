@@ -5,8 +5,8 @@
  * the existing `ResourceHandler` — no duplicated budgeting logic. See
  * design.md "Prompts".
  */
-import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import type { Prompt, GetPromptResult, PromptMessage } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
+import type { Prompt, GetPromptResult, PromptMessage } from "@modelcontextprotocol/server";
 import type { ResourceHandler } from '../resources/index.js';
 import { isErrorEnvelope } from '../errors/index.js';
 import { mcpErrorCodeFor } from '../transport/mcp-server.js';
@@ -75,8 +75,8 @@ function buildBootstrapInterviewResult(args: Record<string, string> | undefined)
 
   const section = Number(rawSection);
   if (!Number.isInteger(section) || section < 1 || section > TOTAL_SECTIONS) {
-    throw new McpError(
-      ErrorCode.InvalidParams,
+    throw new ProtocolError(
+      ProtocolErrorCode.InvalidParams,
       `section must be an integer between 1 and ${TOTAL_SECTIONS}, got "${rawSection}"`,
     );
   }
@@ -102,7 +102,7 @@ async function buildSessionContextResult(
   // resource-read handler does, never as a prompt message whose content is
   // the JSON error envelope (eval finding F-11, retained as hardening).
   if (isErrorEnvelope(payload)) {
-    throw new McpError(mcpErrorCodeFor(payload.error.code), payload.error.message);
+    throw new ProtocolError(mcpErrorCodeFor(payload.error.code), payload.error.message);
   }
 
   return {
@@ -113,8 +113,8 @@ async function buildSessionContextResult(
 
 /**
  * Handles `prompts/get` for both defined prompts. Unknown prompt names throw
- * `McpError(ErrorCode.InvalidParams)`, matching the CallTool unknown-tool
- * guard's error taxonomy (task 3).
+ * `ProtocolError(ProtocolErrorCode.InvalidParams)`, matching the CallTool
+ * unknown-tool guard's error taxonomy (task 3).
  */
 export async function handleGetPrompt(
   resources: ResourceHandler,
@@ -127,6 +127,6 @@ export async function handleGetPrompt(
     case 'session-context':
       return buildSessionContextResult(resources, args);
     default:
-      throw new McpError(ErrorCode.InvalidParams, `Unknown prompt: ${name}`);
+      throw new ProtocolError(ProtocolErrorCode.InvalidParams, `Unknown prompt: ${name}`);
   }
 }

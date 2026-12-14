@@ -15,7 +15,9 @@ BHGBrain is a persistent, vector-backed memory system for MCP (Model Context Pro
   client range and server floor in `README.md` § Prerequisites in sync with each other)
 - OpenAI or Azure Foundry for embeddings (selectable via `embedding.provider`)
 - Express.js for HTTP transport
-- MCP SDK for stdio transport
+- MCP TypeScript SDK v2 (`@modelcontextprotocol/server` + `@modelcontextprotocol/node`,
+  serving protocol revision `2026-07-28` alongside stateless `2025`-era clients;
+  `@modelcontextprotocol/client` for tests)
 - Vitest for testing
 
 ## Essential Commands
@@ -78,16 +80,36 @@ src/
 
 ### Dual Transport Support
 - **HTTP Transport**: Default mode, Express server with authentication. Serves real
-  MCP via the Streamable HTTP transport at `POST /mcp` — statelessly: each request
-  gets a fresh `Server` + `StreamableHTTPServerTransport` pair built through
-  `src/transport/mcp-server.ts`'s `buildMcpServer` and served by `McpHttpHandler` in
-  `src/transport/mcp-http.ts`. No `Mcp-Session-Id` is issued or required;
-  `GET /mcp` and `DELETE /mcp` answer `405`. Alongside it sit the REST convenience
-  endpoints (`POST /tool/:name`, `GET /resource`).
-- **Stdio Transport**: MCP stdio protocol for CLI integration — also builds its
-  `Server` via `buildMcpServer`, so both transports share identical tool/resource
-  handling and return the same `SERVER_INSTRUCTIONS` (`src/transport/instructions.ts`,
-  ≤ 1,500 chars) in the `initialize` result.
+  MCP via Streamable HTTP at `POST /mcp` on SDK v2 (`McpHttpHandler` in
+  `src/transport/mcp-http.ts`): `isLegacyRequest` routes `2025`-era POSTs to a fresh
+  `Server` + `WebStandardStreamableHTTPServerTransport`
+  (`sessionIdGenerator: undefined`, `enableJsonResponse: true`), and everything else
+  to `createMcpHandler` (`legacy: 'reject'`, `responseMode: 'auto'`), adapted with
+  `toNodeHandler` from `@modelcontextprotocol/node`. Per-request log/client/abort
+  context travels via `AsyncLocalStorage` (`src/transport/mcp-request-context.ts`).
+  No `Mcp-Session-Id` is issued or required; `GET /mcp` and `DELETE /mcp` answer
+  `405`. Alongside it sit the REST convenience endpoints (`POST /tool/:name`,
+  `GET /resource`).
+- **Stdio Transport**: MCP stdio protocol for CLI integration — `serveStdioMcpServer`
+  (`src/transport/mcp-stdio.ts`) uses `serveStdio` from `@modelcontextprotocol/server/stdio`
+  (`legacy: 'serve'`), so both transports build servers through `buildMcpServer`
+  (`src/transport/mcp-server.ts`), register handlers by method string
+  (`server.setRequestHandler('tools/call', (req, ctx) => ...)`), and return the same
+  `SERVER_INSTRUCTIONS` (`src/transport/instructions.ts`, ≤ 1,500 chars) in
+  `server/discover` (`2026-07-28`) and `initialize` (`2025`-era).
+- **Protocol revision & errors**: Serves `2026-07-28` (handshake-free, `server/discover`,
+  `MCP-Protocol-Version`/`Mcp-Method`/`Mcp-Name` header validation) and `2025`-era
+  clients. Protocol errors use `ProtocolError` / `ProtocolErrorCode` from
+  `@modelcontextprotocol/server` (not v1's `McpError` / `ErrorCode`). Each MCP request
+  logs `mcp_request` (`method`, `era`, `protocol_version`) and increments
+  `bhgbrain_mcp_requests_total{era}`.
+- **Cancellation & progress**: `ToolCallOptions` (`src/tools/index.ts`) carries
+  `signal` and `onProgress` alongside `caller`. `import`, `repair` (`from-qdrant` and
+  `re-embed`, via `StorageManager.reembedMismatchedVectors`), `consolidate list`, and
+  `backup create` check the signal only between batches/pages (never mid-write), log
+  `tool_cancelled` with `units_completed`, and emit `notifications/progress` through
+  `ctx.mcpReq.notify` when `_meta.progressToken` is present. `backup restore` is not
+  interrupted once activation starts.
 - Configured via `transport.http.enabled` and `--stdio` flag
 - **Tool metadata**: Every tool in `src/tools/schemas.ts` declares an `outputSchema`
   with root `type: "object"`; multi-shape tools use `anyOf` (never `oneOf`) with open

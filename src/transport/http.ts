@@ -271,15 +271,15 @@ export function createHttpServer(
     res.status(statusCode).json(health);
   });
 
-  // Real MCP over HTTP (Streamable HTTP transport), served statelessly:
-  // each POST gets a fresh `Server` + stateless `StreamableHTTPServerTransport`
-  // (see mcp-http.ts), sitting behind the auth/rate-limit/size-limit
-  // middleware registered just above — same security posture as the REST
-  // endpoints.
+  // Real MCP over HTTP on SDK v2 (adopt-mcp-sdk-v2): one composed handler
+  // serves `2026-07-28` (handshake-free, header-validated, SSE when progress
+  // is emitted) and stateless `2025`-era JSON requests (see mcp-http.ts),
+  // sitting behind the auth/rate-limit/size-limit middleware registered just
+  // above — same security posture as the REST endpoints.
   const mcp = new McpHttpHandler(ctx, resources, logger);
 
   app.post('/mcp', async (req, res) => {
-    await mcp.handlePost(req, res);
+    await mcp.handleRequest(req, res);
   });
 
   // remove-mcp-http-sessions: the session-era methods are refused at the
@@ -322,7 +322,19 @@ export function createHttpServer(
     // strengthen-operational-observability task 1.5: the request-scoped
     // child logger, so this call's `tool_call`/`tool_error` events carry
     // `request_id` and correlate back to this exact HTTP request.
-    const result = await handleTool(ctx, req.params.name, req.body, clientId, requestLogger(req, ctx.logger), { caller: 'rest' });
+    // adopt-mcp-sdk-v2 task 5.1: a client closing the HTTP connection aborts
+    // a long-running tool call at its next safe point, just as on MCP.
+    const abort = new AbortController();
+    const onClose = (): void => {
+      if (!res.writableEnded) abort.abort();
+    };
+    res.once('close', onClose);
+    let result: unknown;
+    try {
+      result = await handleTool(ctx, req.params.name, req.body, clientId, requestLogger(req, ctx.logger), { caller: 'rest', signal: abort.signal });
+    } finally {
+      res.removeListener('close', onClose);
+    }
     // handleTool never throws (BrainError and unexpected errors are both
     // caught and returned as an envelope — see src/tools/index.ts), so every
     // tool failure must be mapped to its HTTP status here explicitly; without

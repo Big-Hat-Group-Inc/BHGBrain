@@ -76,6 +76,8 @@ export interface ToolContext {
 // applicable namespace (e.g. `repair`, which spans all namespaces).
 export interface ToolLogContext {
   namespace?: string;
+  /** Units of work committed so far (chunks/pages/candidates), updated by long-running loops for `tool_cancelled`. */
+  completedUnits?: number;
 }
 
 export interface ToolCallOptions {
@@ -124,13 +126,13 @@ export async function handleTool(
   // unexpected error) — see `record-tool-latency-on-all-paths`. Logging stays
   // in the try/catch branches, each computing `duration` once per branch.
   let duration = 0;
-  let status: 'ok' | 'error' = 'ok';
+  let status: 'ok' | 'error' | 'cancelled' = 'ok';
   // strengthen-operational-observability task 2.1: bounded label — see
   // `UNKNOWN_TOOL_METRIC_LABEL`'s doc comment above.
   const metricTool = MCP_TOOL_NAMES.has(toolName) ? toolName : UNKNOWN_TOOL_METRIC_LABEL;
 
   try {
-    const result = await dispatch(ctx, toolName, args, clientId, logCtx, caller);
+    const result = await dispatch(ctx, toolName, args, clientId, logCtx, caller, options);
     duration = Date.now() - start;
     logger.info({
       event: 'tool_call', tool: toolName, duration_ms: duration, client_id: clientId,
@@ -138,8 +140,26 @@ export async function handleTool(
     });
     return result;
   } catch (rawErr) {
-    status = 'error';
     duration = Date.now() - start;
+    // adopt-mcp-sdk-v2 task 5.7: a long-running call stopped at a safe point
+    // because its client disconnected or cancelled. Work already committed
+    // stays committed; log how far it got rather than reporting an error.
+    if (options?.signal?.aborted) {
+      status = 'cancelled';
+      const unitsCompleted = logCtx.completedUnits ?? 0;
+      logger.info({
+        event: 'tool_cancelled', tool: toolName, duration_ms: duration, units_completed: unitsCompleted,
+        client_id: clientId, namespace: logCtx.namespace ?? null,
+      });
+      return {
+        error: {
+          code: 'CONFLICT',
+          message: `Tool call cancelled after ${unitsCompleted} units completed`,
+          retryable: true,
+        },
+      };
+    }
+    status = 'error';
     // A mutation that raced an active restore (this process's own lifecycle
     // guard, or SqliteStore.assertMutableAllowed's cross-process restore-lock
     // check — see make-backup-restore-transactional task 2.2/2.5) surfaces as
@@ -202,6 +222,7 @@ async function dispatch(
   clientId: string,
   logCtx: ToolLogContext,
   caller: NonNullable<ToolCallOptions['caller']>,
+  options?: ToolCallOptions,
 ): Promise<unknown> {
   if (caller !== 'cli' && !ctx.config?.security?.expose_admin_tools) {
     if (toolName === 'repair') {
@@ -228,9 +249,9 @@ async function dispatch(
     case 'collections_list': return handleCollectionsList(ctx, args, logCtx);
     case 'category': return handleCategory(ctx, args);
     case 'category_get': return handleCategoryGet(ctx, args);
-    case 'backup': return handleBackup(ctx, args, caller);
+    case 'backup': return handleBackup(ctx, args, caller, options);
     case 'bootstrap': return handleBootstrap(ctx, args, logCtx);
-    case 'import': return handleImport(ctx, args, logCtx);
+    case 'import': return handleImport(ctx, args, logCtx, options);
     case 'revisions': return handleRevisions(ctx, args, clientId, logCtx);
     case 'revisions_list': return handleRevisionsList(ctx, args, logCtx);
     case 'review': return handleReview(ctx, args, clientId, logCtx);
@@ -238,8 +259,8 @@ async function dispatch(
     case 'feedback': return handleFeedback(ctx, args, clientId, logCtx);
     case 'relate': return handleRelate(ctx, args, clientId, logCtx);
     case 'relate_list': return handleRelateList(ctx, args, logCtx);
-    case 'repair': return handleRepair(ctx, args);
-    case 'consolidate': return handleConsolidate(ctx, args, clientId, logCtx);
+    case 'repair': return handleRepair(ctx, args, logCtx, options);
+    case 'consolidate': return handleConsolidate(ctx, args, clientId, logCtx, options);
     default:
       throw invalidInput(`Unknown tool: ${toolName}`);
   }
@@ -930,6 +951,7 @@ function consolidationFailure(
 // `review`'s archive-transition code path per source.
 async function handleConsolidate(
   ctx: ToolContext, args: unknown, clientId: string, logCtx: ToolLogContext,
+  options?: ToolCallOptions,
 ): Promise<unknown> {
   const input = parseInput(ConsolidateInputSchema, args);
   logCtx.namespace = input.namespace;
@@ -939,13 +961,13 @@ async function handleConsolidate(
   }
 
   if (input.action === 'list') {
-    return handleConsolidateList(ctx, input);
+    return handleConsolidateList(ctx, input, logCtx, options);
   }
   return handleConsolidateMerge(ctx, input, clientId);
 }
 
 async function handleConsolidateList(
-  ctx: ToolContext, input: ConsolidateInput,
+  ctx: ToolContext, input: ConsolidateInput, logCtx: ToolLogContext, options?: ToolCallOptions,
 ): Promise<{ clusters: ConsolidateCluster[]; cursor: string | null }> {
   const { namespace, collection } = input;
   const maxScan = ctx.config.consolidation.max_scan_per_call;
@@ -988,6 +1010,9 @@ async function handleConsolidateList(
   let processed = 0;
   let deadlineReached = false;
   for (let i = 0; i < page.length; i += concurrency) {
+    // Safe point (adopt-mcp-sdk-v2 task 5.5): checked between neighbor
+    // batches, beside the existing deadline check.
+    options?.signal?.throwIfAborted();
     if (Date.now() - startedAt >= deadlineMs) {
       deadlineReached = true;
       break;
@@ -1010,6 +1035,7 @@ async function handleConsolidateList(
       }
     }));
     processed += batch.length;
+    logCtx.completedUnits = processed;
   }
 
   // Only members whose neighbors were actually resolved this call can be
@@ -1292,12 +1318,13 @@ async function handleBackup(
   ctx: ToolContext,
   args: unknown,
   caller: NonNullable<ToolCallOptions['caller']>,
+  options?: ToolCallOptions,
 ): Promise<unknown> {
   const input = parseInput(BackupInputSchema, args);
 
   switch (input.action) {
     case 'create':
-      return ctx.backup.create();
+      return ctx.backup.create({ signal: options?.signal });
 
     case 'list':
       return { backups: ctx.backup.list() };
@@ -1305,6 +1332,8 @@ async function handleBackup(
     case 'restore': {
       if (!input.path) throw invalidInput('path is required for restore');
       const backupPath = caller === 'cli' ? input.path : ctx.backup.resolveRestorePath(input.path);
+      // Deliberately no AbortSignal: once restore activation begins, the
+      // restore must run to completion rather than leave a half-swapped store.
       return ctx.backup.restore(backupPath);
     }
   }
@@ -1314,15 +1343,15 @@ async function handleBackup(
 // verification-and-code-boundaries task 3.3 — mirrors handleReview's/
 // handleConsolidate's split). Public schema (RepairInputSchema) and
 // dispatch-visible behavior are unchanged.
-async function handleRepair(ctx: ToolContext, args: unknown): Promise<unknown> {
+async function handleRepair(ctx: ToolContext, args: unknown, logCtx: ToolLogContext, options?: ToolCallOptions): Promise<unknown> {
   const input = parseInput(RepairInputSchema, args);
   if (input.mode === 're-embed') {
-    return handleReembed(ctx, input);
+    return handleReembed(ctx, input, logCtx, options);
   }
-  return handleRepairFromQdrant(ctx, input);
+  return handleRepairFromQdrant(ctx, input, logCtx, options);
 }
 
-async function handleRepairFromQdrant(ctx: ToolContext, input: RepairInput): Promise<unknown> {
+async function handleRepairFromQdrant(ctx: ToolContext, input: RepairInput, logCtx: ToolLogContext, options?: ToolCallOptions): Promise<unknown> {
   const dryRun = input.dry_run;
   // `all_devices` and `device_id` are mutually exclusive (enforced by the
   // schema); omitting both is the documented, backward-compatible
@@ -1362,8 +1391,12 @@ async function handleRepairFromQdrant(ctx: ToolContext, input: RepairInput): Pro
       // searchable, and a later `repair` invocation simply skips them via
       // `existingIds` rather than duplicating or corrupting them.
       for await (const page of ctx.storage.qdrant.scrollAllPages(collectionName)) {
+        // Safe point (adopt-mcp-sdk-v2 task 5.3): the previous page's
+        // `hydrateBatch` + `flushIfDirty()` has already committed.
+        options?.signal?.throwIfAborted();
         pageIndex++;
         scannedPoints += page.points.length;
+        logCtx.completedUnits = scannedPoints;
 
         const toHydrate: Array<{ id: string; payload: Record<string, unknown> }> = [];
         for (const point of page.points) {
@@ -1405,8 +1438,14 @@ async function handleRepairFromQdrant(ctx: ToolContext, input: RepairInput): Pro
           recovered_so_far: recoveredCount,
           done: page.done,
         });
+        // Total point count is not known in advance, so `total` is omitted
+        // (allowed by `notifications/progress`; adopt-mcp-sdk-v2 task 5.8).
+        options?.onProgress?.({ completed: scannedPoints });
       }
     } catch (err) {
+      // Cancellation is not a per-collection scroll failure — propagate it
+      // so `handleTool` logs `tool_cancelled` instead of continuing.
+      if (options?.signal?.aborted) throw err;
       errors.push(`Failed to scroll ${collectionName}: ${(err as Error).message}`);
       continue;
     }
@@ -1430,12 +1469,12 @@ async function handleRepairFromQdrant(ctx: ToolContext, input: RepairInput): Pro
   };
 }
 
-async function handleReembed(ctx: ToolContext, input: RepairInput): Promise<unknown> {
+async function handleReembed(ctx: ToolContext, input: RepairInput, logCtx: ToolLogContext, options?: ToolCallOptions): Promise<unknown> {
   const activeIdentity = ctx.embedding.identity;
   const expectedIdentity = ctx.storage.getExpectedEmbeddingIdentity();
+  const staleCount = ctx.storage.sqlite.countMemoriesWithStaleEmbeddingStamp(activeIdentity, input.include_legacy);
 
   if (input.dry_run) {
-    const staleCount = ctx.storage.sqlite.countMemoriesWithStaleEmbeddingStamp(activeIdentity, input.include_legacy);
     return {
       mode: 're-embed',
       dry_run: true,
@@ -1450,6 +1489,11 @@ async function handleReembed(ctx: ToolContext, input: RepairInput): Promise<unkn
     includeLegacy: input.include_legacy,
     batchSize: input.batch_size,
     logger: ctx.logger,
+    signal: options?.signal,
+    onProgress: (completed) => {
+      logCtx.completedUnits = completed;
+      options?.onProgress?.({ completed, total: staleCount });
+    },
   });
 
   ctx.metrics.setGauge('bhgbrain_memory_count', ctx.storage.sqlite.countMemories());

@@ -1,14 +1,12 @@
 #!/usr/bin/env node
 
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-
 import { loadFileConfig, deriveRuntimeConfig, ensureDataDir } from './config/index.js';
 import type { SqliteStore } from './storage/sqlite.js';
 import type { CleanupScheduler, DistillationScheduler } from './backup/scheduler.js';
 import type { BackupService } from './backup/index.js';
 import { createLogger, toLogError } from './health/logger.js';
 import { createHttpServer, applyHttpServerTimeouts, listenAsync } from './transport/http.js';
-import { buildStdioMcpServer } from './transport/mcp-stdio.js';
+import { serveStdioMcpServer } from './transport/mcp-stdio.js';
 import { buildToolContext } from './context.js';
 import type pino from 'pino';
 
@@ -180,10 +178,10 @@ async function main() {
   const backupService = ctx.backup;
 
   if (isStdio || !config.transport.http.enabled) {
-    // MCP stdio transport — construction lives in buildStdioMcpServer so
-    // the list-changed wiring is testable (fix-mcp-protocol-conformance-gaps
-    // task 2.2).
-    const server = buildStdioMcpServer(ctx, resources, logger);
+    // MCP stdio transport on SDK v2 (`serveStdio` serves both 2026-07-28 and
+    // 2025-era clients) — construction lives in serveStdioMcpServer so the
+    // list-changed and era-logging wiring is testable (adopt-mcp-sdk-v2).
+    const stdio = serveStdioMcpServer(ctx, resources, logger);
 
     // Graceful teardown on both a signal and the client dropping the pipe
     // (MCP stdio clients typically end the child by closing stdin rather
@@ -196,7 +194,7 @@ async function main() {
       backupService,
       transport: 'stdio',
       drain: async () => {
-        await server.close();
+        await stdio.close();
       },
     });
     // Upgrades the bare startup-time handlers installed by
@@ -205,10 +203,16 @@ async function main() {
     installFatalProcessHandlers(logger, shutdown);
     process.on('SIGINT', () => shutdown('SIGINT'));
     process.on('SIGTERM', () => shutdown('SIGTERM'));
-    server.onclose = () => shutdown('transport-close');
-
-    const transport = new StdioServerTransport();
-    await server.connect(transport);
+    // `serveStdio` owns the transport's `onclose` and exposes only `close()`
+    // (adopt-mcp-sdk-v2 spike answer 3), so the pipe-close shutdown hook
+    // listens for stdin EOF/close directly — the same events
+    // `StdioServerTransport` itself watches.
+    const onStdinClosed = (): void => shutdown('transport-close');
+    process.stdin.once('end', onStdinClosed);
+    process.stdin.once('close', onStdinClosed);
+    if (process.stdin.readableEnded || process.stdin.destroyed) {
+      setImmediate(onStdinClosed);
+    }
     logger.info({ event: 'connected', transport: 'stdio' });
 
     // Background schedulers start only once the transport that keeps this
