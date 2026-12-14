@@ -93,10 +93,10 @@ export async function handleTool(
   toolName: string,
   args: unknown,
   clientId = 'unknown',
-  // strengthen-operational-observability task 1.5: a request/session-scoped
-  // child logger (carrying `request_id`/`session_id`/trusted client
-  // identity — see transport/middleware.ts's `createRequestContextMiddleware`
-  // and transport/mcp-http.ts/mcp-server.ts's per-session/per-call child
+  // strengthen-operational-observability task 1.5: a request-scoped
+  // child logger (carrying `request_id` and the trusted client identity —
+  // see transport/middleware.ts's `createRequestContextMiddleware`
+  // and transport/mcp-http.ts/mcp-server.ts's per-request/per-call child
   // loggers) so this call's `tool_call`/`tool_error` events correlate back
   // to the exact request that produced them, even when several concurrent
   // callers are in flight. Falls back to the process-wide `ctx.logger` for

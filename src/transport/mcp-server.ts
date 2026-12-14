@@ -1,11 +1,13 @@
 /**
  * Builds a fresh MCP `Server` wired to the shared tool/resource handlers.
  *
- * Both transports (stdio in `src/index.ts` and every per-session HTTP
- * transport in `src/transport/mcp-http.ts`) construct their `Server` through
- * this factory so behavior never drifts between them — each call returns a
- * brand-new `Server` instance since the SDK binds exactly one `Server` to one
- * transport connection. See `openspec/changes/adopt-streamable-http-mcp-transport`.
+ * Both transports (stdio in `src/index.ts` and every stateless per-request
+ * HTTP transport in `src/transport/mcp-http.ts`) construct their `Server`
+ * through this factory so behavior never drifts between them — each call
+ * returns a brand-new `Server` instance since the SDK binds exactly one
+ * `Server` to one transport connection. See
+ * `openspec/changes/adopt-streamable-http-mcp-transport` and
+ * `openspec/changes/remove-mcp-http-sessions`.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -83,18 +85,17 @@ function normalizeRememberResult(toolName: string, result: unknown): unknown {
 }
 
 /**
- * Options threading request/session correlation into a built `Server`
+ * Options threading request correlation into a built `Server`
  * (strengthen-operational-observability task 1.5/design.md decision 1:
- * "MCP uses session ID plus a per-call ID; trusted client identity is
- * passed into `buildMcpServer` and child loggers").
+ * trusted client identity is passed into `buildMcpServer` and child loggers).
  */
 export interface BuildMcpServerOptions {
   /**
-   * Base logger for this server instance — a session-scoped child logger
-   * (carrying `session_id`/`client_id`) for the Streamable HTTP transport
-   * (see `src/transport/mcp-http.ts`'s `createSession`), or the process-wide
-   * logger for stdio, where there is exactly one long-lived connection per
-   * process. Defaults to `ctx.logger`.
+   * Base logger for this server instance — a request-scoped child logger
+   * (carrying `request_id`/`client_id`) for the stateless Streamable HTTP
+   * transport (see `src/transport/mcp-http.ts`'s `handlePost`), or the
+   * process-wide logger for stdio, where there is exactly one long-lived
+   * connection per process. Defaults to `ctx.logger`.
    */
   logger?: pino.Logger;
   /** Trusted client identity (HTTP: the derived socket/forwarded IP; stdio: unknown — a single local client). Defaults to 'unknown'. */
@@ -105,7 +106,7 @@ export interface BuildMcpServerOptions {
  * Constructs a new MCP `Server` with the ListTools/CallTool/ListResources/
  * ListResourceTemplates/ReadResource handlers registered against the given
  * `ctx`/`resources`. Callers connect the returned server to whichever
- * `Transport` is appropriate (stdio, or a per-session
+ * `Transport` is appropriate (stdio, or a stateless per-request
  * `StreamableHTTPServerTransport`).
  */
 export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, options?: BuildMcpServerOptions): Server {
@@ -130,10 +131,10 @@ export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, opt
       throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
     }
     // strengthen-operational-observability task 1.5: a per-call id on top of
-    // the session-scoped base logger, so two concurrent calls on the same
-    // MCP session (or the same stdio connection) still produce
-    // distinguishable `tool_call`/`tool_error` log lines. `baseLogger` is
-    // optional-chained rather than assumed present so a caller that omits
+    // the request-scoped base logger, so two concurrent calls in flight at the
+    // same time (two HTTP requests, or the same stdio connection) still
+    // produce distinguishable `tool_call`/`tool_error` log lines. `baseLogger`
+    // is optional-chained rather than assumed present so a caller that omits
     // `ctx.logger` entirely (a bare test double) still gets a well-defined
     // `undefined` — `handleTool` itself falls back to `ctx.logger` in that
     // case, exactly as it did before this call ever passed a logger through.

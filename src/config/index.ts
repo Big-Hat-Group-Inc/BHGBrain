@@ -203,28 +203,12 @@ const ConfigSchema = z.object({
       keep_alive_timeout_ms: z.number().int().positive().default(65000),
       headers_timeout_ms: z.number().int().positive().default(66000),
       request_timeout_ms: z.number().int().positive().default(300000),
-      // bound-qdrant-http-runtime task 3.1-3.3: per-session state for the
-      // Streamable HTTP MCP transport (src/transport/mcp-http.ts) is otherwise
-      // unbounded — a client that abandons a session without sending DELETE
-      // (the common case; see design.md decision 3) leaks its transport
-      // forever. `idle_timeout_ms` is how long a session may go without
-      // activity before an unref'd sweep closes it; `max_sessions` is a hard
-      // capacity enforced at session creation (oldest-idle eviction, or 503 if
-      // none is safely evictable); `sweep_interval_ms` paces that sweep.
-      //
-      // fix-streaming-session-idle-eviction (BIG-1261): "activity" is a
-      // request or an open standalone event stream (`GET /mcp`). A session is
-      // never swept while its stream is open, and `idle_timeout_ms` runs from
-      // the later of its last request and its last stream close.
-      // `sweep_interval_ms` has a second use as the quiet period for capacity
-      // eviction: at `max_sessions` the session evicted is the
-      // least-recently-active one with no open stream and no activity for at
-      // least `sweep_interval_ms`, else the least-recently-active one overall.
-      mcp_session: z.object({
-        idle_timeout_ms: z.number().int().positive().default(30 * 60_000),
-        max_sessions: z.number().int().positive().default(1000),
-        sweep_interval_ms: z.number().int().positive().default(60_000),
-      }).strict().prefault({}),
+      // remove-mcp-http-sessions: the former `mcp_session` block
+      // (idle_timeout_ms / max_sessions / sweep_interval_ms) left the schema
+      // with the HTTP MCP transport's session machinery. The loader drops a
+      // persisted block before strict validation — see
+      // `dropDeprecatedMcpSessionSettings` — so installed files written by an
+      // older version still load.
     }).strict().superRefine((value, ctx) => {
       if (value.headers_timeout_ms <= value.keep_alive_timeout_ms) {
         ctx.addIssue({
@@ -695,6 +679,53 @@ function formatConfigParseError(path: string, err: z.ZodError, context?: string)
 }
 
 /**
+ * Defaults the retired `transport.http.mcp_session` settings had when the
+ * server last wrote them (remove-mcp-http-sessions). A persisted block that
+ * still holds exactly these values is a server-written default: it loads
+ * silently. Any other value means an operator tuned a setting that no longer
+ * exists, which earns exactly one `config_deprecated` log line.
+ */
+const DEPRECATED_MCP_SESSION_DEFAULTS = {
+  idle_timeout_ms: 1_800_000,
+  max_sessions: 1000,
+  sweep_interval_ms: 60_000,
+} as const;
+
+/**
+ * remove-mcp-http-sessions (design decision 6): the config schema is strict
+ * and the server writes a fully defaulted `config.json` on first boot, so
+ * nearly every installed file contains `transport.http.mcp_session` at its
+ * old defaults — deleting the keys from the schema alone would stop those
+ * servers from starting. The block is therefore removed from the parsed JSON
+ * *before* strict validation. The settings have no effect. Emitted on
+ * `console.warn` because config loads before any logger exists; the line is
+ * structured (`event: config_deprecated`) so log scrapers can pick it up.
+ */
+function dropDeprecatedMcpSessionSettings(raw: Record<string, unknown>): void {
+  const transport = raw.transport;
+  if (transport === null || typeof transport !== 'object') return;
+  const http = (transport as Record<string, unknown>).http;
+  if (http === null || typeof http !== 'object') return;
+  const httpBlock = http as Record<string, unknown>;
+  if (!('mcp_session' in httpBlock)) return;
+
+  const block = httpBlock.mcp_session;
+  delete httpBlock.mcp_session;
+  if (block === null || typeof block !== 'object') return;
+
+  const tuned = (Object.keys(DEPRECATED_MCP_SESSION_DEFAULTS) as Array<keyof typeof DEPRECATED_MCP_SESSION_DEFAULTS>)
+    .filter(key => (block as Record<string, unknown>)[key] !== DEPRECATED_MCP_SESSION_DEFAULTS[key]);
+  if (tuned.length > 0) {
+    console.warn(JSON.stringify({
+      event: 'config_deprecated',
+      key: 'transport.http.mcp_session',
+      keys: tuned,
+      message: 'transport.http.mcp_session is no longer used and was ignored',
+    }));
+  }
+}
+
+/**
  * Reads and strictly parses `config.json` at `path` — no environment overlay
  * applied. This is the *raw file* value: the one thing that is ever safe to
  * write back to disk (see `ensureDataDir`), since it has never been mutated
@@ -714,6 +745,8 @@ function parseConfigFile(path: string): BrainConfig {
       throw new Error(`Failed to parse ${path} as JSON: ${(err as Error).message}`, { cause: err });
     }
   }
+
+  dropDeprecatedMcpSessionSettings(raw);
 
   let config: BrainConfig;
   try {
