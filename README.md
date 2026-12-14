@@ -377,24 +377,14 @@ The file is created automatically on first run with all defaults applied. Edit i
       // races — config validation rejects a value that doesn't satisfy this).
       "keep_alive_timeout_ms": 65000,
       "headers_timeout_ms": 66000,
-      // Time allowed to fully receive a request; does not bound long-lived
-      // SSE responses on GET /mcp, which only receive a request, not send one.
-      "request_timeout_ms": 300000,
-      // Bounds the in-memory MCP HTTP session registry (see "MCP Session
-      // Lifecycle" under Health & Metrics).
-      "mcp_session": {
-        // A session with no request and no open event stream (GET /mcp)
-        // for this long is closed automatically.
-        "idle_timeout_ms": 1800000,
-        // Hard cap on resident sessions; a new session at capacity evicts
-        // one to make room: a quiet session with no open event stream if
-        // there is one, otherwise the least-recently-active one.
-        "max_sessions": 1000,
-        // How often the independent idle-session sweep runs. Also how long
-        // a session with no open event stream must have been inactive
-        // before capacity eviction picks it first.
-        "sweep_interval_ms": 60000
-      }
+      // Time allowed to fully receive a request and send the response; does
+      // not cut short an in-flight tool call on POST /mcp.
+      "request_timeout_ms": 300000
+      // The former "mcp_session" block (idle_timeout_ms / max_sessions /
+      // sweep_interval_ms) was removed with the HTTP MCP session machinery.
+      // A config file that still contains it loads: the block is ignored,
+      // and the server logs one config_deprecated event at startup if any
+      // value differed from its old default.
     },
     "stdio": {
       // Enable MCP stdio transport
@@ -661,6 +651,13 @@ The file is created automatically on first run with all defaults applied. Edit i
     // callers. Default false keeps them CLI-only; `backup create` and
     // `backup list` stay available over MCP and REST either way.
     "expose_admin_tools": false,
+    // Extra full origins (scheme://host[:port]) accepted in the Origin header
+    // alongside loopback origins on every route (see Origin and Host Checks).
+    "allowed_origins": [],
+    // Extra host names (no port) accepted in the Host header. Always enforced
+    // alongside loopback names when no bearer token is set; enforced when a
+    // token is set only if this list is non-empty (see Origin and Host Checks).
+    "allowed_hosts": [],
     // Redact token values in structured logs
     "log_redaction": true,
     // Max requests per minute per client IP for HTTP transport
@@ -847,20 +844,21 @@ The server listens at `http://127.0.0.1:3721` by default. Available HTTP endpoin
 | `GET /health/live` | No | Liveness: terse, no dependency I/O — safe to poll at any rate |
 | `GET /health/ready` | No | Readiness: cached SQLite/Qdrant check; 503 when a required dependency is degraded |
 | `GET /health` | Yes | Full diagnostic snapshot (embedding, retention, schedulers, circuit breakers, etc.) |
-| `POST /mcp` | Yes | MCP Streamable HTTP: JSON-RPC requests; an `initialize` request creates a new session |
-| `GET /mcp` | Yes | MCP Streamable HTTP: standalone SSE channel for an existing session |
-| `DELETE /mcp` | Yes | MCP Streamable HTTP: terminates a session |
+| `POST /mcp` | Yes | MCP Streamable HTTP: JSON-RPC requests, served statelessly — no session id is issued or required |
+| `GET /mcp` | Yes | `405` — the stateless transport offers no standalone event stream |
+| `DELETE /mcp` | Yes | `405` — there is no session to terminate |
 | `POST /tool/:name` | Yes | REST convenience: invoke a named MCP tool directly |
 | `GET /resource?uri=...` | Yes | REST convenience: read an MCP resource by URI directly |
 | `GET /metrics` | Yes | Prometheus-format metrics (if `metrics_enabled: true`) |
 
-Every `/mcp` session is a fresh, in-memory MCP server sharing the same underlying
-storage as every other session and the REST endpoints — restarting the process drops
-all sessions, and spec-conformant clients re-initialize automatically. A session idle
-longer than `transport.http.mcp_session.idle_timeout_ms` is closed automatically. A
-session whose client still holds its event stream (`GET /mcp`) open is not idle, however
-long ago its last request was. See [Health & Metrics](#health--metrics) for the full
-session-lifecycle and endpoint-split details.
+Every `POST /mcp` request is served on its own: each gets a fresh, in-memory
+MCP server and transport sharing the same underlying storage as the REST
+endpoints, and nothing is retained after the response closes. No
+`Mcp-Session-Id` is issued or required — a request that carries one (left over
+from before the upgrade) is served with the header ignored — so an idle client,
+a server restart, or a never-initialized client never needs to re-`initialize`.
+`GET /mcp` and `DELETE /mcp` answer `405`. See
+[Health & Metrics](#health--metrics) for the full sessionless details.
 
 Health check examples:
 
@@ -2699,45 +2697,29 @@ hybrid search's fulltext-only degradation path logs and meters that same classif
 alongside the `fulltext_only` fallback, so an operator can tell a transient rate limit
 apart from a permanent auth failure in either mode.
 
-### MCP Session Lifecycle
+### MCP over HTTP Is Sessionless
 
-Each `POST /mcp initialize` call opens a session held in memory for the life of the
-process. `transport.http.mcp_session` bounds that registry so an HTTP MCP client that
-disconnects without ever sending `DELETE /mcp` (the common case for an ordinary client
-crash or network drop) cannot leak sessions forever:
+The HTTP transport serves MCP without protocol sessions (breaking change in
+this release). Each `POST /mcp` request — `initialize`, `tools/call`, anything —
+gets a fresh in-memory MCP server and a stateless SDK transport, and is answered
+on its own. The server issues no `Mcp-Session-Id`, requires none, and ignores any
+a client sends, so a tool call succeeds with no earlier `initialize`, after any
+length of idleness, and across a server restart. When a request completes — or its
+client disconnects mid-request — everything created for it is closed and released.
 
-- `idle_timeout_ms` (default 1,800,000 = 30 minutes) — a session with no request and no
-  open event stream (`GET /mcp`) for this long is closed by an independent, unref'd sweep
-  (`sweep_interval_ms`, default 60000). Any request through a session refreshes its
-  activity, postponing expiry. A session is never closed as idle while its client holds
-  the event stream open, and the interval restarts when that stream closes: a client that
-  drops without `DELETE /mcp` is evicted one full `idle_timeout_ms` after the disconnect.
-  A `GET /mcp` that is refused (for example `409` for a second stream on one session)
-  does not keep a session alive.
-- `max_sessions` (default 1000) — a hard cap on resident sessions. A new `initialize`
-  once at capacity evicts a single session to make room: the least-recently-active
-  session that has no open event stream and has been inactive for at least
-  `sweep_interval_ms`, or, when no session meets both conditions, the
-  least-recently-active session overall. The cap therefore holds even when every session
-  is connected, and a client that has just made a request, or has initialized but not yet
-  opened its stream, is not evicted ahead of a quiet one. If the registry is somehow
-  already empty and still "at capacity" (only possible with a `max_sessions: 0`
-  misconfiguration), the request fails closed with `503`.
-- Reusing an id after either eviction path gets the same `404 Session not found`
-  response as `DELETE /mcp` already produced — no separate error shape to handle.
+`GET /mcp` and `DELETE /mcp` answer `405` with `Allow: POST` (also a breaking
+change): the stateless transport offers no standalone event stream to hold open,
+and there is no session to terminate. Authentication, rate limiting, and the
+request size limit still run before any of this, exactly as on every other route.
 
-Current and evicted session counts are published as the `bhgbrain_mcp_sessions_active`
-gauge and `bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` counter (see
-[Metrics](#metrics)). `closeAll()` (process shutdown) stops the sweep timer and closes
-every live session's transport.
-
-The event stream's lifecycle is logged at `info`, each event carrying the `session_id`:
-`mcp_stream_requested` when a `GET /mcp` is handed to the session,
-`mcp_stream_closed` when an accepted stream ends for any reason, and
-`mcp_stream_refused` (with the response `status`) when the request did not become a
-stream. A refusal is never logged as a close. Together with
-`mcp_session_evicted` (`reason: "idle"` or `"capacity"`), these show whether a client
-that went away was noticed and when its session expired.
+Operationally, the session registry, idle sweep, capacity cap, and stream counting
+are gone, along with their metrics (`bhgbrain_mcp_sessions_active`,
+`bhgbrain_mcp_sessions_evicted_total`) and log events (`mcp_session_*`,
+`mcp_stream_*`) — anything watching those must switch to `tool_call`/`tool_error`
+(per call, with `request_id`) and `/health/live`. The former
+`transport.http.mcp_session` settings no longer exist; a `config.json` that still
+contains the block loads (it is ignored), and the server logs one
+`config_deprecated` event at startup if any value differed from its old default.
 
 ### Metrics
 
@@ -2782,10 +2764,9 @@ build not have it at all" is never ambiguous either from a probe or from a log.
 | `bhgbrain_rate_limit_buckets` | gauge | Active rate limit tracking buckets |
 | `bhgbrain_rate_limited_total` | counter | Total rate-limited requests |
 | `bhgbrain_rate_limit_capacity_rejected_total` | counter | Total requests rejected with 429 because the rate-limit bucket map was at `security.rate_limit_max_buckets` capacity for a genuinely new client identity |
+| `bhgbrain_http_origin_rejected_total` | counter | Total HTTP requests refused with 403 `FORBIDDEN` by the Origin/Host check, labeled `reason` (`origin` or `host`) |
 | `bhgbrain_qdrant_fanout_width` | gauge | Number of collections the most recent collectionless `search`/`recall` query fanned out to, after any `qdrant.fanout.max_collections` truncation |
 | `bhgbrain_qdrant_fanout_truncated_total` | counter | Incremented whenever a collectionless query's target-collection list was truncated to `qdrant.fanout.max_collections` |
-| `bhgbrain_mcp_sessions_active` | gauge | Current resident MCP HTTP session count |
-| `bhgbrain_mcp_sessions_evicted_total` | counter | Total MCP HTTP sessions closed by the session manager, labeled `reason` (`idle` or `capacity`) |
 | `recall_zero_after_filter` | counter | Incremented when `recall`'s defensive post-retrieval type/tags/`after`/`before` re-check removes a result the store already claimed matched - a filter-starvation signal that should stay at 0 in steady state |
 | `search_zero_after_filter` | counter | Incremented when `search`'s defensive post-retrieval `after`/`before` re-check removes a result the store already claimed matched - a filter-starvation signal that should stay at 0 in steady state |
 | `search_embedding_degraded` | counter | Incremented when search falls back away from semantic scoring because the embedding provider or vector store is unavailable, labeled `mode` (`semantic`/`hybrid`). **Not** labeled `namespace` — an unbounded, caller-controlled value never becomes a metric label (see below). |
@@ -2823,10 +2804,9 @@ Every HTTP response carries an `X-Request-Id` header — reused from an inbound 
 header when present (so a request stays traceable across a fronting proxy), or generated fresh
 otherwise — and every log line the server produces while handling that request (the tool call itself,
 and the terminal error handler on a failure) includes the same `request_id` field, plus `client_id`
-when derivable. Over MCP, the equivalent identifiers are `session_id` (one per Streamable HTTP session,
-constant for its lifetime) and `call_id` (one per tool call within that session, or per call on stdio).
-This is what lets an operator pull every log line for one specific failing request out of a busy,
-concurrent server — grep on the `request_id`/`session_id` from a client-visible header or error, not on
+when derivable. Over MCP, each tool call additionally carries a `call_id`. This is what lets an
+operator pull every log line for one specific failing request out of a busy,
+concurrent server — grep on the `request_id` from a client-visible header or error, not on
 a timestamp window that several concurrent calls could equally match.
 
 Every log line also carries fixed `service`/`version` base fields, and any exception is logged under one
@@ -2861,6 +2841,8 @@ Authorization: Bearer <your-token>
 The token value is read from the environment variable named in `transport.http.bearer_token_env` (default: `BHGBRAIN_TOKEN`). If the environment variable is not set, all HTTP requests are allowed through (a warning is logged but auth is not enforced - for loopback-only bindings this is acceptable).
 
 The supplied token is compared against the configured secret using a constant-time comparison (`crypto.timingSafeEqual`), so a mismatch does not leak timing information about which byte differs. Tokens of a different length than the configured secret fail closed immediately without attempting the constant-time comparison.
+
+A request without a valid token receives `401` with an RFC 6750 Bearer challenge in the `WWW-Authenticate` header: `Bearer realm="bhgbrain"` when no token was sent, and `Bearer realm="bhgbrain", error="invalid_token"` when a token was sent and rejected. The challenge carries no `resource_metadata` parameter — the server is not an OAuth resource server and does not serve protected-resource metadata. The JSON error body is unchanged.
 
 **Fail-closed for external bindings:** If the HTTP host is non-loopback (not `127.0.0.1`, `localhost`, or `::1`) and no token is configured, the server **refuses to start**:
 
@@ -2927,6 +2909,18 @@ setting. To turn operator tools on:
 > schema and will refuse that unknown key — delete `"expose_admin_tools"` from
 > `security` before rolling back to an older image. Existing `config.json` files are
 > not rewritten on a steady-state start.
+
+### Origin and Host Checks
+
+Every HTTP route checks `Origin` and (depending on whether a bearer token is configured) `Host` before authentication or any handler runs, so a web page cannot use DNS rebinding to read, change, or delete memories on a server that runs without a token:
+
+- **`Origin` (always checked, on every route):** a request with no `Origin` header (every CLI and agent MCP client) is unaffected. When `Origin` is present, it must be a loopback origin (`http://localhost`, `http://127.0.0.1`, or `http://[::1]`, on any port) or an exact match in `security.allowed_origins` (full `scheme://host[:port]` values, default `[]`). Anything else — including `Origin: null`, an unparseable value, or a lookalike such as `http://localhost.attacker.example` — is refused with HTTP `403` (`{ error: { code: "FORBIDDEN", retryable: false } }`). This holds on `/mcp`, `/tool/:name`, `/resource`, `/metrics`, and the health probes alike.
+- **`Host` when no bearer token is configured:** on any bind address (`127.0.0.1` or `0.0.0.0`), every route except `/health/live` and `/health/ready` requires `Host` to be `localhost`, `127.0.0.1`, or `[::1]` (any port) or listed in `security.allowed_hosts` (host names without a port, default `[]`). A missing or unexpected `Host` is refused with `403`. The health probes are exempt from the `Host` check so orchestrators can probe by IP address, but not from the `Origin` check.
+- **`Host` when a bearer token is configured:** `Host` is not checked unless `security.allowed_hosts` is non-empty; if you populate it, `Host` must be a loopback name or in that list.
+
+Refusals are logged at `warn` (`origin_rejected` or `host_rejected`, with the refused value and path) and counted in `bhgbrain_http_origin_rejected_total{reason="origin"|"host"}`. No `Access-Control-Allow-*` (CORS) headers are added.
+
+**Troubleshooting `403 FORBIDDEN`:** check the server log for `origin_rejected` or `host_rejected` to see the refused value. Add a legitimate browser/tool origin (e.g. `"https://tools.example"`) to `security.allowed_origins`, or a non-loopback host name an open server is reached by (e.g. `"nas"` for `http://nas:3721`) to `security.allowed_hosts`, then restart.
 
 ### Proxy Trust
 
@@ -3004,16 +2998,18 @@ use, applied consistently across every list-shaped resource.
 
 ### Resource List Change Notifications
 
-BHGBrain declares the `resources.listChanged` MCP capability. After a `collections`
-call with `action: "create"` or `"delete"`, or a `category` call with `action: "set"`
-or `"delete"`, succeeds, the server sends a `notifications/resources/list_changed`
-notification so a connected client knows `collection://list` / `category://list`
-changed instead of relying on a stale cached copy. Read actions (`list`, `get`) and
-failed mutations never trigger a notification; plain memory writes (`remember`,
-`forget`, etc.) don't either — `memory://list` churns too often per call for the
-notification to be useful there. This notification is sent over the stdio transport
-only (one long-lived `Server` per stdio connection); it is not wired to the
-per-session Streamable HTTP `/mcp` connections.
+Over the stdio transport, BHGBrain declares the `resources.listChanged` MCP capability.
+After a `collections` call with `action: "create"` or `"delete"`, or a `category` call
+with `action: "set"` or `"delete"`, succeeds, the server sends a
+`notifications/resources/list_changed` notification so a connected client knows
+`collection://list` / `category://list` changed instead of relying on a stale cached
+copy. Read actions (`list`, `get`) and failed mutations never trigger a notification;
+plain memory writes (`remember`, `forget`, etc.) don't either — `memory://list` churns
+too often per call for the notification to be useful there. The capability is declared
+only where it is delivered: the stateless Streamable HTTP `/mcp` transport does not
+declare `resources.listChanged` (and never sends the notification, since its requests
+hold no connection open), so an HTTP client sees an empty `resources` capability in
+the server's `initialize` result.
 
 ### `memory://list` - Paginated Memory Listing
 
@@ -4628,6 +4624,12 @@ To run one shared server on an Azure Linux VM that your devices reach privately 
 
 ---
 
+### 1.34.14 → 1.34.15 (HTTP Origin and Host Validation)
+
+**Breaking for one case:** an unauthenticated server (no `BHGBRAIN_TOKEN`) reached by a non-loopback name — for example an open container (`BHGBRAIN_ALLOW_UNAUTHENTICATED=true`) reached over a LAN as `http://nas:3721` — now answers `403 FORBIDDEN` until that name is added to `security.allowed_hosts` in `config.json`. Servers with a bearer token and CLI/agent clients that send no `Origin` header need no configuration change; `/health/live` and `/health/ready` remain exempt from the `Host` check. See [Origin and Host Checks](#origin-and-host-checks).
+
+**Rollback note:** the server only writes `config.json` on first boot (or when `device.id` changes). A `config.json` first written by 1.34.15 contains `security.allowed_origins` and `security.allowed_hosts`, which earlier versions' strict schema rejects; if you roll back to an earlier version, remove those two keys from `config.json`.
+
 ### 1.3 → 1.4 (Resilience & Observability)
 
 **No manual migration required.** All new features use backward-compatible defaults.
@@ -4759,15 +4761,15 @@ Once the drift/surplus check finishes, the guard is released — re-embedding th
 - Audit/request-log `client_id` is likewise derived from the trusted request identity (`req.ip`), never from the caller-supplied `x-client-id` header — that header is accepted only as a non-authoritative debug hint and is never trusted for the audit trail.
 - `memory://list` enforces `limit` bounds of `1..100`; invalid values return `INVALID_INPUT`.
 - Every HTTP failure path — a thrown/rejected route handler, a malformed JSON request body, a malformed `?uri=` on `GET /resource` — returns the structured `{error:{code,message,retryable}}` envelope. No stack trace or HTML error page ever leaves the process, regardless of `NODE_ENV`; a terminal Express error middleware backstops anything a route doesn't handle itself, and unanticipated errors are still logged server-side (just not echoed into the response body).
-- Responses disable the `X-Powered-By` header and set `X-Content-Type-Options: nosniff`. Responses are gzip-compressed when the client sends `Accept-Encoding: gzip`, except `text/event-stream` (the `/mcp` SSE stream), which is never buffered for compression.
-- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms` (defaults 65 s / 66 s / 300 s) replace Node's own socket-timeout defaults, which are too short for keep-alive behind a reverse proxy and too permissive against slow-loris holds. `headers_timeout_ms` must be greater than `keep_alive_timeout_ms` — config validation rejects a value that doesn't satisfy this. `request_timeout_ms` bounds only receiving a request, so it does not cut off a long-lived `GET /mcp` SSE response.
+- Responses disable the `X-Powered-By` header and set `X-Content-Type-Options: nosniff`. Responses are gzip-compressed when the client sends `Accept-Encoding: gzip`, except `text/event-stream`, which is never buffered for compression.
+- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms` (defaults 65 s / 66 s / 300 s) replace Node's own socket-timeout defaults, which are too short for keep-alive behind a reverse proxy and too permissive against slow-loris holds. `headers_timeout_ms` must be greater than `keep_alive_timeout_ms` — config validation rejects a value that doesn't satisfy this. `request_timeout_ms` bounds only receiving a request and sending the response, so it cannot cut short an in-flight tool call on `POST /mcp`.
 
 ### Graceful Shutdown
 
 On `SIGINT`/`SIGTERM` (both transports) — and, for stdio, when the client closes its end of the pipe — the server:
 
 1. Immediately flushes any dirty SQLite state to disk.
-2. Drains live connections: closes every open MCP session (HTTP) or the MCP `Server`/transport (stdio).
+2. Drains live connections: closes the transports of in-flight MCP requests (HTTP) or the MCP `Server`/transport (stdio).
 3. Stops the scheduled cleanup and distillation timers.
 4. Closes the SQLite connection (checkpoints the write-ahead log and flushes again if anything became dirty during the drain).
 5. Exits with code `0`.

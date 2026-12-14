@@ -8,6 +8,7 @@ import { handleTool } from '../tools/index.js';
 import { ResourceHandler } from '../resources/index.js';
 import {
   createAuthMiddleware,
+  createOriginHostMiddleware,
   createRateLimitMiddleware,
   createSizeLimitMiddleware,
   createRequestContextMiddleware,
@@ -16,7 +17,7 @@ import {
   validateExternalAuthBinding,
   deriveTrustedClientId,
 } from './middleware.js';
-import { McpSessionManager } from './mcp-http.js';
+import { McpHttpHandler } from './mcp-http.js';
 import type { MetricEntry } from '../health/metrics.js';
 import type pino from 'pino';
 import { BrainError, ERROR_STATUS, isErrorEnvelope } from '../errors/index.js';
@@ -59,11 +60,11 @@ export function renderPrometheusText(metrics: MetricEntry[]): string {
 
 export interface HttpServerHandle {
   app: express.Express;
-  mcpSessions: McpSessionManager;
+  mcp: McpHttpHandler;
 }
 
 // `ERROR_STATUS` (401/400/429/413 consistent with the choices already made
-// in middleware.ts, and mcp-http.ts's 404) and `isErrorEnvelope` now live in
+// in middleware.ts) and `isErrorEnvelope` now live in
 // src/errors/index.ts — the one shared definition every transport adapter
 // (REST here, MCP in mcp-response.ts/mcp-server.ts, CLI in cli/index.ts)
 // imports, instead of each transport carrying its own copy
@@ -204,6 +205,11 @@ export function createHttpServer(
   // early it fails, can be correlated back to it.
   app.use(createRequestContextMiddleware(logger));
 
+  // validate-http-origin-and-host (BIG-1262) task 2.5: directly after request
+  // context (so a 403 still carries X-Request-Id and a correlated log line),
+  // ahead of compression, body parsing, /health/live, and auth.
+  app.use(createOriginHostMiddleware(config, logger, ctx.metrics));
+
   // Response hygiene (harden-http-server-lifecycle task 5.1): don't
   // advertise the framework, and tell browsers/proxies not to MIME-sniff
   // response bodies. Helmet's remaining value (CSP, COEP, HSTS) is
@@ -265,23 +271,35 @@ export function createHttpServer(
     res.status(statusCode).json(health);
   });
 
-  // Real MCP over HTTP (Streamable HTTP transport): per-session `Server` +
-  // `StreamableHTTPServerTransport` pairs registered/looked up through
-  // `mcpSessions`, sitting behind the auth/rate-limit/size-limit middleware
-  // registered just above — same security posture as the REST endpoints.
-  const mcpSessions = new McpSessionManager(ctx, resources, logger);
+  // Real MCP over HTTP (Streamable HTTP transport), served statelessly:
+  // each POST gets a fresh `Server` + stateless `StreamableHTTPServerTransport`
+  // (see mcp-http.ts), sitting behind the auth/rate-limit/size-limit
+  // middleware registered just above — same security posture as the REST
+  // endpoints.
+  const mcp = new McpHttpHandler(ctx, resources, logger);
 
   app.post('/mcp', async (req, res) => {
-    await mcpSessions.handlePost(req, res);
+    await mcp.handlePost(req, res);
   });
 
-  app.get('/mcp', async (req, res) => {
-    await mcpSessions.handleGet(req, res);
-  });
+  // remove-mcp-http-sessions: the session-era methods are refused at the
+  // route with 405. The transport is sessionless, so a GET would only hold
+  // open an event stream nothing ever writes to, and DELETE has no session
+  // to terminate. Registered after the auth/rate-limit middleware, so an
+  // unauthenticated request still gets 401, as before.
+  const mcpMethodNotAllowed = (_req: Request, res: Response): void => {
+    res.status(405).set('Allow', 'POST').json({
+      jsonrpc: '2.0',
+      error: {
+        code: -32000,
+        message: 'Method Not Allowed: the MCP HTTP endpoint is stateless and only supports POST',
+      },
+      id: null,
+    });
+  };
 
-  app.delete('/mcp', async (req, res) => {
-    await mcpSessions.handleDelete(req, res);
-  });
+  app.get('/mcp', mcpMethodNotAllowed);
+  app.delete('/mcp', mcpMethodNotAllowed);
 
   // Tool endpoint
   app.post('/tool/:name', async (req, res) => {
@@ -368,5 +386,5 @@ export function createHttpServer(
   // registered after the route/middleware that threw).
   app.use(createErrorMiddleware(logger));
 
-  return { app, mcpSessions };
+  return { app, mcp };
 }
