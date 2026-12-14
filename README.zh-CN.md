@@ -609,6 +609,10 @@ BHGBrain 从以下位置加载配置文件：
     "require_loopback_http": true,
     // 显式允许未认证的外部 HTTP（启动时记录高可见性警告）
     "allow_unauthenticated_http": false,
+    // 向 MCP 和 REST 调用方开放运维操作（`repair` 和 `backup restore`）。
+    // 默认 false 将其保留给 CLI；`backup create` 和 `backup list`
+    // 在两种情况下都可通过 MCP 和 REST 调用。
+    "expose_admin_tools": false,
     // 在结构化日志中脱敏 token 值
     "log_redaction": true,
     // HTTP 传输下每个客户端 IP 每分钟的最大请求数
@@ -1025,6 +1029,11 @@ flowchart TD
 - 从 SQLite 数据丢失中恢复
 - 迁移到新机器
 
+> **默认仅限 CLI：** `security.expose_admin_tools` 默认为 `false`，因此不会向
+> MCP 或 REST 调用方提供 `repair`。请从命令行运行（`bhgbrain repair --from-qdrant`
+> 或 `bhgbrain repair --re-embed`），或设置 `security.expose_admin_tools: true`
+> 以通过 MCP 和 REST 启用它（参见[运维工具暴露](#运维工具暴露)）。
+
 ```json
 // 预览将恢复的内容（不做任何更改）
 { "dry_run": true }
@@ -1077,7 +1086,8 @@ repair 工具：
    bhgbrain repair --re-embed --include-legacy   # 同时纳入完全没有标记的旧行
    ```
 
-   或者通过 `repair` MCP 工具并传入 `mode: "re-embed"`（参见
+   或者，当设置了 `security.expose_admin_tools: true` 时，通过 `repair` MCP/REST
+   工具并传入 `mode: "re-embed"`（参见
    [MCP 工具参考](#mcp-工具参考)）。迁移会以有界、可恢复的批次重新嵌入不匹配的
    记忆——标记本身就是进度标记，因此被中断的运行可以安全地续跑而不会重复处理已
    完成的行，单条记忆的 embed/upsert 失败也会被隔离，而不会中止整个批次。
@@ -2324,6 +2334,15 @@ JSON 头部（格式版本 2）包含：
 
 ### 从备份恢复
 
+恢复是一项运维操作。在默认的 `security.expose_admin_tools: false` 下，请从命令行执行：
+
+```bash
+bhgbrain backup restore /home/user/.bhgbrain/backups/2026-03-15T12-00-00-000Z.bhgb
+```
+
+当设置了 `security.expose_admin_tools: true` 时，MCP 和 REST 调用方也可以通过
+以下参数调用 `backup`：
+
 ```json
 {
   "action": "restore",
@@ -2698,6 +2717,34 @@ SECURITY: HTTP binding to "0.0.0.0" is externally reachable but no bearer token 
 ```
 
 确保在此配置中设置了 `BHGBRAIN_TOKEN`。
+
+### 运维工具暴露
+
+`security.expose_admin_tools`（默认 `false`）控制是否向 MCP（HTTP 和 stdio）及
+REST 调用方暴露会替换或重写已存储数据的运维操作：
+
+- **默认关闭（`false`）：** `repair` 不会出现在 MCP `tools/list` 中（通过 MCP
+  调用它会返回与未知工具相同的 `-32602` 协议错误；通过 REST 调用则返回
+  `INVALID_INPUT`）。`backup` 仅接受 `create` 和 `list`；`action: "restore"`
+  会被拒绝并返回 `INVALID_INPUT`，提示使用 CLI 路径。`backup create` 和
+  `backup list` 仍可调用，以便会话在高风险操作前先行备份。请注意，每次
+  `backup create` 仍会执行保留清理（`backup.retention.max_count`/`max_age_days`）。
+- **开启（`true`）：** `repair` 以及所有 `backup` 操作（`create`、`restore`、
+  `list`）均可供 MCP 和 REST 调用方使用。
+
+CLI（`bhgbrain backup restore <path>`、`bhgbrain repair --re-embed`、
+`bhgbrain repair --from-qdrant`）以及直接调用 `BackupService.create()`（例如外部
+cron 任务运行 `bhgbrain backup create`）不受此设置限制。开启运维工具的方法：
+
+```json
+{ "security": { "expose_admin_tools": true } }
+```
+
+> **回滚说明：** 由包含此设置的版本首次写入（或因设备 ID 变更而重写）的
+> `config.json` 会包含 `security.expose_admin_tools`。旧版本使用严格 schema
+> 校验 `config.json`，会拒绝这个未知键——在回滚到旧镜像之前，请先从
+> `security` 中删除 `"expose_admin_tools"`。已存在的 `config.json` 在常规启动时
+> 不会被重写。
 
 ### 代理信任
 
@@ -3097,7 +3144,9 @@ bhgbrain server token                 # 生成新的随机 Bearer token
 
 ## MCP 工具参考
 
-BHGBrain 暴露 12 个 MCP 工具。所有工具使用 Zod schema 验证输入并返回结构化 JSON。错误使用统一的信封格式：
+BHGBrain 暴露 21 个 MCP 工具（当 `security.expose_admin_tools` 为默认值 `false`、
+`repair` 对 MCP 隐藏时为 20 个）。所有工具使用 Zod schema 验证输入并返回结构化
+JSON。错误使用统一的信封格式：
 
 ```json
 {
@@ -3113,20 +3162,40 @@ BHGBrain 暴露 12 个 MCP 工具。所有工具使用 Zod schema 验证输入�
 HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调用不可能成功；原因请查看
 服务器日志中的 `tool_error` 事件。其他意外故障仍为 `retryable: true`。
 
+> **破坏性变更（1.35.0）：**
+> - **运维操作默认关闭：** `security.expose_admin_tools` 默认为 `false`。`repair`
+>   不再通过 MCP 或 REST 列出或调用，`backup` 也不再接受来自 MCP 或 REST 调用方的
+>   `action: "restore"`（请使用 `bhgbrain repair` 和 `bhgbrain backup restore <path>`，
+>   或设置 `security.expose_admin_tools: true`）。`backup create` 和 `backup list`
+>   仍可调用。
+> - **读取操作拆分为只读工具：** `collections` 的 `list`、`category` 的
+>   `list`/`get`、`revisions` 的 `list`、`review` 的 `list` 以及 `relate` 的
+>   `list` 已从这些写入工具中移除，改为 `collections_list`、`category_get`
+>   （传入 `name` 读取单个类别，省略则列出全部）、`revisions_list`、`review_list`
+>   和 `relate_list`。调用已移除的操作会返回 `INVALID_INPUT` 并列出剩余可用操作。
+> - **如实的破坏性提示：** `remember`、`import`、`review` 和 `consolidate` 现在
+>   声明 `destructiveHint: true`（见下方规则）。会在破坏性工具前请求确认的客户端，
+>   现在也会在 `remember` 和 `import` 前请求确认。
+
 **标题与标注：** 每个工具都声明了一个人类可读的 `title` 以及 MCP 行为
 `annotations`（`readOnlyHint`、`destructiveHint`、`idempotentHint` 与
 `openWorldHint: false`——每个工具都只操作本地存储，从不涉及开放的外部域）。
-`recall` 与 `search` 为 `readOnlyHint: true`，并省略 `destructiveHint`/
-`idempotentHint`（根据规范，一旦设置了 `readOnlyHint`，这两项即无意义）。
-`forget`、`collections`、`category`、`backup` 与 `revisions` 声明了
-`destructiveHint: true`。这意味着符合规范的客户端不会再把每一次读取都当作
-与删除同等危险——而这正是当某个工具完全省略标注时，MCP 规范默认值
-（`readOnlyHint: false`、`destructiveHint: true`）所导致的结果。
+**标注规则：** 只有当工具的所有操作都不更改已存储数据时，才标记为
+`readOnlyHint: true`（`recall`、`search`、`collections_list`、`category_get`、
+`revisions_list`、`review_list`、`relate_list`；只读工具省略 `destructiveHint`
+和 `idempotentHint`）。如果写入工具的任一操作可能删除或覆盖已存储内容，且无法
+通过服务器自身的工具恢复，则标记为 `destructiveHint: true`（`remember`、`import`、
+`forget`、`collections`、`category`、`backup`、`bootstrap`、`revisions`、`review`、
+`consolidate`）——例如，`remember` 和 `import` 会运行写入管道，该管道会永久删除
+使已有记忆失效或与其矛盾的记录且不归档，而 `review archive` / `consolidate merge`
+只保留摘要/标签存根。其更改可以通过服务器工具撤销或重新应用的写入工具标记为
+`destructiveHint: false`（`tag`、`feedback`、`relate`、`repair`）。
 
-**outputSchema：** `recall`、`search` 与 `remember` 声明了描述其
-`structuredContent` 形状的 `outputSchema`（对应 `SearchResult`/`WriteResult`
-类型），使 MCP 客户端可以校验结果，而不必只依赖对文本块做 JSON 解析。
-其余十个工具的结果形状取决于具体动作，目前尚未提供 schema 描述。
+**outputSchema：** `recall`、`search`、`remember` 以及五个只读工具
+（`collections_list`、`category_get`、`revisions_list`、`review_list`、`relate_list`）
+声明了描述其 `structuredContent` 形状的 `outputSchema`，使 MCP 客户端可以校验
+结果，而不必只依赖对文本块做 JSON 解析。其余写入工具的结果形状取决于具体动作，
+目前尚未提供 schema 描述。
 
 ---
 
@@ -3177,10 +3246,11 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 `operation` 为以下之一：
 - `ADD`——创建了新记忆
-- `UPDATE`——现有相似记忆已更新（内容已合并）
+- `UPDATE`——现有相似记忆已更新（内容已合并；对于非 T0 记忆，先前内容不会作为版本保留）
+- `DELETE`——新内容使某条现有记忆失效或与其矛盾，该记忆已被永久删除（未归档）并由新记忆替代
 - `NOOP`——精确或近似重复；返回现有记忆的 ID
 
-对于 `UPDATE` 操作，`merged_with_id` 包含被更新记忆的 ID。
+对于 `UPDATE` 和 `DELETE` 操作，`merged_with_id` 包含被更新或替代记忆的 ID。由于 `remember` 调用可能永久删除现有记忆，`remember` 标注为 `destructiveHint: true`。
 
 **多候选提取：** 当 `pipeline.extraction_enabled` 为 `true`（默认 `false`）且内容长度
 达到 `pipeline.extraction_min_chars` 时，`remember` 可能通过一次 LLM 调用将包含多个
@@ -3379,30 +3449,17 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ### `collections`——管理集合
 
-在命名空间内列出、创建或删除集合。
+在命名空间内创建或删除集合。要列出集合，请使用只读工具
+[`collections_list`](#collections_list列出集合)。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `action` | `"list" \| "create" \| "delete"` | **是** | — | 要执行的操作。 |
+| `action` | `"create" \| "delete"` | **是** | — | 要执行的操作。 |
 | `namespace` | `string` | 否 | `"global"` | 命名空间上下文。 |
 | `name` | `string` | `create`/`delete` 时必需 | — | 集合名称。最多 100 字符。 |
 | `force` | `boolean` | 否 | `false` | 删除非空集合时必需（会删除所有记忆）。 |
-
-**`list` 输出：**
-```json
-{
-  "collections": [
-    { "name": "general", "count": 42 },
-    { "name": "architecture", "count": 10 }
-  ],
-  "truncated": false
-}
-```
-
-`collections` 与 `recall` 的 `results` 一样在 `defaults.max_response_chars` 范围内
-组装；`truncated: true` 表示对于集合数量异常多的命名空间，响应省略了末尾的集合。
 
 **`create` 输出：**
 ```json
@@ -3427,20 +3484,79 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ---
 
+### `collections_list`——列出集合
+
+只读（`readOnlyHint: true`）。列出命名空间内的集合及其活跃记忆数量。声明了 `outputSchema`。
+
+**输入：**
+
+| 参数 | 类型 | 是否必需 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `namespace` | `string` | 否 | `"global"` | 命名空间范围。 |
+
+**输出：**
+```json
+{
+  "collections": [
+    { "name": "general", "count": 42 },
+    { "name": "architecture", "count": 10 }
+  ],
+  "truncated": false
+}
+```
+
+结果与 `recall` 的 `results` 一样在 `defaults.max_response_chars` 范围内
+组装；`truncated: true` 表示对于集合数量异常多的命名空间，响应省略了末尾的集合。
+
+---
+
 ### `category`——管理策略类别
 
-管理持久化策略类别——始终可用的上下文块，预先插入到每个 `memory://inject` 载荷中。
+设置或删除持久化策略类别——始终可用的上下文块，预先插入到每个 `memory://inject`
+载荷中。要读取单个类别或列出所有类别，请使用只读工具
+[`category_get`](#category_get读取策略类别)。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 说明 |
 |---|---|---|---|
-| `action` | `"list" \| "get" \| "set" \| "delete"` | **是** | 要执行的操作。 |
-| `name` | `string` | `get`/`set`/`delete` 时必需 | 类别名称。最多 100 字符。 |
-| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | `set` 时必需（默认 `"custom"`） | 类别槽类型。 |
+| `action` | `"set" \| "delete"` | **是** | 要执行的操作。 |
+| `name` | `string` | **是** | 类别名称。最多 100 字符。 |
+| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | 否（`set` 时默认 `"custom"`） | 类别槽类型。 |
 | `content` | `string` | `set` 时必需 | 类别内容。最多 100,000 字符。 |
 
-**`list` 输出：**
+**`set` 输出：** 返回完整的类别记录（与带 `name` 的 `category_get` 相同）。原地覆盖现有内容，不保留先前内容快照。
+
+**`delete` 输出：**
+```json
+{ "ok": true, "name": "coding-standards" }
+```
+
+---
+
+### `category_get`——读取策略类别
+
+只读（`readOnlyHint: true`）。提供 `name` 时读取该类别的完整内容；省略 `name`
+时列出所有类别及 200 字符预览。声明了 `outputSchema`。
+
+**输入：**
+
+| 参数 | 类型 | 是否必需 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `name` | `string` | 否 | — | 要读取的类别名称。省略则列出所有类别。 |
+
+**输出（带 `name`）：**
+```json
+{
+  "name": "coding-standards",
+  "slot": "coding-requirements",
+  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
+  "revision": 3,
+  "updated_at": "2026-03-01T10:00:00Z"
+}
+```
+
+**输出（不带 `name`）：**
 ```json
 {
   "categories": [
@@ -3455,35 +3571,20 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 }
 ```
 
-**`get` 输出：**
-```json
-{
-  "name": "coding-standards",
-  "slot": "coding-requirements",
-  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
-  "revision": 3,
-  "updated_at": "2026-03-01T10:00:00Z"
-}
-```
-
-**`set` 输出：** 返回完整的类别记录（与 `get` 相同）。
-
-**`delete` 输出：**
-```json
-{ "ok": true, "name": "coding-standards" }
-```
-
 ---
 
 ### `backup`——备份与恢复
 
-创建、列出或恢复记忆备份。
+创建、列出或恢复记忆备份。在默认的 `security.expose_admin_tools: false` 下，
+MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
+`security.expose_admin_tools: true`，否则 `restore` 仅限 CLI
+（`bhgbrain backup restore <path>`）使用（参见[运维工具暴露](#运维工具暴露)）。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 说明 |
 |---|---|---|---|
-| `action` | `"create" \| "list" \| "restore"` | **是** | 要执行的操作。 |
+| `action` | `"create" \| "list" \| "restore"`（运维工具关闭时为 `"create" \| "list"`） | **是** | 要执行的操作。 |
 | `path` | `string` | `restore` 时必需 | `.bhgb` 备份文件的绝对路径。 |
 
 **`create` 输出：**
@@ -3600,7 +3701,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 **说明：**
 - `format: "profile"` 识别 `## N.` 节标题，并将每一节映射到正确的集合、层级、类型、重要性和标签。
 - `format: "freeform"` 按标题和段落边界拆分，使用默认元数据（集合：`general`，层级：`T2`）。
-- 去重通过现有写入管道生效——重新导入是安全的。
+- 去重通过现有写入管道生效——重复导入相同内容会返回 `NOOP`，但与现有记忆相近、使其失效或与其矛盾的内容可能触发 `DELETE` 或 `UPDATE`（覆盖），因此 `import` 标注为 `destructiveHint: true`（可先用 `dry_run: true` 预览）。
 - `dry_run: true` 返回记忆预览且不产生任何写入。
 - 编号超出 10 个存储映射节范围的标题（例如按旧的 12 节模板编写的文档）不会被静默丢弃——其编号会记录在 `sections_ignored` 中，让你知道内容被跳过而不是在毫无提示的情况下丢失。
 - 如果 [`remember`](#remember存储记忆) 因内容超过 `pipeline.long_content_threshold_chars` 而拒绝了你的内容，改用 `format: "freeform"` 的 `import`——它会按标题/段落边界拆分文档并独立嵌入每个片段，从而避开 `remember` 的阈值所防范的单一混合向量问题。
@@ -3611,19 +3712,47 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 
 ---
 
-### `revisions`——列出或回退记忆版本历史
+### `revisions`——回退记忆版本历史
 
-列出某条记忆的版本历史，或将其内容回退到某个历史版本。命名空间可见性的解析方式与 `forget`、`tag` 相同（先按 ID 查找该记忆）。只有 T0 记忆会累积版本——参见 [T0 版本历史](#t0-版本历史)。
+将某条记忆的内容回退到某个历史版本。命名空间可见性的解析方式与 `forget`、`tag` 相同（先按 ID 查找该记忆）。只有 T0 记忆会累积版本——参见 [T0 版本历史](#t0-版本历史)。要读取版本历史，请使用只读工具 [`revisions_list`](#revisions_list列出记忆版本)。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `action` | `"list" \| "revert"` | **是** | - | 要执行的操作。 |
+| `action` | `"revert"` | **是** | - | 要执行的操作。 |
 | `id` | `string (UUID)` | **是** | - | 记忆 ID。 |
-| `revision` | `number` | `revert` 时必需 | - | 要回退到的版本号。 |
+| `revision` | `number` | **是** | - | 要回退到的版本号。 |
 
-**输出（`action: "list"`）：**
+**输出：**
+
+```json
+{
+  "id": "3f4a1b2c-...",
+  "revision": 1,
+  "content": "恢复后的内容"
+}
+```
+
+**说明：**
+- 回退通过与 `remember` 的 UPDATE 去重路径相同的流程恢复目标版本的内容：生成新的校验和、重新嵌入向量、重新写入 Qdrant。**仅当记忆为 T0 时**，回退前的内容才会作为一条新的历史记录追加保留（`StorageManager.updateMemory` 只为 T0 保存先前内容）；回退非 T0 记忆（例如经 `bhgbrain tier set` 降级后）会覆盖当前内容且不留快照，因此 `revisions` 标注为 `destructiveHint: true`。
+- `REVISE` 审计事件会记录来源版本号，与写入管道在普通 T0 内容变更时记录的通用 REVISE 事件相区分。
+- 回退需要嵌入提供方可用——如果不可用，回退会以 `EMBEDDING_UNAVAILABLE` 失败，且记忆保持完全不变（不会发生部分写入，也不会造成向量不同步）。
+- 回退到该记忆不存在的版本号会返回 `NOT_FOUND`。
+
+---
+
+### `revisions_list`——列出记忆版本
+
+只读（`readOnlyHint: true`）。按从新到旧的顺序列出某条记忆的版本历史。声明了 `outputSchema`。
+
+**输入：**
+
+| 参数 | 类型 | 是否必需 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **是** | - | 记忆 ID。 |
+
+**输出：**
 
 ```json
 {
@@ -3637,65 +3766,23 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 ```
 
 从未发生过内容变更的记忆会返回空的 `revisions` 数组，而不是错误。
-`revisions` 与上文 `recall` 的 `results` 一样在 `defaults.max_response_chars`
+结果与上文 `recall` 的 `results` 一样在 `defaults.max_response_chars`
 范围内组装：每个版本都携带完整的历史 `content`，而 `revisions_per_memory_max`
 可以配置为不设上限，因此历史较长的记忆可能超出预算——此时 `truncated: true`
 表示响应省略了末尾（较旧）的版本。
 
-**输出（`action: "revert"`）：**
-
-```json
-{
-  "id": "3f4a1b2c-...",
-  "revision": 1,
-  "content": "恢复后的内容"
-}
-```
-
-**说明：**
-- 回退通过与 `remember` 的 UPDATE 去重路径相同的流程恢复目标版本的内容：生成新的校验和、重新嵌入向量、重新写入 Qdrant。回退前的内容会作为一条新的历史记录追加保留（历史记录只追加，不会被覆盖）。
-- `REVISE` 审计事件会记录来源版本号，与写入管道在普通 T0 内容变更时记录的通用 REVISE 事件相区分。
-- 回退需要嵌入提供方可用——如果不可用，回退会以 `EMBEDDING_UNAVAILABLE` 失败，且记忆保持完全不变（不会发生部分写入，也不会造成向量不同步）。
-- 回退到该记忆不存在的版本号会返回 `NOT_FOUND`。
-
 ---
 
-### `review`——审阅队列与归档找回
+### `review`——处置审阅队列与恢复归档
 
-列出并处置 T1 审阅队列，并恢复已归档的记忆。补上分层生命周期的读取侧：`review_due`（写在 T1 记忆上，参见[层级生命周期](#层级生命周期分配晋升与滑动窗口)）和 `archived_memories`（参见[衰减、清理与归档](#衰减清理与归档)）此前都只有写入路径，没有面向 MCP 的读取接口。内容修订功能有意不在此处重复实现——请使用 `remember` 的 UPDATE 路径。
+处置 T1 审阅队列中的记忆（`keep`/`archive`）并恢复归档记录（`restore`）。要列出待审阅的记忆，请使用只读工具 [`review_list`](#review_list列出审阅队列)。内容修订功能有意不在此处重复实现——请使用 `remember` 的 UPDATE 路径。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `action` | `"list" \| "keep" \| "archive" \| "restore"` | **是** | - | 要执行的操作。 |
-| `id` | `string (UUID)` | `keep`/`archive`/`restore` 时必需 | - | 记忆 ID。对 `restore` 而言，是用于在归档中查找的原始记忆 ID。 |
-| `days` | `integer (0–3650)` | 否 | `0` | （仅 `list`）超出"现在到期"之外的提前提醒天数窗口。`0` 表示仅返回已到期的记忆。 |
-| `namespace` | `string` | 否 | `"global"` | 命名空间范围。 |
-| `limit` | `integer (1–100)` | 否 | `20` | （仅 `list`）分页大小。 |
-| `cursor` | `string` | 否 | - | （仅 `list`）上一次 `list` 调用返回的分页游标。 |
-
-**输出（`action: "list"`）：**
-
-```json
-{
-  "items": [
-    {
-      "id": "3f4a1b2c-...",
-      "namespace": "global",
-      "collection": "general",
-      "summary": "支付服务的部署手册",
-      "tags": ["deployment", "runbook"],
-      "retention_tier": "T1",
-      "review_due": "2026-03-01T00:00:00.000Z",
-      "expires_at": "2026-03-01T00:00:00.000Z"
-    }
-  ],
-  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
-}
-```
-
-返回的是 `review_due` 在"现在 + `days`"或之前的未归档 T1 记忆，按到期时间从早到晚排列。到达最后一页时 `cursor` 为 `null`；将其作为 `cursor` 输入传回可获取下一页。
+| `action` | `"keep" \| "archive" \| "restore"` | **是** | - | 要执行的操作。 |
+| `id` | `string (UUID)` | **是** | - | 记忆 ID。对 `restore` 而言，是用于在归档中查找的原始记忆 ID。 |
 
 **输出（`action: "keep"`）：**
 
@@ -3715,7 +3802,7 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 { "id": "3f4a1b2c-...", "archived": true }
 ```
 
-让该记忆经过与 GC 相同的归档转换：删除其向量，将其记录行移入 `archived_memories`（保留摘要、标签、层级和访问统计；不保留内容和向量），并记录一条 `ARCHIVE` 审计事件。若该 ID 从未存在过则返回 `NOT_FOUND`，若已被归档则返回 `CONFLICT`。
+让该记忆经过与 GC 相同的归档转换：删除其向量和链接，在 `memory_archive` 仅保留摘要、标签、层级和访问统计（**不**保留完整 `content`）后，从 `memories` 中删除其记录行，并记录一条 `ARCHIVE` 审计事件。若该 ID 从未存在过则返回 `NOT_FOUND`，若已被归档则返回 `CONFLICT`。由于完整内容无法通过服务器工具恢复，`review` 标注为 `destructiveHint: true`。
 
 **输出（`action: "restore"`）：**
 
@@ -3729,6 +3816,43 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 ```
 
 根据归档记录中保留的摘要和标签，在原始层级重新创建一条活跃记忆——这是一个**带溯源信息的存根**，而非原样复活：原始内容和向量从未被保留，因此恢复后记忆的内容就是其归档摘要，标签为原始标签加上一个 `restored-from-archive` 标记标签，并重新生成嵌入以便参与搜索。归档记录行会被保留（不会删除），这与 CLI 的 `archive restore` 不同。记录一条关联归档来源的 `RESTORE` 审计事件。若给定 ID 没有对应的归档记录则返回 `NOT_FOUND`。
+
+---
+
+### `review_list`——列出审阅队列
+
+只读（`readOnlyHint: true`）。按到期时间从早到晚列出命名空间内到期待审阅的未归档 T1 记忆。声明了 `outputSchema`。
+
+**输入：**
+
+| 参数 | 类型 | 是否必需 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `days` | `integer (0–3650)` | 否 | `0` | 超出"现在到期"之外的提前提醒天数窗口。`0` 表示仅返回已到期的记忆。 |
+| `namespace` | `string` | 否 | `"global"` | 命名空间范围。 |
+| `limit` | `integer (1–100)` | 否 | `20` | 分页大小。 |
+| `cursor` | `string` | 否 | — | 上一次 `review_list` 调用返回的分页游标。 |
+
+**输出：**
+
+```json
+{
+  "items": [
+    {
+      "id": "3f4a1b2c-...",
+      "namespace": "global",
+      "collection": "general",
+      "summary": "支付服务的部署手册",
+      "tags": ["deployment", "runbook"],
+      "retention_tier": "T1",
+      "review_due": "2026-03-01T00:00:00.000Z",
+      "expires_at": "2026-03-01T00:00:00.000Z"
+    }
+  ],
+  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
+}
+```
+
+返回的是 `review_due` 在"现在 + `days`"或之前的未归档 T1 记忆，按到期时间从早到晚排列。当一页返回的条目少于 `limit` 时 `cursor` 为 `null`；将其作为 `cursor` 输入传回可获取下一页。
 
 ---
 
@@ -3774,20 +3898,20 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 用类型化、有向的边连接记忆——这是与写入流水线自动生成的 `merged_from` 替换指针
 （`relate` 不会改动它）并存的一种通用、由调用方声明的关系。支持五种关系类型：
 `refines`、`contradicts`、`derived_from`、`about_same_entity`、`follows`。边以有向
-方式存储（`from_id` → `to_id`），但 `list` 和 `recall` 的 `follow_links`（见上文）
+方式存储（`from_id` → `to_id`），但 `relate_list` 和 `recall` 的 `follow_links`（见上文）
 都会遍历两个方向，因此概念上对称的关系（`contradicts`、`about_same_entity`）在实践
-中表现为对称。
+中表现为对称。`add` 和 `remove` 都可以通过相反操作撤销，因此 `relate` 为
+`destructiveHint: false`。要列出边，请使用只读工具
+[`relate_list`](#relate_list列出记忆链接)。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `action` | `"add" \| "list" \| "remove"` | **是** | — | 要执行的操作。 |
-| `from_id` | `string (UUID)` | `add`/`remove` 必需 | — | 源记忆 ID。 |
-| `to_id` | `string (UUID)` | `add`/`remove` 必需 | — | 目标记忆 ID，必须与 `from_id` 不同。 |
-| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | `add`/`remove` 必需 | — | 边的类型。 |
-| `id` | `string (UUID)` | `list` 必需 | — | 要列出其边的记忆。 |
-| `direction` | `"from" \| "to" \| "both"` | 否 | `"both"` | （仅 `list`）按相对于 `id` 的方向过滤边。 |
+| `action` | `"add" \| "remove"` | **是** | — | 要执行的操作。 |
+| `from_id` | `string (UUID)` | **是** | — | 源记忆 ID。 |
+| `to_id` | `string (UUID)` | **是** | — | 目标记忆 ID，必须与 `from_id` 不同。 |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | **是** | — | 边的类型。 |
 
 **输出（`action: "add"`）：**
 
@@ -3808,7 +3932,34 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 任一不存在则返回 `NOT_FOUND`；若 `from_id === to_id` 或两条记忆属于不同的命名空间，
 则返回 `INVALID_INPUT`（同一命名空间内跨集合建立链接是允许的）。
 
-**输出（`action: "list"`）：**
+**输出（`action: "remove"`）：**
+
+```json
+{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
+```
+
+删除指定的边（可通过 `add` 重新创建）。若该边不存在则返回 `NOT_FOUND`。
+
+删除一条记忆（通过 `forget`，或 `review` 的 `archive` 操作）会级联删除所有引用它的
+边，因此 `memory_links` 中不会留下指向已不存在记忆的悬空引用。`relate` 不会记录新的
+`AuditOperation`——边表本身，配合每一行的 `created_at`/`created_by`，就是持久化的
+记录。
+
+---
+
+### `relate_list`——列出记忆链接
+
+只读（`readOnlyHint: true`）。列出连接到某条记忆的类型化边。声明了 `outputSchema`。
+
+**输入：**
+
+| 参数 | 类型 | 是否必需 | 默认值 | 说明 |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **是** | — | 要列出其边的记忆。 |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | 否 | — | 可选的边类型过滤。 |
+| `direction` | `"from" \| "to" \| "both"` | 否 | `"both"` | 按相对于 `id` 的方向过滤边。 |
+
+**输出：**
 
 ```json
 {
@@ -3832,19 +3983,6 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 档记忆的查找方式，因此即将被归档的记忆的边仍然可以被列出。若 `id` 不存在则返回
 `NOT_FOUND`。
 
-**输出（`action: "remove"`）：**
-
-```json
-{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
-```
-
-删除指定的边。若该边不存在则返回 `NOT_FOUND`。
-
-删除一条记忆（通过 `forget`，或 `review` 的 `archive` 操作）会级联删除所有引用它的
-边，因此 `memory_links` 中不会留下指向已不存在记忆的悬空引用。`relate` 不会记录新的
-`AuditOperation`——边表本身，配合每一行的 `created_at`/`created_by`，就是持久化的
-记录。
-
 ---
 
 ### `repair`——从 Qdrant 重建 SQLite，或迁移过期的嵌入标记
@@ -3853,6 +3991,10 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接入。`mode: "re-embed"`
 迁移那些嵌入标记与当前 `embedding.provider`/`embedding.model` 不一致的记忆——参见
 [嵌入模型迁移](#嵌入模型迁移)。另参见[修复与恢复](#修复与恢复)。
+
+> **运维操作：** 除非设置 `security.expose_admin_tools: true`（默认 `false`），
+> 否则对 MCP 和 REST 调用方隐藏。请在命令行运行 `bhgbrain repair --from-qdrant`
+> 或 `bhgbrain repair --re-embed`（参见[运维工具暴露](#运维工具暴露)）。
 
 **输入：**
 
@@ -3908,7 +4050,7 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
 - 选择依据是标记本身，因此被中断的运行可以安全续跑——已经用当前身份重新标记的行在下一次调用时会自动不再匹配。
 - 单条记忆的 embed/upsert 失败会被隔离（计入 `failed`，留待后续运行处理），而不会中止整个批次。
 - `converged: true` 表示（在请求的 `include_legacy` 范围内）已不再有标记过期的行；存储层的期望身份会随之更新，`embedding` 健康降级会立即解除，无需重启。
-- 也可通过 CLI 使用：`bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`。
+- 无论 `security.expose_admin_tools` 如何设置，均可通过 CLI 使用：`bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`。
 
 ---
 
@@ -3974,7 +4116,7 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
 { "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
 ```
 
-成功后，目标记忆的 `tags` 会变为其自身标签与所有来源标签的并集，其 `importance` 会变为目标与所有来源中的最大值，其 `merged_from` 字段会记录每一个被合并的来源 ID（以逗号连接，并追加在此前已有的值之后——一条记忆在其生命周期内可以多次成为合并目标）。每个来源都会通过与 `review` 工具 `archive` 动作相同的转换流程归档：移除向量，行迁移至 `archived_memories`，并记录一条 `ARCHIVE` 审计事件，其中 `action: "consolidate"`，`merged_into` 指向目标记忆。如果 `target_id` 出现在 `source_ids` 中，或某个来源与目标不属于同一命名空间/集合，请求会以 `INVALID_INPUT` 被拒绝（此时不会归档任何内容）；如果某个来源 ID 从未存在过，则返回 `NOT_FOUND`。已归档的来源会被静默跳过而非拒绝，因此对部分成功的合并重试是安全的。若某个来源在归档过程中途失败，响应中的 `merged`/`failed` 数组会区分成功与失败的部分——失败的来源保持存活状态，不会出现既归档又未删除的情况。
+成功后，目标记忆的 `tags` 会变为其自身标签与所有来源标签的并集，其 `importance` 会变为目标与所有来源中的最大值，其 `merged_from` 字段会记录每一个被合并的来源 ID（以逗号连接，并追加在此前已有的值之后——一条记忆在其生命周期内可以多次成为合并目标）。每个来源都会通过与 `review` 工具 `archive` 动作相同的转换流程归档：移除向量和链接，仅在 `memory_archive` 中保留摘要/标签/层级，并记录一条 `ARCHIVE` 审计事件，其中 `action: "consolidate"`，`merged_into` 指向目标记忆。目标原有的 `tags`/`importance` 也不会保留快照，因此 `consolidate` 标注为 `destructiveHint: true`——完整来源内容无法通过服务器工具恢复（`review restore` 只返回摘要存根）。如果 `target_id` 出现在 `source_ids` 中，或某个来源与目标不属于同一命名空间/集合，请求会以 `INVALID_INPUT` 被拒绝（此时不会归档任何内容）；如果某个来源 ID 从未存在过，则返回 `NOT_FOUND`。已归档的来源会被静默跳过而非拒绝，因此对部分成功的合并重试是安全的。若某个来源在归档过程中途失败，响应中的 `merged`/`failed` 数组会区分成功与失败的部分——失败的来源保持存活状态，不会出现既归档又未删除的情况。
 
 ---
 
@@ -4081,6 +4223,34 @@ docker build -t bhgbrain .
 ---
 
 ## 升级
+
+### 1.34 → 1.35（运维操作与只读工具拆分）
+
+**破坏性变更：**
+
+1. **运维操作默认仅限 CLI（`security.expose_admin_tools: false`）。** `repair`
+   不再通过 MCP/REST 列出或调用，MCP/REST 上的 `backup` 仅接受 `create` 和
+   `list`（`restore` 会被拒绝并返回 `INVALID_INPUT`）。请在 shell 中运行
+   `bhgbrain backup restore <path>` 和 `bhgbrain repair --re-embed` /
+   `bhgbrain repair --from-qdrant`，或在 `config.json` 中设置
+   `{ "security": { "expose_admin_tools": true } }` 以恢复先前的 MCP/REST 接口。
+   `backup create` 和 `backup list` 保持不变，定时/CLI 备份不受影响。参见
+   [运维工具暴露](#运维工具暴露)（包括在降级前从新写入的 `config.json` 中删除
+   `security.expose_admin_tools` 的回滚说明）。
+2. **五个写入工具的读取操作已拆分为五个只读工具：**
+   - `collections` 的 `list` → `collections_list`
+   - `category` 的 `list` / `get` → `category_get`（省略 `name` 列出全部）
+   - `revisions` 的 `list` → `revisions_list`
+   - `review` 的 `list` → `review_list`
+   - `relate` 的 `list` → `relate_list`
+
+   在写入工具上调用已移除的操作现在会在输入校验时失败，返回 `INVALID_INPUT`
+   并列出剩余操作。`backup`、`bootstrap` 和 `consolidate` 保留其 `list` 操作。
+3. **工具标注现在与代码一致：** `remember`、`import`、`review` 和 `consolidate`
+   声明 `destructiveHint: true`。会确认破坏性工具调用的客户端现在会在
+   `remember` 和 `import` 前请求确认。
+
+---
 
 ### 1.3 → 1.4（弹性与可观测性）
 

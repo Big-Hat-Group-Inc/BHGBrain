@@ -477,6 +477,10 @@ const ConfigSchema = z.object({
   security: z.object({
     require_loopback_http: z.boolean().default(true),
     allow_unauthenticated_http: z.boolean().default(false),
+    // When false (default), operator actions (`repair` and `backup restore`)
+    // are withheld from MCP and REST callers and stay available only to the
+    // CLI (`caller: 'cli'`). `backup create` and `backup list` remain callable.
+    expose_admin_tools: z.boolean().default(false),
     log_redaction: z.boolean().default(true),
     rate_limit_rpm: z.number().int().positive().default(100),
     // bound-qdrant-http-runtime task 2.4: hard capacity on the rate limiter's

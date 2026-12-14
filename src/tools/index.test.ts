@@ -76,18 +76,18 @@ describe('collections delete semantics', () => {
   });
 
   it('includes the resolved namespace in the tool_call log', async () => {
-    await handleTool(ctx, 'collections', { action: 'list', namespace: 'team-a' }, 'c1');
+    await handleTool(ctx, 'collections_list', { namespace: 'team-a' }, 'c1');
 
     expect(ctx.logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'tool_call', tool: 'collections', namespace: 'team-a' }),
+      expect.objectContaining({ event: 'tool_call', tool: 'collections_list', namespace: 'team-a' }),
     );
   });
 
   it('includes a null namespace in the tool_call log for namespace-agnostic tools', async () => {
-    await handleTool(ctx, 'category', { action: 'list' }, 'c1');
+    await handleTool(ctx, 'category_get', {}, 'c1');
 
     expect(ctx.logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'tool_call', tool: 'category', namespace: null }),
+      expect.objectContaining({ event: 'tool_call', tool: 'category_get', namespace: null }),
     );
   });
 
@@ -158,14 +158,14 @@ describe('revisions tool', () => {
   });
 
   it('lists revisions newest-first for the resolved memory', async () => {
-    const result = await handleTool(ctx, 'revisions', { action: 'list', id: UUID }, 'c1') as RevisionsListResult;
+    const result = await handleTool(ctx, 'revisions_list', { id: UUID }, 'c1') as RevisionsListResult;
     expect(result.id).toBe(UUID);
     expect(result.revisions.map(r => r.revision)).toEqual([2, 1]);
   });
 
   it('returns NOT_FOUND when the memory does not exist', async () => {
     storage.sqlite.getMemoryById = vi.fn(() => null);
-    const result = await handleTool(ctx, 'revisions', { action: 'list', id: UUID }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'revisions_list', { id: UUID }, 'c1') as BrainErrorEnvelope;
     expect(result.error.code).toBe('NOT_FOUND');
   });
 
@@ -280,7 +280,7 @@ describe('review tool', () => {
     }];
     (storage.sqlite.listReviewDue as ReturnType<typeof vi.fn>).mockReturnValue(due);
 
-    const result = await handleTool(ctx, 'review', { action: 'list', limit: 1 }, 'c1') as {
+    const result = await handleTool(ctx, 'review_list', { limit: 1 }, 'c1') as {
       items: Array<{ id: string }>; cursor: string | null;
     };
 
@@ -291,7 +291,7 @@ describe('review tool', () => {
 
   it('list returns a null cursor when the page is not full', async () => {
     (storage.sqlite.listReviewDue as ReturnType<typeof vi.fn>).mockReturnValue([]);
-    const result = await handleTool(ctx, 'review', { action: 'list' }, 'c1') as { cursor: string | null };
+    const result = await handleTool(ctx, 'review_list', {}, 'c1') as { cursor: string | null };
     expect(result.cursor).toBeNull();
   });
 
@@ -885,7 +885,7 @@ describe('repair device filtering', () => {
     };
     const storage = { qdrant, sqlite } as unknown as StorageManager;
     const ctx: ToolContext = {
-      config: { device: { id: 'local-device' } } as ToolContext['config'],
+      config: { device: { id: 'local-device' }, security: { expose_admin_tools: true } } as ToolContext['config'],
       storage,
       embedding: { model: 'm', dimensions: 1 } as EmbeddingProvider,
       pipeline: {} as WritePipeline,
@@ -1012,7 +1012,7 @@ describe('repair mode: re-embed', () => {
         ?? vi.fn(async () => ({ updated: 3, failed: 0, remaining: 0, boundReached: false, converged: true })),
     } as unknown as StorageManager;
     const ctx: ToolContext = {
-      config: {} as ToolContext['config'],
+      config: { security: { expose_admin_tools: true } } as ToolContext['config'],
       storage,
       embedding: { provider: 'openai', model: 'm', dimensions: 3, identity: 'openai/m@3' } as EmbeddingProvider,
       pipeline: {} as WritePipeline,
@@ -1077,8 +1077,10 @@ describe('tool input contracts', () => {
     { tool: 'recall', unknownField: { query: 'hi', bogus: 1 }, outOfBounds: { query: 'hi', limit: 21 } },
     { tool: 'search', unknownField: { query: 'hi', bogus: 1 }, outOfBounds: { query: 'hi', limit: 51 } },
     { tool: 'tag', unknownField: { id: UUID, bogus: 1 }, outOfBounds: { id: 'not-a-uuid' } },
-    { tool: 'revisions', unknownField: { action: 'list', id: UUID, bogus: 1 }, outOfBounds: { action: 'list', id: 'not-a-uuid' } },
-    { tool: 'category', unknownField: { action: 'list', bogus: 1 }, outOfBounds: { action: 'bogus' } },
+    { tool: 'revisions_list', unknownField: { id: UUID, bogus: 1 }, outOfBounds: { id: 'not-a-uuid' } },
+    { tool: 'revisions', unknownField: { action: 'revert', id: UUID, revision: 1, bogus: 1 }, outOfBounds: { action: 'revert', id: UUID, revision: -1 } },
+    { tool: 'category', unknownField: { action: 'set', bogus: 1 }, outOfBounds: { action: 'bogus' } },
+    { tool: 'category_get', unknownField: { bogus: 1 }, outOfBounds: { name: 'a.b' } },
     { tool: 'backup', unknownField: { action: 'list', bogus: 1 }, outOfBounds: { action: 'bogus' } },
   ];
 
@@ -1150,10 +1152,10 @@ describe('tool-handler latency recording (record-tool-latency-on-all-paths)', ()
       storage: { sqlite: { listCategories: () => [] } } as unknown as Partial<StorageManager>,
     });
 
-    await handleTool(ctx, 'category', { action: 'list' }, 'c1');
+    await handleTool(ctx, 'category_get', {}, 'c1');
 
     expect(ctx.metrics.incCounter).toHaveBeenCalledWith(
-      'bhgbrain_tool_calls_total', 1, { tool: 'category', status: 'ok' },
+      'bhgbrain_tool_calls_total', 1, { tool: 'category_get', status: 'ok' },
     );
   });
 
@@ -1164,13 +1166,13 @@ describe('tool-handler latency recording (record-tool-latency-on-all-paths)', ()
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('INTERNAL');
     expect(ctx.metrics.recordHistogram).toHaveBeenCalledWith(
       'bhgbrain_tool_handler_ms',
       expect.any(Number),
-      { tool: 'category', status: 'error' },
+      { tool: 'category_get', status: 'error' },
     );
   });
 
@@ -1182,16 +1184,16 @@ describe('tool-handler latency recording (record-tool-latency-on-all-paths)', ()
       } } as unknown as Partial<StorageManager>,
     });
 
-    await handleTool(ctx, 'category', { action: 'list' }, 'c1');
-    await handleTool(ctx, 'collections', { action: 'list', namespace: 'global' }, 'c1');
+    await handleTool(ctx, 'category_get', {}, 'c1');
+    await handleTool(ctx, 'collections_list', { namespace: 'global' }, 'c1');
 
     const recordHistogram = ctx.metrics.recordHistogram as ReturnType<typeof vi.fn>;
     const toolLabels = recordHistogram.mock.calls
       .filter(call => call[0] === 'bhgbrain_tool_handler_ms')
       .map(call => (call[2] as { tool: string }).tool);
 
-    expect(toolLabels).toContain('category');
-    expect(toolLabels).toContain('collections');
+    expect(toolLabels).toContain('category_get');
+    expect(toolLabels).toContain('collections_list');
     expect(new Set(toolLabels).size).toBe(2);
   });
 
@@ -1200,12 +1202,12 @@ describe('tool-handler latency recording (record-tool-latency-on-all-paths)', ()
       storage: { sqlite: { listCategories: () => [] } } as unknown as Partial<StorageManager>,
     });
 
-    await handleTool(ctx, 'category', { action: 'list' }, 'c1');
+    await handleTool(ctx, 'category_get', {}, 'c1');
 
     expect(ctx.metrics.recordHistogram).toHaveBeenCalledWith(
       'bhgbrain_tool_handler_ms',
       expect.any(Number),
-      { tool: 'category', status: 'ok' },
+      { tool: 'category_get', status: 'ok' },
     );
   });
 });
@@ -1238,7 +1240,7 @@ describe('lifecycle-conflict classification at the handleTool boundary', () => {
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('CONFLICT');
     expect(result.error.retryable).toBe(true);
@@ -1252,7 +1254,7 @@ describe('lifecycle-conflict classification at the handleTool boundary', () => {
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('CONFLICT');
     expect(result.error.retryable).toBe(true);
@@ -1266,7 +1268,7 @@ describe('lifecycle-conflict classification at the handleTool boundary', () => {
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('INTERNAL');
   });
@@ -1308,7 +1310,7 @@ describe('residual SQLite lock classification at the handleTool boundary', () =>
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('CONFLICT');
     expect(result.error.retryable).toBe(true);
@@ -1322,7 +1324,7 @@ describe('residual SQLite lock classification at the handleTool boundary', () =>
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('CONFLICT');
     expect(result.error.retryable).toBe(true);
@@ -1336,7 +1338,7 @@ describe('residual SQLite lock classification at the handleTool boundary', () =>
       } } as unknown as Partial<StorageManager>,
     });
 
-    const result = await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1') as BrainErrorEnvelope;
+    const result = await handleTool(ctx, 'category_get', { name: 'x' }, 'c1') as BrainErrorEnvelope;
 
     expect(result.error.code).toBe('INTERNAL');
   });
@@ -1868,7 +1870,7 @@ describe('handleRevisions/handleCollections response budget (bound-corpus-scale-
       listRevisions: vi.fn(() => revisions),
     } as unknown as StorageManager['sqlite']);
 
-    const result = await handleTool(ctx, 'revisions', { action: 'list', id: UUID }, 'c1') as RevisionsListResult & { truncated: boolean };
+    const result = await handleTool(ctx, 'revisions_list', { id: UUID }, 'c1') as RevisionsListResult & { truncated: boolean };
 
     expect(result.truncated).toBe(true);
     expect(result.revisions.length).toBeLessThan(5);
@@ -1884,7 +1886,7 @@ describe('handleRevisions/handleCollections response budget (bound-corpus-scale-
       listRevisions: vi.fn(() => revisions),
     } as unknown as StorageManager['sqlite']);
 
-    const result = await handleTool(ctx, 'revisions', { action: 'list', id: UUID }, 'c1') as RevisionsListResult & { truncated: boolean };
+    const result = await handleTool(ctx, 'revisions_list', { id: UUID }, 'c1') as RevisionsListResult & { truncated: boolean };
 
     expect(result.truncated).toBe(false);
     expect(result.revisions).toHaveLength(1);
@@ -1896,7 +1898,7 @@ describe('handleRevisions/handleCollections response budget (bound-corpus-scale-
       listCollections: vi.fn(() => collections),
     } as unknown as StorageManager['sqlite']);
 
-    const result = await handleTool(ctx, 'collections', { action: 'list' }, 'c1') as { collections: unknown[]; truncated: boolean };
+    const result = await handleTool(ctx, 'collections_list', {}, 'c1') as { collections: unknown[]; truncated: boolean };
 
     expect(result.truncated).toBe(true);
     expect(result.collections.length).toBeLessThan(200);
@@ -2096,21 +2098,21 @@ describe('notifyResourceListChanged hook (complete-mcp-protocol-surface task 5.3
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
-  it('does not fire on collections list (read action)', async () => {
+  it('does not fire on collections_list (read-only tool)', async () => {
     const notify = vi.fn();
     const ctx = createCtx(notify);
 
-    await handleTool(ctx, 'collections', { action: 'list', namespace: 'global' }, 'c1');
+    await handleTool(ctx, 'collections_list', { namespace: 'global' }, 'c1');
 
     expect(notify).not.toHaveBeenCalled();
   });
 
-  it('does not fire on category list/get (read actions)', async () => {
+  it('does not fire on category_get (read-only tool, list and single forms)', async () => {
     const notify = vi.fn();
     const ctx = createCtx(notify);
 
-    await handleTool(ctx, 'category', { action: 'list' }, 'c1');
-    await handleTool(ctx, 'category', { action: 'get', name: 'x' }, 'c1');
+    await handleTool(ctx, 'category_get', {}, 'c1');
+    await handleTool(ctx, 'category_get', { name: 'x' }, 'c1');
 
     expect(notify).not.toHaveBeenCalled();
   });
@@ -2281,43 +2283,43 @@ describe('relate tool (add-memory-links)', () => {
     expect(result.error.code).toBe('NOT_FOUND');
   });
 
-  it('list is NOT_FOUND for a missing memory id', async () => {
-    const result = await handleTool(ctx, 'relate', { action: 'list', id: FROM }, 'c1') as BrainErrorEnvelope;
+  it('relate_list is NOT_FOUND for a missing memory id', async () => {
+    const result = await handleTool(ctx, 'relate_list', { id: FROM }, 'c1') as BrainErrorEnvelope;
     expect(result.error.code).toBe('NOT_FOUND');
   });
 
-  it('list returns both-direction edges by default', async () => {
+  it('relate_list returns both-direction edges by default', async () => {
     (storage.sqlite.getMemoryById as ReturnType<typeof vi.fn>).mockReturnValue({ id: FROM, namespace: 'global' });
     (storage.sqlite.listMemoryLinks as ReturnType<typeof vi.fn>).mockReturnValue([
       { id: 1, namespace: 'global', from_id: FROM, to_id: TO, relation: 'refines', direction: 'outgoing', created_at: 'a', created_by: null },
       { id: 2, namespace: 'global', from_id: TO, to_id: FROM, relation: 'contradicts', direction: 'incoming', created_at: 'b', created_by: null },
     ]);
 
-    const result = await handleTool(ctx, 'relate', { action: 'list', id: FROM }, 'c1') as { links: Array<{ direction: string }> };
+    const result = await handleTool(ctx, 'relate_list', { id: FROM }, 'c1') as { links: Array<{ direction: string }> };
 
     expect(result.links).toHaveLength(2);
   });
 
-  it('list respects a direction filter', async () => {
+  it('relate_list respects a direction filter', async () => {
     (storage.sqlite.getMemoryById as ReturnType<typeof vi.fn>).mockReturnValue({ id: FROM, namespace: 'global' });
     (storage.sqlite.listMemoryLinks as ReturnType<typeof vi.fn>).mockReturnValue([
       { id: 1, namespace: 'global', from_id: FROM, to_id: TO, relation: 'refines', direction: 'outgoing', created_at: 'a', created_by: null },
       { id: 2, namespace: 'global', from_id: TO, to_id: FROM, relation: 'contradicts', direction: 'incoming', created_at: 'b', created_by: null },
     ]);
 
-    const result = await handleTool(ctx, 'relate', { action: 'list', id: FROM, direction: 'from' }, 'c1') as { links: Array<{ direction: string }> };
+    const result = await handleTool(ctx, 'relate_list', { id: FROM, direction: 'from' }, 'c1') as { links: Array<{ direction: string }> };
 
     expect(result.links).toHaveLength(1);
     expect(result.links[0]!.direction).toBe('outgoing');
   });
 
-  it('list respects a relation filter', async () => {
+  it('relate_list respects a relation filter', async () => {
     (storage.sqlite.getMemoryById as ReturnType<typeof vi.fn>).mockReturnValue({ id: FROM, namespace: 'global' });
     (storage.sqlite.listMemoryLinks as ReturnType<typeof vi.fn>).mockReturnValue([
       { id: 1, namespace: 'global', from_id: FROM, to_id: TO, relation: 'refines', direction: 'outgoing', created_at: 'a', created_by: null },
     ]);
 
-    await handleTool(ctx, 'relate', { action: 'list', id: FROM, relation: 'refines' }, 'c1');
+    await handleTool(ctx, 'relate_list', { id: FROM, relation: 'refines' }, 'c1');
 
     expect(storage.sqlite.listMemoryLinks).toHaveBeenCalledWith(FROM, { relation: 'refines' });
   });
@@ -2767,7 +2769,7 @@ describe('forget tool', () => {
 describe('backup tool', () => {
   function makeCtx(backup: Partial<BackupService>) {
     const ctx: ToolContext = {
-      config: {} as ToolContext['config'],
+      config: { security: { expose_admin_tools: true } } as ToolContext['config'],
       storage: {} as StorageManager,
       embedding: {} as EmbeddingProvider,
       pipeline: {} as WritePipeline,
@@ -2858,5 +2860,302 @@ describe('backup tool', () => {
 
     expect(result.vector_reconciliation).toEqual(degraded.vector_reconciliation);
     expect(result.metadata_activated).toBe(true);
+  });
+});
+
+describe('operator action exposure (separate-read-and-write-tool-actions)', () => {
+  function makeAdminCtx(exposeAdminTools?: boolean) {
+    const info: BackupInfo = {
+      path: '/data/backups/2026-12-14.bhgb', size_bytes: 1024, memory_count: 2, created_at: '2026-12-14T00:00:00.000Z', missing: false,
+    };
+    const restored: RestoreResult = {
+      memory_count: 2,
+      metadata_activated: true,
+      vector_reconciliation: { status: 'healthy', state: 'reconciled', unsynced_vectors: 0 },
+    };
+    const backup = {
+      create: vi.fn(async () => info),
+      list: vi.fn(() => [info]),
+      restore: vi.fn(async () => restored),
+    };
+    const reembedMismatchedVectors = vi.fn(async () => ({
+      updated: 1, failed: 0, remaining: 0, boundReached: false, converged: true,
+    }));
+    const hydrateBatch = vi.fn(() => ({ hydrated: 0, failures: [] }));
+    const storage = {
+      sqlite: {
+        countMemories: vi.fn(() => 2),
+        countMemoriesWithStaleEmbeddingStamp: vi.fn(() => 1),
+        listMemoryIds: vi.fn(() => new Set<string>()),
+        hydrateBatch,
+      },
+      getExpectedEmbeddingIdentity: vi.fn(() => 'openai/m@3'),
+      reembedMismatchedVectors,
+      qdrant: {
+        listAllCollections: vi.fn(async () => []),
+      },
+    } as unknown as StorageManager;
+    const ctx: ToolContext = {
+      config: (exposeAdminTools === undefined
+        ? {}
+        : { security: { expose_admin_tools: exposeAdminTools } }) as ToolContext['config'],
+      storage,
+      embedding: { provider: 'openai', model: 'm', dimensions: 3, identity: 'openai/m@3' } as EmbeddingProvider,
+      pipeline: {} as WritePipeline,
+      search: {} as SearchService,
+      backup: backup as unknown as BackupService,
+      health: {} as HealthService,
+      metrics: { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger,
+    };
+    return { ctx, backup, reembedMismatchedVectors, hydrateBatch, info, restored };
+  }
+
+  const restrictedCallers: Array<{ label: string; caller?: 'mcp' | 'rest' }> = [
+    { label: 'mcp', caller: 'mcp' },
+    { label: 'rest', caller: 'rest' },
+    { label: 'no options (defaults to mcp)', caller: undefined },
+  ];
+
+  for (const exposeAdminTools of [undefined, false]) {
+    describe(`with expose_admin_tools=${String(exposeAdminTools)}`, () => {
+      for (const { label, caller } of restrictedCallers) {
+        it(`refuses repair as ${label} without running any repair work`, async () => {
+          const { ctx, reembedMismatchedVectors, hydrateBatch } = makeAdminCtx(exposeAdminTools);
+          const options = caller ? { caller } : undefined;
+
+          const reembed = await handleTool(ctx, 'repair', { mode: 're-embed' }, 'c1', undefined, options) as BrainErrorEnvelope;
+          const fromQdrant = await handleTool(ctx, 'repair', { mode: 'from-qdrant' }, 'c1', undefined, options) as BrainErrorEnvelope;
+
+          expect(reembed.error.code).toBe('INVALID_INPUT');
+          expect(reembed.error.message).toContain('operator action on this server');
+          expect(fromQdrant.error.code).toBe('INVALID_INPUT');
+          expect(fromQdrant.error.message).toContain('operator action on this server');
+          expect(reembedMismatchedVectors).not.toHaveBeenCalled();
+          expect(hydrateBatch).not.toHaveBeenCalled();
+        });
+
+        it(`refuses backup restore as ${label} without calling BackupService.restore`, async () => {
+          const { ctx, backup } = makeAdminCtx(exposeAdminTools);
+          const options = caller ? { caller } : undefined;
+
+          const result = await handleTool(
+            ctx, 'backup', { action: 'restore', path: '/data/backups/2026-12-14.bhgb' }, 'c1', undefined, options,
+          ) as BrainErrorEnvelope;
+
+          expect(result.error.code).toBe('INVALID_INPUT');
+          expect(result.error.message).toContain('operator action on this server');
+          expect(backup.restore).not.toHaveBeenCalled();
+        });
+
+        it(`allows backup create and backup list as ${label}`, async () => {
+          const { ctx, backup, info } = makeAdminCtx(exposeAdminTools);
+          const options = caller ? { caller } : undefined;
+
+          const created = await handleTool(ctx, 'backup', { action: 'create' }, 'c1', undefined, options);
+          const listed = await handleTool(ctx, 'backup', { action: 'list' }, 'c1', undefined, options);
+
+          expect(created).toEqual(info);
+          expect(listed).toEqual({ backups: [info] });
+          expect(backup.create).toHaveBeenCalledTimes(1);
+          expect(backup.list).toHaveBeenCalledTimes(1);
+        });
+      }
+
+      it('still runs repair --re-embed and backup restore for caller: cli', async () => {
+        const { ctx, backup, reembedMismatchedVectors, restored } = makeAdminCtx(exposeAdminTools);
+
+        const repaired = await handleTool(
+          ctx, 'repair', { mode: 're-embed' }, 'c1', undefined, { caller: 'cli' },
+        ) as { updated: number };
+        const restoredResult = await handleTool(
+          ctx, 'backup', { action: 'restore', path: '/data/backups/2026-12-14.bhgb' }, 'c1', undefined, { caller: 'cli' },
+        );
+
+        expect(repaired.updated).toBe(1);
+        expect(reembedMismatchedVectors).toHaveBeenCalledTimes(1);
+        expect(restoredResult).toEqual(restored);
+        expect(backup.restore).toHaveBeenCalledWith('/data/backups/2026-12-14.bhgb');
+      });
+    });
+  }
+
+  for (const caller of ['mcp', 'rest'] as const) {
+    it(`allows repair and backup restore as ${caller} when expose_admin_tools is true`, async () => {
+      const { ctx, backup, reembedMismatchedVectors, restored } = makeAdminCtx(true);
+
+      const repaired = await handleTool(
+        ctx, 'repair', { mode: 're-embed' }, 'c1', undefined, { caller },
+      ) as { updated: number };
+      const restoredResult = await handleTool(
+        ctx, 'backup', { action: 'restore', path: '/data/backups/2026-12-14.bhgb' }, 'c1', undefined, { caller },
+      );
+
+      expect(repaired.updated).toBe(1);
+      expect(reembedMismatchedVectors).toHaveBeenCalledTimes(1);
+      expect(restoredResult).toEqual(restored);
+      expect(backup.restore).toHaveBeenCalledWith('/data/backups/2026-12-14.bhgb');
+    });
+  }
+});
+
+describe('read-only tool split (separate-read-and-write-tool-actions)', () => {
+  const UUID = '550e8400-e29b-41d4-a716-446655440030';
+  const OTHER_UUID = '550e8400-e29b-41d4-a716-446655440031';
+
+  function makeReadCtx() {
+    const storage = {
+      sqlite: {
+        listCollections: vi.fn(() => [{ name: 'general', count: 3 }]),
+        listCategories: vi.fn(() => [{
+          name: 'policy', slot: 'custom', content: 'x'.repeat(250), revision: 2, updated_at: '2026-01-01T00:00:00.000Z',
+        }]),
+        getCategory: vi.fn((name: string) => (name === 'policy'
+          ? { name: 'policy', slot: 'custom', content: 'full policy text', revision: 2, updated_at: '2026-01-01T00:00:00.000Z' }
+          : null)),
+        getMemoryById: vi.fn((id: string, _includeArchived?: boolean) => (id === UUID ? { id: UUID, namespace: 'global' } : null)),
+        listRevisions: vi.fn(() => [
+          { id: 2, memory_id: UUID, revision: 2, content: 'newer', updated_at: '2026-01-02T00:00:00.000Z', updated_by: null },
+          { id: 1, memory_id: UUID, revision: 1, content: 'older', updated_at: '2026-01-01T00:00:00.000Z', updated_by: 'c1' },
+        ]),
+        listReviewDue: vi.fn((_ns: string, _before: string, limit: number, cursor?: string) => {
+          const rows = [
+            { id: 'r1', namespace: 'global', collection: 'general', summary: 's1', tags: ['a'], retention_tier: 'T1', review_due: '2026-01-01T00:00:00.000Z', expires_at: null },
+            { id: 'r2', namespace: 'global', collection: 'general', summary: 's2', tags: [], retention_tier: 'T1', review_due: '2026-01-02T00:00:00.000Z', expires_at: null },
+          ];
+          const start = cursor ? rows.findIndex(r => `${r.review_due}|${r.id}` === cursor) + 1 : 0;
+          return rows.slice(start, start + limit);
+        }),
+        listMemoryLinks: vi.fn(() => [
+          { id: 1, namespace: 'global', from_id: UUID, to_id: OTHER_UUID, relation: 'refines', direction: 'outgoing', created_at: '2026-01-01T00:00:00.000Z', created_by: 'c1' },
+        ]),
+      },
+    } as unknown as StorageManager;
+
+    const ctx: ToolContext = {
+      config: {} as ToolContext['config'],
+      storage,
+      embedding: {} as EmbeddingProvider,
+      pipeline: {} as WritePipeline,
+      search: {} as SearchService,
+      backup: {} as BackupService,
+      health: {} as HealthService,
+      metrics: { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger,
+    };
+    return { ctx, storage };
+  }
+
+  const removedReads: Array<{ tool: string; args: Record<string, unknown>; validActions: string[] }> = [
+    { tool: 'collections', args: { action: 'list' }, validActions: ['create', 'delete'] },
+    { tool: 'category', args: { action: 'list' }, validActions: ['set', 'delete'] },
+    { tool: 'category', args: { action: 'get', name: 'policy' }, validActions: ['set', 'delete'] },
+    { tool: 'revisions', args: { action: 'list', id: UUID }, validActions: ['revert'] },
+    { tool: 'review', args: { action: 'list' }, validActions: ['keep', 'archive', 'restore'] },
+    { tool: 'relate', args: { action: 'list', id: UUID }, validActions: ['add', 'remove'] },
+  ];
+
+  for (const { tool, args, validActions } of removedReads) {
+    it(`refuses ${tool} ${JSON.stringify(args)} with INVALID_INPUT naming the remaining actions`, async () => {
+      const { ctx } = makeReadCtx();
+      const result = await handleTool(ctx, tool, args, 'c1') as BrainErrorEnvelope;
+
+      expect(result.error.code).toBe('INVALID_INPUT');
+      for (const action of validActions) {
+        expect(result.error.message).toContain(action);
+      }
+    });
+  }
+
+  it('collections_list returns the legacy collections list payload', async () => {
+    const { ctx, storage } = makeReadCtx();
+    const result = await handleTool(ctx, 'collections_list', { namespace: 'global' }, 'c1');
+
+    expect(storage.sqlite.listCollections).toHaveBeenCalledWith('global');
+    expect(result).toEqual({ collections: [{ name: 'general', count: 3 }], truncated: false });
+  });
+
+  it('category_get with a name returns the legacy category get payload', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'category_get', { name: 'policy' }, 'c1');
+
+    expect(result).toEqual({
+      name: 'policy', slot: 'custom', content: 'full policy text', revision: 2, updated_at: '2026-01-01T00:00:00.000Z',
+    });
+  });
+
+  it('category_get without a name returns the legacy category list payload with 200-char previews', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'category_get', {}, 'c1') as { categories: Array<{ preview: string }> };
+
+    expect(result.categories).toHaveLength(1);
+    expect(result.categories[0]!.preview).toBe('x'.repeat(200));
+  });
+
+  it('category_get with an unknown name returns NOT_FOUND', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'category_get', { name: 'missing' }, 'c1') as BrainErrorEnvelope;
+    expect(result.error.code).toBe('NOT_FOUND');
+  });
+
+  it('revisions_list returns the legacy revisions list payload', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'revisions_list', { id: UUID }, 'c1');
+
+    expect(result).toEqual({
+      id: UUID,
+      revisions: [
+        { id: 2, memory_id: UUID, revision: 2, content: 'newer', updated_at: '2026-01-02T00:00:00.000Z', updated_by: null },
+        { id: 1, memory_id: UUID, revision: 1, content: 'older', updated_at: '2026-01-01T00:00:00.000Z', updated_by: 'c1' },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('review_list returns the legacy review list payload and pages with a cursor', async () => {
+    const { ctx } = makeReadCtx();
+    const page1 = await handleTool(ctx, 'review_list', { limit: 1 }, 'c1') as {
+      items: Array<{ id: string }>; cursor: string | null;
+    };
+    const page2 = await handleTool(ctx, 'review_list', { limit: 1, cursor: page1.cursor }, 'c1') as {
+      items: Array<{ id: string }>; cursor: string | null;
+    };
+    const page3 = await handleTool(ctx, 'review_list', { limit: 1, cursor: page2.cursor }, 'c1') as {
+      items: Array<{ id: string }>; cursor: string | null;
+    };
+
+    expect(page1).toEqual({
+      items: [{
+        id: 'r1', namespace: 'global', collection: 'general', summary: 's1', tags: ['a'],
+        retention_tier: 'T1', review_due: '2026-01-01T00:00:00.000Z', expires_at: null,
+      }],
+      cursor: '2026-01-01T00:00:00.000Z|r1',
+    });
+    expect(page2.items.map(i => i.id)).toEqual(['r2']);
+    expect(page2.cursor).toBe('2026-01-02T00:00:00.000Z|r2');
+    expect(page3).toEqual({ items: [], cursor: null });
+  });
+
+  it('relate_list returns the legacy relate list payload', async () => {
+    const { ctx } = makeReadCtx();
+    const result = await handleTool(ctx, 'relate_list', { id: UUID }, 'c1');
+
+    expect(result).toEqual({
+      id: UUID,
+      links: [{
+        id: 1, from_id: UUID, to_id: OTHER_UUID, relation: 'refines',
+        direction: 'outgoing', created_at: '2026-01-01T00:00:00.000Z', created_by: 'c1',
+      }],
+    });
+  });
+
+  it('write actions on the narrowed tools still work', async () => {
+    const { ctx, storage } = makeReadCtx();
+    (storage.sqlite as unknown as Record<string, unknown>).createCollection = vi.fn();
+    (storage.sqlite as unknown as Record<string, unknown>).flushIfDirty = vi.fn();
+    const createResult = await handleTool(
+      ctx, 'collections', { action: 'create', namespace: 'global', name: 'new-col' }, 'c1',
+    );
+    expect(createResult).toEqual({ ok: true, namespace: 'global', name: 'new-col' });
   });
 });

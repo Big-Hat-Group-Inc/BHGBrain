@@ -304,7 +304,7 @@ export function createHttpServer(
     // strengthen-operational-observability task 1.5: the request-scoped
     // child logger, so this call's `tool_call`/`tool_error` events carry
     // `request_id` and correlate back to this exact HTTP request.
-    const result = await handleTool(ctx, req.params.name, req.body, clientId, requestLogger(req, ctx.logger));
+    const result = await handleTool(ctx, req.params.name, req.body, clientId, requestLogger(req, ctx.logger), { caller: 'rest' });
     // handleTool never throws (BrainError and unexpected errors are both
     // caught and returned as an envelope — see src/tools/index.ts), so every
     // tool failure must be mapped to its HTTP status here explicitly; without

@@ -218,6 +218,13 @@ the README's "Embedding Model Migration" section.
   derivable client IP fails closed (HTTP 400) rather than sharing a fallback bucket.
 - **Input Validation**: Size limits, sanitization
 - **Network Binding**: Loopback-only by default
+- **Operator Action Exposure**: `security.expose_admin_tools` (default `false`)
+  withholds `repair` and `backup restore` from MCP (HTTP and stdio) and REST callers.
+  `dispatch` enforces this via `ToolCallOptions.caller` (absent means `'mcp'`; the CLI
+  passes `'cli'`, MCP `'mcp'`, REST `'rest'`), and `getToolsForConfig(config)` in
+  `src/tools/schemas.ts` drives both `tools/list` and tool-name recognition in
+  `buildMcpServer`. `backup create` and `backup list` remain callable; the CLI and
+  direct `BackupService.create()` calls are unaffected.
 - **Audit Logging**: All operations logged
 
 ## OpenSpec Integration
@@ -257,6 +264,18 @@ openspec list --json
    (`buildFts5MatchExpression`, double-quoted phrases joined with `AND`) so FTS5
    operator syntax embedded in a query can never be parsed as an operator. See
    `openspec/changes/upgrade-fulltext-to-fts5`.
+9. **Tool safety annotations and the read-only split**: A tool is `readOnlyHint: true`
+   only if none of its actions changes stored data. Otherwise it is
+   `destructiveHint: true` if any action can remove or overwrite stored content with
+   no way to get it back through the server's own tools — so `remember`, `import`,
+   `review`, `consolidate`, and `revisions` are destructive (`remember`/`import` dedup
+   can hard-delete a memory; archive keeps only summary/tags; non-T0 content updates
+   keep no revision snapshot). Routine reads live in the five read-only tools
+   (`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`),
+   not as actions on the write tools. Every tool action's class and code reference are
+   recorded in `TOOL_ACTION_CLASSIFICATION` in `src/tools/schemas.test.ts`, and a test
+   derives and verifies the hints from that table. See
+   `openspec/changes/separate-read-and-write-tool-actions`.
 
 ## Quick Start for New Features
 

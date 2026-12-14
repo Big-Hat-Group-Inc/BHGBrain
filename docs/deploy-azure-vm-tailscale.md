@@ -590,6 +590,31 @@ Qdrant's vectors can be rebuilt from SQLite (README §
 [Repair and Recovery](../README.md#repair-and-recovery)). Rebuilding costs
 embedding calls, though, so keep snapshots that include `qdrant/` as well.
 
+### Operator actions: restore and repair
+
+By default `security.expose_admin_tools` is `false` in `/opt/bhgbrain/data/config.json`.
+MCP and REST callers can create and list backups, but **cannot** call `backup restore`
+or `repair` — those run from the VM's shell against the running container (which
+already has `/data` mounted and `BHGBRAIN_QDRANT_URL=http://qdrant:6333` set):
+
+```bash
+cd /opt/bhgbrain
+
+# List backups and restore one from the VM shell
+sudo docker compose exec bhgbrain node dist/cli/index.js backup list
+sudo docker compose exec bhgbrain node dist/cli/index.js backup restore /data/backups/<file>.bhgb
+
+# Re-embed after changing the embedding provider/model, or recover missing SQLite rows
+sudo docker compose exec bhgbrain node dist/cli/index.js repair --re-embed --dry-run
+sudo docker compose exec bhgbrain node dist/cli/index.js repair --re-embed
+sudo docker compose exec bhgbrain node dist/cli/index.js repair --from-qdrant
+```
+
+To expose `repair` and `backup restore` over MCP/REST instead, set
+`"security": { "expose_admin_tools": true }` in `/opt/bhgbrain/data/config.json` and
+run `sudo docker compose restart bhgbrain`. See README §
+[Operator Tool Exposure](../README.md#operator-tool-exposure).
+
 ### Logs and health
 
 ```bash
