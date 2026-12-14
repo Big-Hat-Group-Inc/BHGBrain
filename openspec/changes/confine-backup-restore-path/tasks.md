@@ -10,6 +10,7 @@
 - [x] 2.3 Refuse anything that is not a regular file, using `lstat`, before reading. Verify: a test passes the name of a directory inside the backups directory and asserts `INVALID_INPUT` and that `readFileSync` was not called for it.
 - [x] 2.4 In the `backup` handler's restore branch, call `resolveRestorePath` unless `options.caller === 'cli'`, and pass the resolved path to `ctx.backup.restore`. Verify: tests in `src/tools/index.test.ts` call the tool with an outside path as `mcp`, as `rest`, and with no options, and assert an `INVALID_INPUT` envelope and that `restore` was never called in all three.
 - [x] 2.5 Assert the refusal is identical for an outside path that exists and one that does not. Verify: one test compares the two envelopes for equality.
+- [x] 2.6 Preserve paths returned by `backup create` and `backup list` when `data_dir` is relative: resolve bare names against the backups directory and paths with directory segments from the working directory, keeping confinement unchanged. Verify: regression tests in `src/backup/index.test.ts` and an MCP/REST round-trip in `src/tools/index.test.ts` with `data_dir: 'data'`.
 
 ## 3. CLI
 

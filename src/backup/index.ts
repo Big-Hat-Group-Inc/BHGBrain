@@ -271,6 +271,9 @@ export class BackupService {
   /**
    * Confines a non-CLI restore path to a regular file inside the backups
    * directory (confine-backup-restore-path, design.md decisions 1, 2 and 5).
+   * Bare file names resolve inside the backups directory; inputs with
+   * directory segments resolve from the working directory so a relative
+   * `data_dir` round-trips the path returned by `create()` and `list()`.
    * Both sides are resolved through symlinks before comparing with
    * `path.relative`, testing the first path segment so a file named
    * `..archive.bhgb` inside the directory is still accepted. A missing file
@@ -280,7 +283,9 @@ export class BackupService {
    */
   resolveRestorePath(input: string): string {
     const refusalMessage = 'Backup path must be inside the backups directory';
-    const candidate = resolve(this.backupDir, input);
+    const candidate = dirname(input) === '.'
+      ? resolve(this.backupDir, input)
+      : resolve(input);
 
     let backupsRoot: string;
     try {

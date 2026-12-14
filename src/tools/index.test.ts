@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { handleTool, type ToolContext } from './index.js';
 import { embeddingUnavailable, internal } from '../errors/index.js';
@@ -2933,6 +2933,70 @@ describe('backup tool', () => {
       expect(missingResult).toEqual(existingResult);
       expect(restore).not.toHaveBeenCalled();
     } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('restores paths returned by create and list over MCP and REST when data_dir is relative', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-tool-restore-'));
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      mkdirSync(join('data', 'backups'), { recursive: true });
+      const exportPath = join(tempDir, '.brain-export-relative.sqlite');
+      const payload = Buffer.from('sqlite-image');
+      let storedPath = '';
+      const storage = {
+        sqlite: {
+          exportDataToFile: vi.fn(() => {
+            writeFileSync(exportPath, payload);
+            return { path: exportPath, sizeBytes: payload.length };
+          }),
+          countMemories: vi.fn(() => 1),
+          insertBackupMeta: vi.fn((p: string) => { storedPath = p; }),
+          flushIfDirty: vi.fn(),
+          listBackups: vi.fn(() => [{
+            path: storedPath, size_bytes: payload.length, memory_count: 1, created_at: '2026-12-14T00:00:00.000Z',
+          }]),
+          beginLifecycleOperation: vi.fn(),
+          endLifecycleOperation: vi.fn(),
+          setVectorDriftState: vi.fn(),
+          countUnsyncedVectors: vi.fn(() => 0),
+        },
+        activateSqliteImage: vi.fn(async () => {}),
+        detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+        setBackgroundReconciliationActive: vi.fn(),
+      } as unknown as StorageManager;
+      const backup = new BackupService(
+        { data_dir: 'data', embedding: { model: 'test-model', dimensions: 3 } } as ToolContext['config'],
+        storage,
+      );
+      const { ctx } = makeCtx({});
+      ctx.backup = backup;
+
+      const created = await handleTool(
+        ctx, 'backup', { action: 'create' }, 'c1', undefined, { caller: 'rest' },
+      ) as BackupInfo;
+      const listed = await handleTool(
+        ctx, 'backup', { action: 'list' }, 'c1', undefined, { caller: 'mcp' },
+      ) as { backups: BackupInfo[] };
+
+      expect(created.path).toBe(join('data', 'backups', basename(created.path)));
+      expect(listed.backups[0].path).toBe(created.path);
+
+      for (const [path, caller] of [[created.path, 'rest'], [listed.backups[0].path, 'mcp']] as const) {
+        const result = await handleTool(
+          ctx, 'backup', { action: 'restore', path }, 'c1', undefined, { caller },
+        );
+        expect(result).toEqual({
+          memory_count: 1,
+          metadata_activated: true,
+          vector_reconciliation: { status: 'healthy', state: 'reconciled', unsynced_vectors: 0 },
+        });
+      }
+      expect(storage.activateSqliteImage).toHaveBeenCalledTimes(2);
+    } finally {
+      process.chdir(originalCwd);
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
