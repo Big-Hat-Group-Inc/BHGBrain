@@ -85,8 +85,14 @@ src/
   endpoints (`POST /tool/:name`, `GET /resource`).
 - **Stdio Transport**: MCP stdio protocol for CLI integration — also builds its
   `Server` via `buildMcpServer`, so both transports share identical tool/resource
-  handling.
+  handling and return the same `SERVER_INSTRUCTIONS` (`src/transport/instructions.ts`,
+  ≤ 1,500 chars) in the `initialize` result.
 - Configured via `transport.http.enabled` and `--stdio` flag
+- **Tool metadata**: Every tool in `src/tools/schemas.ts` declares an `outputSchema`
+  with root `type: "object"`; multi-shape tools use `anyOf` (never `oneOf`) with open
+  `additionalProperties`. `src/tools/schemas.test.ts` checks description lengths
+  (80–600 chars), a `tools/list` size ceiling, and validates every result variant
+  through a real SDK `Client` against real SQLite handlers.
 
 ### Storage Architecture
 - **SQLite**: Metadata, collections, audit logs, configuration

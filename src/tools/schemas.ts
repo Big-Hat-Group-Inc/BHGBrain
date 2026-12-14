@@ -1,20 +1,44 @@
-// Shared JSON-schema fragments for outputSchema declarations (task 2.2/2.3):
-// mirror `src/domain/types.ts` `SearchResult` and `WriteResult` so
-// `structuredContent` on `recall`/`search`/`remember` is validatable by
-// clients. Fields never emitted on these paths (e.g. `SearchResult.vector`)
-// are intentionally omitted.
+// Shared JSON-schema fragments for outputSchema declarations
+// (add-server-instructions-and-tool-metadata): mirror `src/domain/types.ts`
+// and handler return objects so `structuredContent` on every tool is
+// validatable by clients. Branches leave `additionalProperties` open and use
+// `anyOf` (never `oneOf`) because result shapes overlap (e.g. `collections`
+// delete is a superset of create). Fields never emitted on these paths
+// (e.g. `SearchResult.vector`) are intentionally omitted.
+const MEMORY_TYPE_SCHEMA = { type: 'string', enum: ['episodic', 'semantic', 'procedural'] };
+const RETENTION_TIER_SCHEMA = { type: 'string', enum: ['T0', 'T1', 'T2', 'T3'] };
+const CATEGORY_SLOT_SCHEMA = { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] };
+const LINK_RELATION_SCHEMA = { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'] };
+const LINK_DIRECTION_SCHEMA = { type: 'string', enum: ['outgoing', 'incoming'] };
+const HEALTH_STATUS_SCHEMA = { type: 'string', enum: ['healthy', 'degraded', 'unhealthy'] };
+const VECTOR_RECONCILIATION_STATE_SCHEMA = {
+  type: 'string',
+  enum: ['reconciled', 'reconciling', 'pending', 'surplus_suspected'],
+};
+
+const MEMORY_ORIGIN_SCHEMA = {
+  type: ['object', 'null'],
+  properties: {
+    session_id: { type: 'string' },
+    tool: { type: 'string' },
+    repo: { type: 'string' },
+    branch: { type: 'string' },
+  },
+};
+
 const SEARCH_RESULT_SCHEMA = {
   type: 'object' as const,
   properties: {
     id: { type: 'string' },
     content: { type: 'string' },
     summary: { type: 'string' },
-    type: { type: 'string', enum: ['episodic', 'semantic', 'procedural'] },
+    type: MEMORY_TYPE_SCHEMA,
     tags: { type: 'array', items: { type: 'string' } },
     score: { type: 'number' },
     semantic_score: { type: 'number' },
     fulltext_score: { type: 'number' },
-    retention_tier: { type: 'string', enum: ['T0', 'T1', 'T2', 'T3'] },
+    rerank_score: { type: 'number' },
+    retention_tier: RETENTION_TIER_SCHEMA,
     expires_at: { type: ['string', 'null'] },
     expiring_soon: { type: 'boolean' },
     device_id: { type: ['string', 'null'] },
@@ -22,8 +46,10 @@ const SEARCH_RESULT_SCHEMA = {
     last_accessed: { type: 'string' },
     archived: { type: 'boolean' },
     linked_from: { type: 'string' },
-    link_relation: { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'] },
-    link_direction: { type: 'string', enum: ['outgoing', 'incoming'] },
+    link_relation: LINK_RELATION_SCHEMA,
+    link_direction: LINK_DIRECTION_SCHEMA,
+    origin: MEMORY_ORIGIN_SCHEMA,
+    confidence: { type: 'number' },
   },
   required: ['id', 'content', 'summary', 'type', 'tags', 'score', 'retention_tier', 'created_at', 'last_accessed'],
 };
@@ -33,12 +59,118 @@ const WRITE_RESULT_SCHEMA = {
   properties: {
     id: { type: 'string' },
     summary: { type: 'string' },
-    type: { type: 'string', enum: ['episodic', 'semantic', 'procedural'] },
+    type: MEMORY_TYPE_SCHEMA,
     operation: { type: 'string', enum: ['ADD', 'UPDATE', 'DELETE', 'NOOP'] },
     merged_with_id: { type: 'string' },
     created_at: { type: 'string' },
   },
   required: ['id', 'summary', 'type', 'operation', 'created_at'],
+};
+
+const COLLECTION_INFO_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    name: { type: 'string' },
+    count: { type: 'number' },
+  },
+  required: ['name', 'count'],
+};
+
+const CATEGORY_RECORD_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    name: { type: 'string' },
+    slot: CATEGORY_SLOT_SCHEMA,
+    content: { type: 'string' },
+    revision: { type: 'number' },
+    updated_at: { type: 'string' },
+  },
+  required: ['name', 'slot', 'content', 'revision', 'updated_at'],
+};
+
+const CATEGORY_PREVIEW_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    name: { type: 'string' },
+    slot: CATEGORY_SLOT_SCHEMA,
+    preview: { type: 'string' },
+    revision: { type: 'number' },
+    updated_at: { type: 'string' },
+  },
+  required: ['name', 'slot', 'preview', 'revision', 'updated_at'],
+};
+
+const BACKUP_INFO_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    path: { type: 'string' },
+    size_bytes: { type: 'number' },
+    memory_count: { type: 'number' },
+    created_at: { type: 'string' },
+    missing: { type: 'boolean' },
+  },
+  required: ['path', 'size_bytes', 'memory_count', 'created_at', 'missing'],
+};
+
+const VECTOR_RECONCILIATION_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    status: HEALTH_STATUS_SCHEMA,
+    message: { type: 'string' },
+    state: VECTOR_RECONCILIATION_STATE_SCHEMA,
+    unsynced_vectors: { type: 'number' },
+    drift_cause: { type: ['string', 'null'], enum: ['full-rebuild', 'inspection-failed', 'partial-drift', null] },
+    qdrant_points_total: { type: 'number' },
+    sqlite_memory_count: { type: 'number' },
+    checked_at: { type: 'string' },
+  },
+  required: ['status', 'state', 'unsynced_vectors'],
+};
+
+const MEMORY_REVISION_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    id: { type: 'number' },
+    memory_id: { type: 'string' },
+    revision: { type: 'number' },
+    content: { type: 'string' },
+    updated_at: { type: 'string' },
+    updated_by: { type: ['string', 'null'] },
+  },
+  required: ['id', 'memory_id', 'revision', 'content', 'updated_at', 'updated_by'],
+};
+
+const MEMORY_LINK_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    id: { type: 'number' },
+    from_id: { type: 'string' },
+    to_id: { type: 'string' },
+    relation: LINK_RELATION_SCHEMA,
+    direction: LINK_DIRECTION_SCHEMA,
+    created_at: { type: 'string' },
+    created_by: { type: ['string', 'null'] },
+  },
+  required: ['id', 'from_id', 'to_id', 'relation', 'direction', 'created_at', 'created_by'],
+};
+
+const BOOTSTRAP_PROGRESS_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    complete: { type: 'number' },
+    total: { type: 'number' },
+  },
+  required: ['complete', 'total'],
+};
+
+const BOOTSTRAP_SECTION_STATUS_SCHEMA = {
+  type: 'object' as const,
+  properties: {
+    section: { type: 'number' },
+    status: { type: 'string', enum: ['pending', 'complete'] },
+    memory_count: { type: 'number' },
+  },
+  required: ['section', 'status', 'memory_count'],
 };
 
 export interface McpToolAnnotations {
@@ -73,7 +205,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'remember',
     title: 'Remember',
-    description: 'Store a memory for long-term recall. Supports deduplication and automatic classification.',
+    description: 'Store a durable fact, decision, or preference for later sessions, deduplicating or updating close matches (a correction can replace an earlier memory). Use for lasting user or project knowledge, not transient chatter or secrets. Defaults to namespace `global` and collection `general`. Returns `{ results: [{ id, summary, type, operation, merged_with_id?, created_at }] }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -120,7 +252,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'recall',
     title: 'Recall',
-    description: 'Retrieve relevant memories by semantic similarity to a query.',
+    description: 'Retrieve active memories by semantic similarity to a natural-language query, optionally filtered by collection, type, tags, date range, or one-hop links (`follow_links`). Prefer `recall` before answering questions that depend on earlier sessions; use `search` instead when you need keywords, fulltext/hybrid modes, or archived memories. Defaults to namespace `global`. Returns `{ results: [...], truncated }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -156,7 +288,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'forget',
     title: 'Forget',
-    description: 'Delete a specific memory by ID.',
+    description: 'Permanently delete one memory and its vector by ID, with no archive. Use only when the user asks to remove a specific memory; to remove a whole collection use `collections` with `action: "delete"`. Finds the memory by ID across namespaces. Returns `{ deleted, id }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -165,6 +297,14 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['id'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        deleted: { type: 'boolean' },
+        id: { type: 'string' },
+      },
+      required: ['deleted', 'id'],
+    },
     // Hard delete; repeat delete of the same id adds nothing beyond the
     // first (idempotent), and is inherently destructive.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
@@ -172,7 +312,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'search',
     title: 'Search',
-    description: 'Search memories using semantic, fulltext, or hybrid search modes.',
+    description: 'Search memories in `semantic`, `fulltext` (keyword/BM25), or `hybrid` (default) mode, optionally setting `include_archived: true` to append archived summary matches. Prefer `search` for exact terms, a chosen mode, or archived memories; use `recall` instead for semantic lookup with type/tag filters or linked neighbors. Defaults to namespace `global`. Returns `{ results: [...], degraded, truncated }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -198,14 +338,14 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
           description: 'True when trailing results were left out to keep the response within defaults.max_response_chars (see bound-corpus-scale-workflows).',
         },
       },
-      required: ['results', 'truncated'],
+      required: ['results', 'degraded', 'truncated'],
     },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'tag',
     title: 'Tag',
-    description: 'Add or remove tags from a memory.',
+    description: 'Add or remove tags on an existing memory, or pin/unpin it for `memory://inject` without changing its content. Use to organize or curate memories after storing them; changes are reversible. Finds the memory by ID across namespaces. Returns `{ id, tags }` with the updated tag list.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -217,13 +357,21 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['id'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['id', 'tags'],
+    },
     // Reversible metadata edit: tags/pin state can always be added/removed back.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'collections',
     title: 'Collections',
-    description: 'Create or delete memory collections. action: "create" registers a collection in a namespace; "delete" removes it (pass force: true to permanently delete all memories in a non-empty collection). Returns { ok, namespace, name } (plus deleted_memory_count on delete). To list collections and their memory counts, use the read-only collections_list tool.',
+    description: 'Manage memory collections in a namespace (default: `global`). `action: "create"` registers a collection for `remember` or `import`; `action: "delete"` removes a collection (pass `force: true` to permanently delete its memories too). Returns `{ ok, namespace, name }` for create, plus `deleted_memory_count` for delete. To list collections and counts, use `collections_list`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -235,13 +383,37 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'create',
+          properties: {
+            ok: { type: 'boolean', enum: [true] },
+            namespace: { type: 'string' },
+            name: { type: 'string' },
+          },
+          required: ['ok', 'namespace', 'name'],
+        },
+        {
+          title: 'delete',
+          properties: {
+            ok: { type: 'boolean', enum: [true] },
+            namespace: { type: 'string' },
+            name: { type: 'string' },
+            deleted_memory_count: { type: 'number' },
+          },
+          required: ['ok', 'namespace', 'name', 'deleted_memory_count'],
+        },
+      ],
+    },
     // `delete` with `force: true` cascades memory deletion.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'collections_list',
     title: 'List Collections',
-    description: 'List memory collections in a namespace (default: global) with their active memory counts. Read-only; use before creating a collection, or to choose a collection filter for recall, search, or remember. Returns { collections: [{ name, count }], truncated }, bounded by defaults.max_response_chars.',
+    description: 'List collections in a namespace (default: `global`) with their active memory counts. Read-only; use before creating a collection or choosing a `collection` filter for `remember`, `recall`, or `search`. Returns `{ collections: [{ name, count }], truncated }`, bounded by `defaults.max_response_chars`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -252,17 +424,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
     outputSchema: {
       type: 'object' as const,
       properties: {
-        collections: {
-          type: 'array',
-          items: {
-            type: 'object' as const,
-            properties: {
-              name: { type: 'string' },
-              count: { type: 'number' },
-            },
-            required: ['name', 'count'],
-          },
-        },
+        collections: { type: 'array', items: COLLECTION_INFO_SCHEMA },
         truncated: { type: 'boolean' },
       },
       required: ['collections', 'truncated'],
@@ -272,7 +434,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'category',
     title: 'Category',
-    description: 'Set or delete persistent policy categories (company-values, architecture, coding-requirements, custom). action: "set" creates or overwrites a category\'s content; "delete" permanently removes it. Returns the saved category record on set, or { ok, name } on delete. To read one category or list all categories with previews, use the read-only category_get tool.',
+    description: 'Write persistent policy categories shared across memories (slots: company-values, architecture, coding-requirements, custom). `action: "set"` creates or overwrites a category\'s content; `action: "delete"` permanently removes it. Use to maintain standing rules or preferences. Returns the category record `{ name, slot, content, revision, updated_at }` on set, or `{ ok, name }` on delete. To read categories, use `category_get`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -284,6 +446,20 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        { title: 'set', ...CATEGORY_RECORD_SCHEMA },
+        {
+          title: 'delete',
+          properties: {
+            ok: { type: 'boolean', enum: [true] },
+            name: { type: 'string' },
+          },
+          required: ['ok', 'name'],
+        },
+      ],
+    },
     // `delete` removes policy context; `set` overwrites existing content with
     // no prior-content snapshot (src/storage/sqlite.ts:2752-2768).
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
@@ -291,7 +467,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'category_get',
     title: 'Get Category',
-    description: 'Read persistent policy categories without changing them. Pass name to fetch one category\'s full content, or omit name to list all categories with 200-character previews. Use before applying or updating a policy category. Returns { name, slot, content, revision, updated_at } for a named category, or { categories: [...] } when listing all.',
+    description: 'Read persistent policy categories without changing them. Pass `name` to fetch one category\'s full content, or omit `name` to list all categories with 200-character previews. Use to check standing rules before applying or updating them with `category`. Returns `{ name, slot, content, revision, updated_at }` for one category, or `{ categories: [{ name, slot, preview, revision, updated_at }] }` for all.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -302,34 +478,11 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
     outputSchema: {
       type: 'object' as const,
       anyOf: [
-        {
-          title: 'get',
-          properties: {
-            name: { type: 'string' },
-            slot: { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] },
-            content: { type: 'string' },
-            revision: { type: 'number' },
-            updated_at: { type: 'string' },
-          },
-          required: ['name', 'slot', 'content', 'revision', 'updated_at'],
-        },
+        { title: 'get', ...CATEGORY_RECORD_SCHEMA },
         {
           title: 'list',
           properties: {
-            categories: {
-              type: 'array',
-              items: {
-                type: 'object' as const,
-                properties: {
-                  name: { type: 'string' },
-                  slot: { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] },
-                  preview: { type: 'string' },
-                  revision: { type: 'number' },
-                  updated_at: { type: 'string' },
-                },
-                required: ['name', 'slot', 'preview', 'revision', 'updated_at'],
-              },
-            },
+            categories: { type: 'array', items: CATEGORY_PREVIEW_SCHEMA },
           },
           required: ['categories'],
         },
@@ -340,7 +493,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'backup',
     title: 'Backup',
-    description: 'Create, list, or restore memory backups.',
+    description: 'Manage SQLite memory backups. `action: "create"` writes a timestamped `.bhgb` snapshot (pruning old backups per retention policy); `action: "list"` shows recorded backups; `action: "restore"` overwrites both stores from a backup file (`path`), discarding newer writes — use only when the user asks. Returns `{ path, size_bytes, memory_count, created_at, missing }` (create), `{ backups: [...] }` (list), or `{ memory_count, metadata_activated, vector_reconciliation }` (restore).',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -350,13 +503,35 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        { title: 'create', ...BACKUP_INFO_SCHEMA },
+        {
+          title: 'list',
+          properties: {
+            backups: { type: 'array', items: BACKUP_INFO_SCHEMA },
+          },
+          required: ['backups'],
+        },
+        {
+          title: 'restore',
+          properties: {
+            memory_count: { type: 'number' },
+            metadata_activated: { type: 'boolean' },
+            vector_reconciliation: VECTOR_RECONCILIATION_SCHEMA,
+          },
+          required: ['memory_count', 'metadata_activated', 'vector_reconciliation'],
+        },
+      ],
+    },
     // `restore` overwrites both stores.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'bootstrap',
     title: 'Bootstrap Interview',
-    description: 'Interactive bootstrap interview for building your profile. Drives a stateful 10-section interview, storing memories as you go. Supports pause/resume across sessions. action: "reset" permanently deletes the section\'s memories and requires confirm: "RESET".',
+    description: 'Run the stateful 10-section onboarding interview that stores profile memories (namespace default: `profile`). `action: "start"` begins or resumes; `action: "submit"` stores a section\'s answers; `action: "status"` checks progress; `action: "reset"` deletes a section\'s memories (requires `confirm: "RESET"`). Returns the current/next section with questions, completion status, or `{ section, message, memories_removed }` for reset. Pass `namespace: "profile"` to `recall` to read stored answers.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -369,6 +544,97 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'start',
+          properties: {
+            complete: { type: 'boolean', enum: [false] },
+            current_section: { type: 'number' },
+            title: { type: 'string' },
+            questions: { type: 'array', items: { type: 'string' } },
+            instructions: { type: 'string' },
+            progress: BOOTSTRAP_PROGRESS_SCHEMA,
+          },
+          required: ['complete', 'current_section', 'title', 'questions', 'instructions', 'progress'],
+        },
+        {
+          title: 'start-complete',
+          properties: {
+            complete: { type: 'boolean', enum: [true] },
+            message: { type: 'string' },
+            total_memories: { type: 'number' },
+            sections: { type: 'array', items: BOOTSTRAP_SECTION_STATUS_SCHEMA },
+          },
+          required: ['complete', 'message', 'total_memories', 'sections'],
+        },
+        {
+          title: 'submit',
+          properties: {
+            submitted: { type: 'number' },
+            memories_stored: { type: 'number' },
+            complete: { type: 'boolean', enum: [false] },
+            next_section: { type: 'number' },
+            title: { type: 'string' },
+            questions: { type: 'array', items: { type: 'string' } },
+            progress: BOOTSTRAP_PROGRESS_SCHEMA,
+          },
+          required: ['submitted', 'memories_stored', 'complete', 'next_section', 'title', 'questions', 'progress'],
+        },
+        {
+          title: 'submit-complete',
+          properties: {
+            submitted: { type: 'number' },
+            memories_stored: { type: 'number' },
+            complete: { type: 'boolean', enum: [true] },
+            message: { type: 'string' },
+            total_memories: { type: 'number' },
+          },
+          required: ['submitted', 'memories_stored', 'complete', 'message', 'total_memories'],
+        },
+        {
+          title: 'status-empty',
+          properties: {
+            exists: { type: 'boolean', enum: [false] },
+            message: { type: 'string' },
+          },
+          required: ['exists', 'message'],
+        },
+        {
+          title: 'status',
+          properties: {
+            exists: { type: 'boolean', enum: [true] },
+            namespace: { type: 'string' },
+            complete_sections: { type: 'number' },
+            total_sections: { type: 'number' },
+            total_memories: { type: 'number' },
+            last_updated: { type: ['string', 'null'] },
+            sections: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  ...BOOTSTRAP_SECTION_STATUS_SCHEMA.properties,
+                  title: { type: 'string' },
+                },
+                required: ['section', 'title', 'status', 'memory_count'],
+              },
+            },
+          },
+          required: ['exists', 'namespace', 'complete_sections', 'total_sections', 'total_memories', 'last_updated', 'sections'],
+        },
+        {
+          title: 'reset',
+          properties: {
+            section: { type: 'number' },
+            message: { type: 'string' },
+            memories_removed: { type: 'number' },
+          },
+          required: ['section', 'message', 'memories_removed'],
+        },
+      ],
+    },
     // `start`/`submit`/`status` are additive/non-destructive, but the MCP SDK
     // cannot express a per-action annotation — `reset` permanently deletes
     // the section's memories, so the whole tool is marked destructive (see
@@ -379,7 +645,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'import',
     title: 'Import',
-    description: 'Import a structured profile or freeform document as discrete memories. Supports the 10-section bootstrap format and arbitrary markdown text.',
+    description: 'Import a 10-section `profile` or `freeform` document as discrete memories, chunking long text. Defaults to namespace `profile` (pass `namespace: "profile"` to `recall` to find them). Set `dry_run: true` to preview without writing; real writes deduplicate like `remember` and may replace close memories. Returns `{ dry_run, format, memories_created, duplicates_skipped, collections, sections_processed?, sections_ignored?, previews? (dry run), failed?, failures? }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -391,6 +657,64 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['format', 'content'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'dry-run',
+          properties: {
+            dry_run: { type: 'boolean', enum: [true] },
+            format: { type: 'string', enum: ['profile', 'freeform'] },
+            memories_created: { type: 'number' },
+            duplicates_skipped: { type: 'number' },
+            collections: { type: 'array', items: { type: 'string' } },
+            sections_processed: { type: 'number' },
+            sections_ignored: { type: 'array', items: { type: 'number' } },
+            previews: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  content_snippet: { type: 'string' },
+                  collection: { type: 'string' },
+                  type: MEMORY_TYPE_SCHEMA,
+                  retention_tier: RETENTION_TIER_SCHEMA,
+                  tags: { type: 'array', items: { type: 'string' } },
+                  section: { type: 'number' },
+                },
+                required: ['content_snippet', 'collection', 'type', 'retention_tier', 'tags'],
+              },
+            },
+          },
+          required: ['dry_run', 'format', 'memories_created', 'duplicates_skipped', 'collections', 'previews'],
+        },
+        {
+          title: 'import',
+          properties: {
+            dry_run: { type: 'boolean', enum: [false] },
+            format: { type: 'string', enum: ['profile', 'freeform'] },
+            memories_created: { type: 'number' },
+            duplicates_skipped: { type: 'number' },
+            collections: { type: 'array', items: { type: 'string' } },
+            sections_processed: { type: 'number' },
+            sections_ignored: { type: 'array', items: { type: 'number' } },
+            failed: { type: 'number' },
+            failures: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  chunk_index: { type: 'number' },
+                  error: { type: 'string' },
+                },
+                required: ['chunk_index', 'error'],
+              },
+            },
+          },
+          required: ['dry_run', 'format', 'memories_created', 'duplicates_skipped', 'collections'],
+        },
+      ],
+    },
     // Destructive: each chunk runs through WritePipeline.process
     // (src/tools/import.ts:191), which can DELETE or overwrite an existing
     // memory on invalidation/contradiction just like `remember`.
@@ -399,7 +723,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'revisions',
     title: 'Revisions',
-    description: 'Revert a memory\'s content to a prior revision number. Re-embeds the chosen revision and overwrites current content; for T1/T2/T3 memories the overwritten content is not kept as a revision. Returns { id, revision, content }. To read a memory\'s revision history, use the read-only revisions_list tool.',
+    description: '`action: "revert"` restores a memory\'s content to an earlier stored revision number and re-embeds it. Use after inspecting history with `revisions_list` when the user asks to undo a content change; overwrites current content (prior content is kept as a revision only for T0 memories). Finds the memory by ID across namespaces. Returns `{ id, revision, content }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -410,6 +734,15 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action', 'id'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string' },
+        revision: { type: 'number' },
+        content: { type: 'string' },
+      },
+      required: ['id', 'revision', 'content'],
+    },
     // Destructive: `revert` overwrites current content via `updateMemory`,
     // which only snapshots prior content for T0 memories
     // (src/storage/index.ts:218-234,299-331); non-T0 content cannot be recovered.
@@ -418,7 +751,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'revisions_list',
     title: 'List Revisions',
-    description: 'List a memory\'s revision history, newest first, with full historical content for each revision. Read-only; call before `revisions` revert to pick a revision number. Returns { id, revisions: [{ id, memory_id, revision, content, updated_at, updated_by }], truncated }, bounded by defaults.max_response_chars.',
+    description: 'List a memory\'s revision history, newest first, with full historical content for each revision. Read-only; call before `revisions` with `action: "revert"` to pick a revision number. Finds the memory by ID across namespaces. Returns `{ id, revisions: [{ id, memory_id, revision, content, updated_at, updated_by }], truncated }`, bounded by `defaults.max_response_chars`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -431,21 +764,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: 'object' as const,
       properties: {
         id: { type: 'string' },
-        revisions: {
-          type: 'array',
-          items: {
-            type: 'object' as const,
-            properties: {
-              id: { type: 'number' },
-              memory_id: { type: 'string' },
-              revision: { type: 'number' },
-              content: { type: 'string' },
-              updated_at: { type: 'string' },
-              updated_by: { type: ['string', 'null'] },
-            },
-            required: ['id', 'memory_id', 'revision', 'content', 'updated_at', 'updated_by'],
-          },
-        },
+        revisions: { type: 'array', items: MEMORY_REVISION_SCHEMA },
         truncated: { type: 'boolean' },
       },
       required: ['id', 'revisions', 'truncated'],
@@ -455,7 +774,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'review',
     title: 'Review Queue',
-    description: 'Disposition T1 review-queue memories and restore archived records. action: "keep" confirms a memory and re-extends its review date/expiry; "archive" removes a memory from active storage, keeping only its summary, tags, and tier in the archive; "restore" creates a new active stub from an archived summary (original full content is not recovered). To list memories due for review, use the read-only review_list tool.',
+    description: 'Disposition T1 review-queue memories by ID. `action: "keep"` confirms a memory and re-extends its review/expiry dates; `action: "archive"` removes active content/vector, keeping only summary/tags/tier; `action: "restore"` creates a new active stub from an archived summary (full content is not recovered). Returns `{ id, review_due, expires_at }` (keep), `{ id, archived }` (archive), or `{ id, restored_from, archive_id, restored }` (restore). To list due memories, use `review_list`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -464,6 +783,38 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
       required: ['action'],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'keep',
+          properties: {
+            id: { type: 'string' },
+            review_due: { type: ['string', 'null'] },
+            expires_at: { type: ['string', 'null'] },
+          },
+          required: ['id', 'review_due', 'expires_at'],
+        },
+        {
+          title: 'archive',
+          properties: {
+            id: { type: 'string' },
+            archived: { type: 'boolean', enum: [true] },
+          },
+          required: ['id', 'archived'],
+        },
+        {
+          title: 'restore',
+          properties: {
+            id: { type: 'string' },
+            restored_from: { type: 'string' },
+            archive_id: { type: 'number' },
+            restored: { type: 'boolean', enum: [true] },
+          },
+          required: ['id', 'restored_from', 'archive_id', 'restored'],
+        },
+      ],
     },
     // Destructive: `archive` keeps only summary/tags/tier in memory_archive
     // (src/storage/sqlite.ts:2544-2568) then hard-deletes content/vector/links;
@@ -474,7 +825,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'review_list',
     title: 'List Review Queue',
-    description: 'List T1 memories due for review in a namespace (default: global), oldest first, with an optional look-ahead window in days (default 0 = due now) and cursor pagination. Read-only; use to find memories to keep or archive with the review tool. Returns { items: [{ id, namespace, collection, summary, tags, retention_tier, review_due, expires_at }], cursor }.',
+    description: 'List T1 memories due for review in a namespace (default: `global`), oldest first, with an optional `days` look-ahead (default 0 = due now) and cursor pagination. Read-only; use to find memories to `keep` or `archive` with `review`. Returns `{ items: [{ id, namespace, collection, summary, tags, retention_tier, review_due, expires_at }], cursor }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -498,7 +849,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
               collection: { type: 'string' },
               summary: { type: 'string' },
               tags: { type: 'array', items: { type: 'string' } },
-              retention_tier: { type: 'string', enum: ['T0', 'T1', 'T2', 'T3'] },
+              retention_tier: RETENTION_TIER_SCHEMA,
               review_due: { type: ['string', 'null'] },
               expires_at: { type: ['string', 'null'] },
             },
@@ -514,7 +865,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'feedback',
     title: 'Feedback',
-    description: 'Record whether a previously recalled/searched memory was useful. Purely additive — has no effect on ranking, lifecycle, or future recall results in this version.',
+    description: 'Record whether a previously recalled or searched memory was useful, as an append-only event for later analysis. Purely additive: has no effect on ranking, lifecycle, or future results in this version. Use after a `recall` or `search` result helped (or failed to help) answer the user. Finds the memory by ID. Returns `{ id, useful, recorded_at }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -526,13 +877,22 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['id', 'useful'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string' },
+        useful: { type: 'boolean' },
+        recorded_at: { type: 'string' },
+      },
+      required: ['id', 'useful', 'recorded_at'],
+    },
     // Records an event; does not mutate the referenced memory itself.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'relate',
     title: 'Relate',
-    description: 'Connect memories with typed, directed edges (refines, contradicts, derived_from, about_same_entity, follows). action: "add" creates an edge (idempotent: re-adding returns the existing edge); "remove" deletes a specific edge, which can be re-added. Returns the edge record on add, or { removed, from_id, to_id, relation } on remove. To list a memory\'s links, use the read-only relate_list tool.',
+    description: 'Connect memories in the same namespace with typed, directed edges (`refines`, `contradicts`, `derived_from`, `about_same_entity`, `follows`). `action: "add"` creates an edge (idempotent: re-adding returns the existing edge); `action: "remove"` deletes a specific edge, which can be re-added. Returns the edge `{ id, namespace, from_id, to_id, relation, created_at, created }` on add, or `{ removed, from_id, to_id, relation }` on remove. To list links, use `relate_list`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -544,6 +904,34 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ['action'],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'add',
+          properties: {
+            id: { type: 'number' },
+            namespace: { type: 'string' },
+            from_id: { type: 'string' },
+            to_id: { type: 'string' },
+            relation: LINK_RELATION_SCHEMA,
+            created_at: { type: 'string' },
+            created: { type: 'boolean' },
+          },
+          required: ['id', 'namespace', 'from_id', 'to_id', 'relation', 'created_at', 'created'],
+        },
+        {
+          title: 'remove',
+          properties: {
+            removed: { type: 'boolean', enum: [true] },
+            from_id: { type: 'string' },
+            to_id: { type: 'string' },
+            relation: LINK_RELATION_SCHEMA,
+          },
+          required: ['removed', 'from_id', 'to_id', 'relation'],
+        },
+      ],
+    },
     // `add` is idempotent (re-adding returns the existing edge); `remove` is
     // a targeted, reversible-by-re-adding edge deletion, not a memory delete.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -551,7 +939,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'relate_list',
     title: 'List Memory Links',
-    description: 'List the typed edges connected to a memory, in both directions by default, optionally filtered by relation or direction (from, to, both). Read-only; works for active and archived memories. Returns { id, links: [{ id, from_id, to_id, relation, direction, created_at, created_by }] }.',
+    description: 'List typed edges connected to a memory, in both directions by default, optionally filtered by `relation` or `direction` (`from`, `to`, `both`). Read-only; works for active and archived memories and finds the memory by ID across namespaces. Use to inspect links before `relate` or `recall` with `follow_links`. Returns `{ id, links: [{ id, from_id, to_id, relation, direction, created_at, created_by }] }`.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -566,22 +954,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: 'object' as const,
       properties: {
         id: { type: 'string' },
-        links: {
-          type: 'array',
-          items: {
-            type: 'object' as const,
-            properties: {
-              id: { type: 'number' },
-              from_id: { type: 'string' },
-              to_id: { type: 'string' },
-              relation: { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'] },
-              direction: { type: 'string', enum: ['outgoing', 'incoming'] },
-              created_at: { type: 'string' },
-              created_by: { type: ['string', 'null'] },
-            },
-            required: ['id', 'from_id', 'to_id', 'relation', 'direction', 'created_at', 'created_by'],
-          },
-        },
+        links: { type: 'array', items: MEMORY_LINK_SCHEMA },
       },
       required: ['id', 'links'],
     },
@@ -590,7 +963,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'repair',
     title: 'Repair',
-    description: 'Repair local state from external sources. mode: "from-qdrant" (default) recovers memories from Qdrant that are missing in SQLite. mode: "re-embed" migrates memories whose embedding stamp differs from the active embedding model/provider (run after changing embedding.provider or embedding.model).',
+    description: 'Repair local state from external sources (CLI-only unless `security.expose_admin_tools` is true). `mode: "from-qdrant"` (default) recovers SQLite rows missing from Qdrant payloads; `mode: "re-embed"` migrates vectors stamped with a stale embedding model. `dry_run: true` previews without writing. Returns scan and recovery counts with `dry_run`, `all_devices`, `device_id_filter`, `recovered`, and `errors` (from-qdrant); `active_identity`, `expected_identity`, and `would_re_embed` (re-embed dry run); or `updated`, `failed`, `remaining`, `bound_reached`, and `converged` (re-embed).',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -603,13 +976,61 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'from-qdrant',
+          properties: {
+            dry_run: { type: 'boolean' },
+            all_devices: { type: 'boolean' },
+            device_id_filter: { type: ['string', 'null'] },
+            collections_scanned: { type: 'number' },
+            points_scanned: { type: 'number' },
+            already_in_sqlite: { type: 'number' },
+            skipped_no_content: { type: 'number' },
+            skipped_device_filter: { type: 'number' },
+            recovered: { type: 'number' },
+            errors: { type: 'array', items: { type: 'string' } },
+          },
+          required: ['dry_run', 'all_devices', 'device_id_filter', 'collections_scanned', 'points_scanned', 'already_in_sqlite', 'skipped_no_content', 'recovered'],
+        },
+        {
+          title: 're-embed-dry-run',
+          properties: {
+            mode: { type: 'string', enum: ['re-embed'] },
+            dry_run: { type: 'boolean', enum: [true] },
+            active_identity: { type: 'string' },
+            expected_identity: { type: ['string', 'null'] },
+            include_legacy: { type: 'boolean' },
+            would_re_embed: { type: 'number' },
+          },
+          required: ['mode', 'dry_run', 'active_identity', 'expected_identity', 'include_legacy', 'would_re_embed'],
+        },
+        {
+          title: 're-embed',
+          properties: {
+            mode: { type: 'string', enum: ['re-embed'] },
+            dry_run: { type: 'boolean', enum: [false] },
+            active_identity: { type: 'string' },
+            include_legacy: { type: 'boolean' },
+            updated: { type: 'number' },
+            failed: { type: 'number' },
+            remaining: { type: 'number' },
+            bound_reached: { type: 'boolean' },
+            converged: { type: 'boolean' },
+          },
+          required: ['mode', 'dry_run', 'active_identity', 'include_legacy', 'updated', 'failed', 'remaining', 'bound_reached', 'converged'],
+        },
+      ],
+    },
     // Reconstructive; safe to repeat (re-scans and only recovers what's missing).
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
     name: 'consolidate',
     title: 'Consolidate Duplicates',
-    description: 'Discover and merge near-duplicate existing memories. action: "list" scans a namespace/collection for clusters of near-duplicate memories (bounded, paginated, no full pairwise scan) and returns each with a suggested merge target (a hint only). action: "merge" merges explicitly named source memories into an explicitly named target: unions tags, raises importance to the cluster max, and archives each source, keeping only source summaries/tags (full source content is not recoverable). Always requires an explicit target_id/source_ids — there is no automatic or scheduled merge.',
+    description: 'Discover or merge near-duplicate memories (namespace default: `global`, collection `general`). `action: "list"` scans a bounded page for clusters and returns `{ clusters: [{ members, suggested_target }], cursor }` (`suggested_target` is a hint only). `action: "merge"` merges explicit `source_ids` into `target_id`: unions tags, raises importance to the max, and archives sources (keeping only summary/tags/tier; full content is unrecoverable), returning `{ target_id, merged, failed, failures }`. Always requires explicit `target_id`/`source_ids`; no automatic merge.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -623,6 +1044,65 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       },
       required: ['action'],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'list',
+          properties: {
+            clusters: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  members: {
+                    type: 'array',
+                    items: {
+                      type: 'object' as const,
+                      properties: {
+                        id: { type: 'string' },
+                        summary: { type: 'string' },
+                        tags: { type: 'array', items: { type: 'string' } },
+                        importance: { type: 'number' },
+                        access_count: { type: 'number' },
+                        updated_at: { type: 'string' },
+                      },
+                      required: ['id', 'summary', 'tags', 'importance', 'access_count', 'updated_at'],
+                    },
+                  },
+                  suggested_target: { type: 'string' },
+                },
+                required: ['members', 'suggested_target'],
+              },
+            },
+            cursor: { type: ['string', 'null'] },
+          },
+          required: ['clusters', 'cursor'],
+        },
+        {
+          title: 'merge',
+          properties: {
+            target_id: { type: 'string' },
+            merged: { type: 'array', items: { type: 'string' } },
+            failed: { type: 'array', items: { type: 'string' } },
+            failures: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  id: { type: 'string' },
+                  stage: { type: 'string', enum: ['lookup', 'archive', 'delete'] },
+                  code: { type: 'string', enum: ['NOT_FOUND', 'LIFECYCLE_LOCKED', 'ARCHIVE_FAILED', 'DELETE_FAILED'] },
+                  message: { type: 'string' },
+                },
+                required: ['id', 'stage', 'code', 'message'],
+              },
+            },
+          },
+          required: ['target_id', 'merged', 'failed', 'failures'],
+        },
+      ],
     },
     // Destructive: `merge` archives sources (summary/tags/tier only) and
     // hard-deletes them (src/tools/index.ts:1116-1122), and overwrites the
@@ -656,7 +1136,7 @@ export function getToolsForConfig(config?: {
       if (tool.name !== 'backup') return tool;
       return {
         ...tool,
-        description: 'Create or list memory backups. Restoring a backup is an operator action available only from the command line (bhgbrain backup restore).',
+        description: 'Create or list SQLite memory backups. `action: "create"` writes a `.bhgb` snapshot (pruning old backups per retention policy); `action: "list"` shows recorded backups. Returns `{ path, size_bytes, memory_count, created_at, missing }` for create, or `{ backups: [...] }` for list. Restoring a backup is an operator action available only from the command line (bhgbrain backup restore).',
         inputSchema: {
           ...tool.inputSchema,
           properties: {

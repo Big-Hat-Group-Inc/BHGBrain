@@ -29,6 +29,7 @@ import { handleTool, type ToolContext } from '../tools/index.js';
 import { getToolsForConfig } from '../tools/schemas.js';
 import { MCP_PROMPT_DEFINITIONS, handleGetPrompt } from '../prompts/index.js';
 import { buildToolCallResponse, isErrorEnvelope } from './mcp-response.js';
+import { SERVER_INSTRUCTIONS } from './instructions.js';
 import type { WriteResult, ErrorCode as DomainErrorCode } from '../domain/types.js';
 import { PACKAGE_VERSION } from '../version.js';
 
@@ -114,7 +115,10 @@ export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, opt
 
   const server = new Server(
     { name: 'bhgbrain', version: MCP_SERVER_VERSION },
-    { capabilities: { tools: {}, resources: { listChanged: true }, prompts: {} } },
+    {
+      capabilities: { tools: {}, resources: { listChanged: true }, prompts: {} },
+      instructions: SERVER_INSTRUCTIONS,
+    },
   );
 
   const exposedTools = getToolsForConfig(ctx.config);
