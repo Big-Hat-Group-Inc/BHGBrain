@@ -19,7 +19,11 @@ handlers in `src/tools/index.ts`. Registered (21): `remember`, `recall`, `forget
 `feedback`, `relate`, `relate_list`, `repair`, `consolidate`. When
 `security.expose_admin_tools` is `false` (the default), `getToolsForConfig` omits
 `repair` from MCP `tools/list` and narrows `backup` to `create`/`list` (`restore` and
-`repair` stay CLI-only).
+`repair` stay CLI-only). `buildMcpServer` serves `SERVER_INSTRUCTIONS`
+(`src/transport/instructions.ts`) on both transports, and every tool declares an
+`outputSchema` (root `type: "object"`, `anyOf` — never `oneOf` — for multi-shape
+results), verified per result variant through an SDK `Client` in
+`src/tools/schemas.test.ts`.
 
 **Resources** — `src/resources/index.ts`. Static: `memory://list`, `memory://inject`,
 `category://list`, `collection://list`, `health://status`. Templates: `memory://{id}`,

@@ -1842,7 +1842,7 @@ Le serveur exécute une tâche de nettoyage planifiée (par défaut : quotidienn
 
 1. **Identifier les souvenirs expirés :** Interroger SQLite pour tous les souvenirs où `decay_eligible = true` ET `expires_at < now()`. Seuls `T2`/`T3` sont éligibles à l'archivage-et-suppression direct :
    - `T0` est toujours exclu (T0 n'est jamais éligible au déclin).
-   - `T1` n'est jamais supprimé directement. Les souvenirs `T1` expirés ou dont `review_due` est dépassé sont présentés comme **candidats à révision** dans le résultat du GC, afin qu'un opérateur décide de les promouvoir, de les ré-enregistrer ou de les supprimer manuellement — ou, via MCP, de les lister et de les dispositionner avec l'outil `review` (`action: "list"` / `"keep"` / `"archive"` ; voir [Référence des outils MCP](#référence-des-outils-mcp)).
+   - `T1` n'est jamais supprimé directement. Les souvenirs `T1` expirés ou dont `review_due` est dépassé sont présentés comme **candidats à révision** dans le résultat du GC, afin qu'un opérateur décide de les promouvoir, de les ré-enregistrer ou de les supprimer manuellement — ou, via MCP, de les lister avec `review_list` et de les dispositionner avec l'outil `review` (`action: "keep"` / `"archive"` ; voir [Référence des outils MCP](#référence-des-outils-mcp)).
 
 2. **Archiver avant suppression (si activé) :** Pour chaque candidat `T2`/`T3`, un enregistrement de résumé est écrit dans la table `memory_archive` et un événement d'audit `ARCHIVE` distinct est consigné :
 
@@ -1895,7 +1895,7 @@ memory_revisions {
 
 Seuls les souvenirs T0 ont un historique de révisions. L'embedding vectoriel dans Qdrant reflète toujours uniquement le contenu actuel.
 
-L'historique des révisions est consultable via l'outil `revisions` (`action: "list"`) ou la ressource `memory://{id}/revisions`, du plus récent au plus ancien. `revisions` (`action: "revert"`) restaure le contenu d'un souvenir à une révision antérieure choisie — en ré-embeddant, en ré-upsertant le vecteur, et en ajoutant (sans réécrire) le revert lui-même comme une nouvelle entrée d'historique — et enregistre un événement d'audit `REVISE` portant la révision source. Voir [Référence des outils MCP](#référence-des-outils-mcp) et [Ressources MCP](#ressources-mcp).
+L'historique des révisions est consultable via l'outil `revisions_list` ou la ressource `memory://{id}/revisions`, du plus récent au plus ancien. `revisions` (`action: "revert"`) restaure le contenu d'un souvenir à une révision antérieure choisie — en ré-embeddant, en ré-upsertant le vecteur, et en ajoutant (sans réécrire) le revert lui-même comme une nouvelle entrée d'historique — et enregistre un événement d'audit `REVISE` portant la révision source. Voir [Référence des outils MCP](#référence-des-outils-mcp) et [Ressources MCP](#ressources-mcp).
 
 #### Marquage de péremption (passage de consolidation)
 
@@ -3214,7 +3214,7 @@ même façon que les `results` de `recall` — `truncated: true` marque une rép
 dû omettre des révisions finales (les plus anciennes) pour un souvenir à
 l'historique long.
 
-Pour un client stdio sans support des ressources, utilisez plutôt l'action `list` de l'outil `revisions` (mêmes données — voir [Référence des outils MCP](#référence-des-outils-mcp)).
+Pour un client stdio sans support des ressources, utilisez plutôt l'outil `revisions_list` (mêmes données — voir [Référence des outils MCP](#référence-des-outils-mcp)).
 
 ---
 
@@ -3444,18 +3444,39 @@ ne conservent qu'un stub résumé/tags. Les outils d'écriture dont les changeme
 peuvent être annulés ou réappliqués via les outils du serveur sont
 `destructiveHint: false` (`tag`, `feedback`, `relate`, `repair`).
 
-**outputSchema :** `recall`, `search`, `remember` et les cinq outils en lecture seule
-(`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`)
-déclarent un `outputSchema` décrivant la forme de leur `structuredContent`, afin que
-les clients MCP puissent valider les résultats au lieu de simplement analyser le bloc
-de texte en JSON. Les formes de résultat des autres outils d'écriture dépendent de
-l'action et ne sont pas encore décrites par un schéma.
+**Instructions du serveur :** sur les deux transports (stdio et Streamable HTTP `/mcp`),
+le serveur renvoie une chaîne `instructions` dans le résultat `initialize` de MCP
+(1 272 caractères, budget ≤ 1 500). Elle indique au modèle ce que BHGBrain stocke,
+d'appeler `recall` avant de répondre à des questions dépendant de sessions passées,
+de préférer `search` pour la correspondance par mots-clés/plein texte, un mode précis
+ou des souvenirs archivés, de stocker les faits et décisions durables avec `remember`
+(pas de bavardage transitoire ni de secrets), qu'un `remember` correctif peut remplacer
+un souvenir antérieur, et que les actions destructives exigent la demande de
+l'utilisateur. Elle précise aussi les **espaces de noms par défaut** : `remember`,
+`recall`, `search`, `collections`, `collections_list`, `review_list` et `consolidate`
+utilisent `global` par défaut ; `bootstrap` et `import` utilisent `profile` (passez
+`namespace: "profile"` à `recall`/`search` pour retrouver ce qu'ils ont stocké) ;
+`forget`, `tag`, `revisions`, `revisions_list`, `review`, `feedback`, `relate` et
+`relate_list` recherchent par `id` sans argument d'espace de noms ; `category`,
+`category_get`, `backup` et `repair` ne sont pas limités à un espace de noms.
+
+**outputSchema :** chaque outil déclare un `outputSchema` de racine `type: "object"`
+décrivant la forme de son `structuredContent`, afin que les clients MCP puissent valider
+et typer les résultats au lieu de simplement analyser le bloc de texte en JSON. Les
+outils à une seule forme de résultat utilisent un schéma d'objet simple ; ceux dont le
+résultat varie selon l'action, le mode ou l'option (`collections`, `category`,
+`category_get`, `backup`, `bootstrap`, `import`, `review`, `relate`, `repair`,
+`consolidate`) utilisent `anyOf` avec une branche titrée par forme (jamais `oneOf`,
+car des formes comme `create` et `delete` de `collections` se chevauchent). Chaque
+branche laisse `additionalProperties` ouvert. Un test de conformité avec un client SDK
+appelle chaque outil pour chaque forme de résultat distincte, et la taille de la liste
+`tools/list` sérialisée est plafonnée par un test.
 
 ---
 
 ### `remember` — Stocker un souvenir
 
-Stocke du contenu dans BHGBrain avec déduplication automatique, normalisation, intégration et classification par niveau.
+Stocke un fait, une décision ou une préférence durable pour les sessions futures avec déduplication automatique, normalisation, intégration et classification par niveau. À utiliser pour les connaissances durables de l'utilisateur ou du projet, pas pour le bavardage transitoire ni les secrets ; une correction peut remplacer un souvenir antérieur. Espace de noms `global` et collection `general` par défaut. Via MCP, renvoie `{ "results": [{ "id", "summary", "type", "operation", "merged_with_id"?, "created_at" }] }`.
 
 **Entrée :**
 
@@ -3573,7 +3594,7 @@ tableau et objet avant d'activer `extraction_enabled`.
 
 ### `recall` — Rappel sémantique
 
-Récupère les souvenirs les plus pertinents pour une requête en utilisant la recherche par similarité sémantique (vectorielle) avec filtrage optionnel.
+Récupère les souvenirs actifs par similarité sémantique (vectorielle) à une requête en langage naturel, avec filtres optionnels par collection, type, tags, plage de dates ou liens à un saut. Préférez `recall` avant de répondre à des questions dépendant de sessions passées ; utilisez [`search`](#search--recherche-multi-mode) lorsque vous avez besoin de mots-clés, des modes plein texte/hybride ou de souvenirs archivés. Espace de noms `global` par défaut. Renvoie `{ "results": [...], "truncated" }`.
 
 **Entrée :**
 
@@ -3644,7 +3665,7 @@ la requête ou réduire `limit`.
 
 ### `forget` — Supprimer un souvenir
 
-Supprime définitivement un souvenir spécifique par son UUID. Supprime de SQLite et de Qdrant. Crée une entrée dans le journal d'audit.
+Supprime définitivement un souvenir et son vecteur par UUID, sans archivage, avec une entrée dans le journal d'audit. À utiliser uniquement lorsque l'utilisateur demande la suppression d'un souvenir précis ; pour supprimer une collection entière, utilisez `collections` avec `action: "delete"`. Trouve le souvenir par ID dans tous les espaces de noms (pas d'argument `namespace`). Renvoie `{ "deleted", "id" }`.
 
 **Entrée :**
 
@@ -3667,7 +3688,7 @@ Renvoie une erreur `NOT_FOUND` si l'ID n'existe pas ou est déjà archivé.
 
 ### `search` — Recherche multi-mode
 
-Recherche des souvenirs en utilisant les modes sémantique, plein texte ou hybride. Offre plus de contrôle que `recall` et prend en charge des limites de résultats plus élevées.
+Recherche des souvenirs en mode `semantic`, `fulltext` (mots-clés/BM25) ou `hybride` (`hybrid`, par défaut), avec optionnellement `include_archived: true` pour ajouter les correspondances de résumés archivés. Préférez `search` pour des termes exacts, un mode choisi ou des souvenirs archivés ; utilisez [`recall`](#recall--rappel-sémantique) pour une recherche sémantique avec filtres de type/tags ou voisins liés. Espace de noms `global` par défaut. Renvoie `{ "results": [...], "degraded", "truncated" }`.
 
 **Entrée :**
 
@@ -3688,7 +3709,7 @@ Recherche des souvenirs en utilisant les modes sémantique, plein texte ou hybri
 
 ### `tag` — Gérer les tags
 
-Ajouter ou supprimer des tags d'un souvenir, et/ou l'épingler ou le désépingler. Les tags et l'état d'épinglage sont mis à jour de façon atomique ; le contenu et l'embedding du souvenir ne sont pas affectés.
+Ajoute ou supprime des tags sur un souvenir existant, ou l'épingle/le désépingle pour `memory://inject` sans modifier son contenu ni son embedding. À utiliser pour organiser et curer les souvenirs après leur stockage ; les changements sont réversibles (`destructiveHint: false`). Trouve le souvenir par ID dans tous les espaces de noms. Renvoie `{ "id", "tags" }` avec la liste de tags mise à jour.
 
 **Entrée :**
 
@@ -3714,9 +3735,7 @@ Renvoie `INVALID_INPUT` si l'ajout de tags dépasserait la limite de 20 tags, ou
 
 ### `collections` — Gérer les collections
 
-Créer ou supprimer des collections au sein d'un espace de noms. Pour lister les
-collections, utilisez l'outil en lecture seule
-[`collections_list`](#collections_list--lister-les-collections).
+Gère les collections de souvenirs dans un espace de noms (par défaut : `global`). `action: "create"` enregistre une collection pour `remember` ou `import` ; `action: "delete"` la supprime (passez `force: true` pour supprimer définitivement ses souvenirs aussi). Renvoie `{ "ok", "namespace", "name" }` pour `create`, plus `deleted_memory_count` pour `delete`. Pour lister les collections et leurs compteurs, utilisez [`collections_list`](#collections_list--lister-les-collections).
 
 **Entrée :**
 
@@ -3752,8 +3771,10 @@ collections, utilisez l'outil en lecture seule
 
 ### `collections_list` — Lister les collections
 
-Lecture seule (`readOnlyHint: true`). Liste les collections d'un espace de noms avec
-leur nombre de souvenirs actifs. Déclare un `outputSchema`.
+Lecture seule (`readOnlyHint: true`). Liste les collections d'un espace de noms (par
+défaut : `global`) avec leur nombre de souvenirs actifs. À utiliser avant de créer une
+collection ou de choisir un filtre `collection` pour `remember`, `recall` ou `search`.
+Renvoie `{ "collections": [{ "name", "count" }], "truncated" }`.
 
 **Entrée :**
 
@@ -3808,7 +3829,8 @@ Pour lire une catégorie ou toutes les lister, utilisez l'outil en lecture seule
 
 Lecture seule (`readOnlyHint: true`). Lit le contenu complet d'une catégorie lorsque
 `name` est fourni, ou liste toutes les catégories avec des aperçus de 200 caractères
-lorsque `name` est omis. Déclare un `outputSchema`.
+lorsque `name` est omis. À utiliser pour vérifier les règles en vigueur avant de les
+appliquer ou de les mettre à jour avec `category`.
 
 **Entrée :**
 
@@ -3906,7 +3928,7 @@ La rétention des fichiers de sauvegarde (`backup.retention.max_count`/`max_age_
 
 ### `bootstrap` — Amorçage interactif
 
-Mène un entretien à état persistant en 10 sections pour construire votre profil de travail. Prend en charge la pause/reprise entre sessions.
+Mène un entretien d'intégration à état persistant en 10 sections qui stocke des souvenirs de profil (espace de noms par défaut : `profile` — passez `namespace: "profile"` à `recall` ou `search` pour lire les réponses stockées). Prend en charge la pause/reprise entre sessions. `start`/`submit` renvoient la section actuelle/suivante avec les questions et la progression (ou un résumé d'achèvement), `status` renvoie la progression `{ "exists", ... }` (avec `last_updated` nullable), et `reset` renvoie `{ "section", "message", "memories_removed" }`.
 
 **Entrée :**
 
@@ -3933,6 +3955,7 @@ Mène un entretien à état persistant en 10 sections pour construire votre prof
   "current_section": 1,
   "title": "Identity & Role",
   "questions": ["What is your full name...?", "..."],
+  "instructions": "Answer the questions for Section 1: Identity & Role. Then call bootstrap with action: \"submit\", section: 1, and your answers.",
   "progress": { "complete": 0, "total": 10 }
 }
 ```
@@ -3946,7 +3969,7 @@ Mène un entretien à état persistant en 10 sections pour construire votre prof
 
 ### `import` — Import de profil en masse
 
-Importe un profil structuré ou un document libre sous forme de souvenirs distincts en une seule fois.
+Importe un document `profile` en 10 sections ou `freeform` sous forme de souvenirs distincts, en découpant les textes longs. Espace de noms `profile` par défaut (passez `namespace: "profile"` à `recall` ou `search` pour les retrouver). Renvoie `{ "dry_run", "format", "memories_created", "duplicates_skipped", "collections", "sections_processed"?, "sections_ignored"?, "previews"? (dry run), "failed"?, "failures"? }`.
 
 **Entrée :**
 
@@ -3974,7 +3997,22 @@ Importe un profil structuré ou un document libre sous forme de souvenirs distin
 - `format: "profile"` reconnaît les titres de section `## N.` et associe chacun à la collection, au niveau, au type, à l'importance et aux tags corrects.
 - `format: "freeform"` découpe selon les titres et les limites de paragraphes avec des métadonnées par défaut (collection : `general`, niveau : `T2`).
 - La déduplication s'applique via le pipeline d'écriture existant — réimporter un contenu identique produit `NOOP`, mais un contenu qui invalide, contredit ou correspond étroitement à un souvenir existant peut le `DELETE` ou le mettre à jour (`UPDATE`, écrasement) ; `import` est donc annoté `destructiveHint: true` (utilisez `dry_run: true` pour prévisualiser).
-- `dry_run: true` renvoie des aperçus de souvenirs sans aucune écriture.
+- `dry_run: true` renvoie des aperçus de souvenirs sans aucune écriture :
+
+  ```json
+  {
+    "dry_run": true,
+    "format": "profile",
+    "memories_created": 1,
+    "duplicates_skipped": 0,
+    "collections": ["identity"],
+    "sections_processed": 1,
+    "sections_ignored": [11],
+    "previews": [
+      { "content_snippet": "My name is Ada Lovelace...", "collection": "identity", "type": "semantic", "retention_tier": "T0", "tags": ["identity", "role", "profile"], "section": 1 }
+    ]
+  }
+  ```
 - Les titres numérotés en dehors des 10 sections mappées au stockage (par exemple un document rédigé selon un ancien modèle à 12 sections) ne sont pas ignorés silencieusement — leurs numéros sont signalés dans `sections_ignored` afin que vous sachiez qu'un contenu a été sauté plutôt que de le perdre sans avertissement.
 - Si [`remember`](#remember--stocker-un-souvenir) a rejeté votre contenu pour dépassement de `pipeline.long_content_threshold_chars`, utilisez ici `import` avec `format: "freeform"` à la place — il découpe le document selon les limites de titres/paragraphes et embedde chaque fragment indépendamment, évitant le problème du vecteur unique bouillie contre lequel le seuil de `remember` protège.
 - Un fragment analysé plus long que `import.max_chunk_chars` (par défaut `8000`) est découpé de façon déterministe en morceaux de cette taille en caractères, plutôt qu'embeddé comme un seul fragment surdimensionné ou rejeté d'emblée — chaque morceau devient tout de même son propre candidat souvenir.
@@ -4016,7 +4054,7 @@ Restaure le contenu d'un souvenir à une révision antérieure. La visibilité p
 
 ### `revisions_list` — Lister les révisions d'un souvenir
 
-Lecture seule (`readOnlyHint: true`). Liste l'historique des révisions d'un souvenir, de la plus récente à la plus ancienne. Déclare un `outputSchema`.
+Lecture seule (`readOnlyHint: true`). Liste l'historique des révisions d'un souvenir, de la plus récente à la plus ancienne, avec le contenu historique complet de chaque révision. À appeler avant `revisions` avec `action: "revert"` pour choisir un numéro de révision. Renvoie `{ "id", "revisions": [...], "truncated" }`.
 
 **Entrée :**
 
@@ -4095,7 +4133,7 @@ Recrée un souvenir actif à partir du résumé et des tags conservés dans l'en
 
 ### `review_list` — Lister la file de révision
 
-Lecture seule (`readOnlyHint: true`). Liste les souvenirs T1 non archivés à réviser dans un espace de noms, du plus ancien dû au plus récent. Déclare un `outputSchema`.
+Lecture seule (`readOnlyHint: true`). Liste les souvenirs T1 non archivés à réviser dans un espace de noms (par défaut : `global`), du plus ancien dû au plus récent, avec pagination par curseur. À utiliser pour trouver les souvenirs à `keep` ou `archive` avec `review`. Renvoie `{ "items": [...], "cursor" }`.
 
 **Entrée :**
 
@@ -4236,7 +4274,7 @@ enregistrée pour `relate` — la table des arêtes elle-même, avec `created_at
 
 ### `relate_list` — Lister les liens d'un souvenir
 
-Lecture seule (`readOnlyHint: true`). Liste les arêtes typées connectées à un souvenir. Déclare un `outputSchema`.
+Lecture seule (`readOnlyHint: true`). Liste les arêtes typées connectées à un souvenir, dans les deux directions par défaut, filtrées optionnellement par `relation` ou `direction`. Fonctionne pour les souvenirs actifs et archivés. Renvoie `{ "id", "links": [...] }`.
 
 **Entrée :**
 
@@ -4310,10 +4348,10 @@ voir [Migration du modèle d'embedding](#migration-du-modèle-dembedding). Voir 
   "points_scanned": 47,
   "already_in_sqlite": 12,
   "skipped_no_content": 3,
-  "recovered": 32,
-  "errors": 0
+  "recovered": 32
 }
 ```
+Lorsque `device_id` est fourni, `device_id_filter` contient cet ID et `all_devices` vaut `false`, et `skipped_device_filter` indique combien de points ont été ignorés par le filtre. `errors` est omis lorsqu'il est vide, ou est un tableau de chaînes d'erreur (`["Failed to insert ...: ..."]`) si une page ou une ligne a échoué.
 
 **Notes :**
 - Seuls les points ayant du `content` dans leur charge utile Qdrant peuvent être récupérés. Les souvenirs pré-1.3 sans contenu dans Qdrant sont rapportés comme `skipped_no_content`.
@@ -4322,7 +4360,22 @@ voir [Migration du modèle d'embedding](#migration-du-modèle-dembedding). Voir 
 - Fournir à la fois `device_id` et `all_devices: true` est rejeté comme entrée invalide.
 - Après la récupération, exécutez `npm run build` et redémarrez le serveur si nécessaire. Les souvenirs récupérés sont immédiatement disponibles pour la recherche et le rappel.
 
-**Sortie (`mode: "re-embed"`) :**
+**Sortie (`mode: "re-embed"`, `dry_run: true`) :**
+
+```json
+{
+  "mode": "re-embed",
+  "dry_run": true,
+  "active_identity": "openai/text-embedding-3-small@1536",
+  "expected_identity": "openai/text-embedding-3-large@3072",
+  "include_legacy": false,
+  "would_re_embed": 118
+}
+```
+
+(`expected_identity` vaut `null` lorsqu'aucune identité n'a encore été adoptée.)
+
+**Sortie (`mode: "re-embed"`, `dry_run: false`) :**
 
 ```json
 {
@@ -4408,7 +4461,7 @@ voisins) lors du prochain appel à `list` avec ce curseur.
 **Sortie (`action: "merge"`) :**
 
 ```json
-{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
+{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [], "failures": [] }
 ```
 
 En cas de succès, les `tags` de la cible deviennent l'union de ses propres tags et de ceux de toutes les sources, son `importance` devient le maximum entre la cible et toutes les sources, et son champ `merged_from` enregistre chaque id source fusionné (séparés par des virgules, ajoutés à toute valeur précédente — un souvenir peut être la cible de plusieurs consolidations au cours de sa vie). Chaque source est archivée via la même transition que l'action `archive` de `review` : le vecteur et les liens sont supprimés, seuls le résumé, les tags et le niveau sont conservés dans `memory_archive`, et un événement d'audit `ARCHIVE` est enregistré avec `action: "consolidate"` et `merged_into` désignant la cible. Les `tags`/`importance` précédents de la cible ne sont pas non plus instantanés, donc `consolidate` est annoté `destructiveHint: true` — le contenu complet des sources ne peut pas être récupéré via les outils du serveur (`review restore` renvoie uniquement un stub de résumé). La requête est rejetée avec `INVALID_INPUT` si `target_id` figure dans `source_ids` ou si une source appartient à un namespace/une collection différent de celui de la cible (rien n'est alors archivé), et avec `NOT_FOUND` si un id source n'a jamais existé. Une source déjà archivée est silencieusement ignorée plutôt que rejetée, de sorte qu'une nouvelle tentative de `merge` après un succès partiel est sûre. Si l'archivage d'une source échoue en cours de route, les tableaux `merged`/`failed` de la réponse distinguent ce qui a réussi de ce qui a échoué — la source en échec reste active, ni archivée ni supprimée.

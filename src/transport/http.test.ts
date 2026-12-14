@@ -871,6 +871,15 @@ describe('createHttpServer /mcp routes', () => {
     delete process.env.BHGBRAIN_TOKEN;
   });
 
+  it('includes the server instructions in the HTTP initialize result (add-server-instructions-and-tool-metadata task 2.4)', async () => {
+    const { SERVER_INSTRUCTIONS } = await import('./instructions.js');
+    const { app } = await buildApp(createConfig(false, true));
+
+    const initRes = await initializeSession(app);
+    expect(initRes.status).toBe(200);
+    expect(initRes.body.result.instructions).toBe(SERVER_INSTRUCTIONS);
+  });
+
   // remove-mcp-http-sessions (BIG-1268): POST /mcp is served statelessly.
   // Task 1.1 first proved these three behaviors on a scratch route against
   // the installed SDK, before anything was deleted; they now run against the

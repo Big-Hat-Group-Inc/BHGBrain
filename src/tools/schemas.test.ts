@@ -1,20 +1,30 @@
 import { describe, it, expect, vi } from 'vitest';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { MCP_TOOL_DEFINITIONS, MCP_TOOL_NAMES } from './schemas.js';
+import { MCP_TOOL_DEFINITIONS, MCP_TOOL_NAMES, getToolsForConfig } from './schemas.js';
 import { handleTool, type ToolContext } from './index.js';
 import { buildMcpServer } from '../transport/mcp-server.js';
+import { SERVER_INSTRUCTIONS, SERVER_INSTRUCTIONS_MAX_CHARS } from '../transport/instructions.js';
 import type { ResourceHandler } from '../resources/index.js';
-import type { StorageManager } from '../storage/index.js';
+import { StorageManager } from '../storage/index.js';
+import { SqliteStore } from '../storage/sqlite.js';
+import type { QdrantStore, ScrollPageOptions, ScrollPageResult } from '../storage/qdrant.js';
 import type { EmbeddingProvider } from '../embedding/index.js';
-import type { WritePipeline } from '../pipeline/index.js';
-import type { SearchService } from '../search/index.js';
-import type { BackupService } from '../backup/index.js';
+import { WritePipeline } from '../pipeline/index.js';
+import type { ExtractionProvider } from '../pipeline/extraction.js';
+import { SearchService } from '../search/index.js';
+import { cosineSimilarity } from '../search/similarity.js';
+import { BackupService } from '../backup/index.js';
 import type { HealthService } from '../health/index.js';
 import type { MetricsCollector } from '../health/metrics.js';
+import { loadFileConfig, deriveRuntimeConfig, type BrainConfig } from '../config/index.js';
+import type { RecallFilter } from '../domain/types.js';
 import type pino from 'pino';
 
 function bareCtx(): ToolContext {
@@ -60,18 +70,63 @@ describe('MCP_TOOL_DEFINITIONS (task 2.1)', () => {
     }
   });
 
-  it('recall, search, remember, and the five read-only tools declare an outputSchema; other tools do not', () => {
-    const withOutputSchema = [
-      'recall', 'search', 'remember',
-      'collections_list', 'category_get', 'revisions_list', 'review_list', 'relate_list',
-    ];
-    for (const name of withOutputSchema) {
-      const tool = MCP_TOOL_DEFINITIONS.find(t => t.name === name)!;
-      expect(tool.outputSchema, `${name} should declare outputSchema`).toBeDefined();
+  it('every tool declares an outputSchema with root type "object", and no schema anywhere uses oneOf', () => {
+    const containsOneOf = (value: unknown): boolean => {
+      if (Array.isArray(value)) return value.some(containsOneOf);
+      if (value !== null && typeof value === 'object') {
+        return Object.entries(value).some(([key, child]) => key === 'oneOf' || containsOneOf(child));
+      }
+      return false;
+    };
+
+    for (const config of [undefined, { security: { expose_admin_tools: true } }]) {
+      const tools = getToolsForConfig(config);
+      expect(tools).toHaveLength(config?.security?.expose_admin_tools ? 21 : 20);
+      for (const tool of tools) {
+        expect(tool.outputSchema, `${tool.name} should declare outputSchema`).toBeDefined();
+        expect(tool.outputSchema?.type, `${tool.name} outputSchema root type`).toBe('object');
+        expect(containsOneOf(tool.outputSchema), `${tool.name} outputSchema must not use oneOf`).toBe(false);
+      }
     }
-    for (const tool of MCP_TOOL_DEFINITIONS) {
-      if (withOutputSchema.includes(tool.name)) continue;
-      expect((tool as { outputSchema?: unknown }).outputSchema).toBeUndefined();
+  });
+
+  it('every tool description is 80..600 characters and names every action (or repair mode) value', () => {
+    for (const config of [undefined, { security: { expose_admin_tools: true } }]) {
+      for (const tool of getToolsForConfig(config)) {
+        expect(tool.description.length, `${tool.name} description too short`).toBeGreaterThanOrEqual(80);
+        expect(tool.description.length, `${tool.name} description too long`).toBeLessThanOrEqual(600);
+        const actions = tool.inputSchema.properties.action?.enum
+          ?? (tool.name === 'repair' ? tool.inputSchema.properties.mode?.enum : undefined);
+        for (const action of actions ?? []) {
+          expect(tool.description, `${tool.name} description must name "${action}"`).toContain(action);
+        }
+      }
+    }
+  });
+
+  it('recall and search descriptions each name the other tool and when to prefer it', () => {
+    const recall = MCP_TOOL_DEFINITIONS.find(t => t.name === 'recall')!;
+    const search = MCP_TOOL_DEFINITIONS.find(t => t.name === 'search')!;
+    expect(recall.description).toContain('search');
+    expect(search.description).toContain('recall');
+  });
+
+  // add-server-instructions-and-tool-metadata tasks 1.1 / 5.1:
+  // Pre-change baseline on this branch (after merging BIG-1267's 21 tools,
+  // before BIG-1265's descriptions/output schemas):
+  //   default (expose_admin_tools off): 24,701 chars -> ceiling 61,752 (2.5x)
+  //   admin on (expose_admin_tools on): 26,283 chars -> ceiling 65,707 (2.5x)
+  // Post-change serialized size:
+  //   default (expose_admin_tools off): 37,835 chars
+  //   admin on (expose_admin_tools on): 41,372 chars
+  it('keeps the serialized tools/list result under 2.5x the pre-change baseline', () => {
+    const ceilings = [
+      { config: undefined, baseline: 24_701 },
+      { config: { security: { expose_admin_tools: true } }, baseline: 26_283 },
+    ] as const;
+    for (const { config, baseline } of ceilings) {
+      const serialized = JSON.stringify({ tools: getToolsForConfig(config) }).length;
+      expect(serialized).toBeLessThanOrEqual(Math.floor(baseline * 2.5));
     }
   });
 
@@ -519,6 +574,735 @@ describe('tool safety annotations derived from the code classification (separate
       } else {
         expect(tool.annotations.destructiveHint, `${tool.name} destructiveHint`).toBe(destructive);
       }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// add-server-instructions-and-tool-metadata (tasks 4.1-4.6)
+//
+// Variants table: every distinct structuredContent result shape a tool can
+// return, with the input that produces it. Reviewed against every `return`
+// statement in src/tools/index.ts, src/tools/bootstrap.ts, and src/tools/import.ts:
+// - remember: single candidate (results[0]) vs multi-candidate array, both
+//   normalized by mcp-server.ts normalizeRememberResult to { results: [...] }.
+// - recall: plain vs follow_links (adds linked_from/link_relation/link_direction).
+// - forget / tag / collections_list / revisions / revisions_list / review_list /
+//   feedback / relate_list: one shape each.
+// - search: { results, degraded, truncated } across semantic/fulltext/hybrid and
+//   include_archived (adds archived: true on archive hits).
+// - collections: create { ok, namespace, name } vs delete (+ deleted_memory_count).
+// - category: set CategoryRecord vs delete { ok, name }.
+// - category_get: named get CategoryRecord vs list { categories: [...] }.
+// - backup: create BackupInfo vs list { backups } vs restore RestoreResult.
+// - bootstrap: start (questions vs all-complete), submit (next section vs
+//   all-complete), status (no session vs active session, last_updated nullable),
+//   reset { section, message, memories_removed }.
+// - import: dry_run preview (with previews, optional sections_processed/ignored)
+//   vs real run (optional sections_processed/ignored, failed/failures).
+// - review: keep { id, review_due, expires_at } vs archive { id, archived } vs
+//   restore { id, restored_from, archive_id, restored }.
+// - relate: add edge { id, namespace, from_id, to_id, relation, created_at, created }
+//   vs remove { removed, from_id, to_id, relation }.
+// - repair: from-qdrant (dry_run true/false share one shape, optional
+//   skipped_device_filter/errors) vs re-embed dry_run ({ ..., would_re_embed })
+//   vs re-embed apply ({ ..., updated, failed, remaining, bound_reached, converged }).
+// - consolidate: list { clusters, cursor } vs merge { target_id, merged, failed, failures }.
+// ---------------------------------------------------------------------------
+
+type ToolResultVariant = {
+  name: string;
+  setup?: (ctx: ToolContext) => Promise<Record<string, unknown>>;
+} & (
+  | { args: Record<string, unknown>; operation?: string }
+  | { args: (state: Record<string, unknown>) => Record<string, unknown>; operation: string }
+);
+
+function createTestLogger(): pino.Logger {
+  const logger: Record<string, unknown> = {
+    info: vi.fn(),
+    warn: vi.fn(),
+    error: vi.fn(),
+    debug: vi.fn(),
+  };
+  logger.child = vi.fn(() => logger);
+  return logger as unknown as pino.Logger;
+}
+
+function fakeEmbeddingVector(text: string): number[] {
+  const vector = new Array<number>(16).fill(0);
+  for (const token of text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)) {
+    let hash = 0;
+    for (let i = 0; i < token.length; i++) hash = (hash * 31 + token.charCodeAt(i)) >>> 0;
+    vector[hash % 16] += 1;
+  }
+  return vector.some(v => v > 0) ? vector : [1, ...new Array<number>(15).fill(0)];
+}
+
+function matchesRecallFilter(payload: Record<string, unknown>, filter?: RecallFilter): boolean {
+  if (!filter) return true;
+  if (filter.type !== undefined && payload.type !== filter.type) return false;
+  if (filter.tags && filter.tags.length > 0) {
+    const tags = Array.isArray(payload.tags) ? payload.tags : [];
+    if (!filter.tags.some(t => tags.includes(t))) return false;
+  }
+  const createdAt = typeof payload.created_at === 'string' ? payload.created_at : '';
+  if (filter.after !== undefined && createdAt < filter.after) return false;
+  if (filter.before !== undefined && createdAt > filter.before) return false;
+  return true;
+}
+
+interface StubPoint {
+  namespace: string;
+  collection: string;
+  id: string;
+  vector: number[];
+  payload: Record<string, unknown>;
+}
+
+function stubCollectionName(namespace: string, collection: string): string {
+  return `bhgbrain_${namespace.replace(/\//g, '_')}__${collection}`;
+}
+
+class InMemoryQdrantStub {
+  private readonly points = new Map<string, StubPoint>();
+
+  async upsert(namespace: string, collection: string, id: string, vector: number[], payload: Record<string, unknown>): Promise<void> {
+    this.points.set(`${namespace}/${collection}/${id}`, {
+      namespace,
+      collection,
+      id,
+      vector,
+      payload: { ...payload, namespace, collection },
+    });
+  }
+
+  async delete(namespace: string, collection: string, id: string): Promise<void> {
+    this.points.delete(`${namespace}/${collection}/${id}`);
+  }
+
+  async deleteMany(namespace: string, collection: string, ids: string[]): Promise<void> {
+    for (const id of ids) this.points.delete(`${namespace}/${collection}/${id}`);
+  }
+
+  async deleteCollection(namespace: string, collection: string): Promise<void> {
+    for (const [key, point] of this.points) {
+      if (point.namespace === namespace && point.collection === collection) this.points.delete(key);
+    }
+  }
+
+  async clearManagedCollections(): Promise<number> {
+    const count = this.points.size;
+    this.points.clear();
+    return count;
+  }
+
+  async listAllCollections(): Promise<string[]> {
+    return [...new Set([...this.points.values()].map(p => stubCollectionName(p.namespace, p.collection)))];
+  }
+
+  async *scrollAllPages(collectionName: string, options: ScrollPageOptions = {}): AsyncGenerator<ScrollPageResult> {
+    const points = [...this.points.values()]
+      .filter(p => stubCollectionName(p.namespace, p.collection) === collectionName)
+      .map(p => ({
+        id: p.id,
+        payload: options.payloadFields
+          ? Object.fromEntries(options.payloadFields.filter(f => p.payload[f] !== undefined).map(f => [f, p.payload[f]]))
+          : p.payload,
+        ...(options.withVector ? { vector: p.vector } : {}),
+      }));
+    yield { points, cursor: null, done: true, cancelled: false };
+  }
+
+  async search(
+    namespace: string,
+    collection: string | undefined,
+    vector: number[],
+    limit: number,
+    filters?: RecallFilter & { minScore?: number; withVector?: boolean },
+  ): Promise<Array<{ id: string; score: number; payload: Record<string, unknown>; vector?: number[] }>> {
+    return [...this.points.values()]
+      .filter(p => p.namespace === namespace && (collection === undefined || p.collection === collection))
+      .filter(p => matchesRecallFilter(p.payload, filters))
+      .map(p => ({
+        id: p.id,
+        score: cosineSimilarity(vector, p.vector),
+        payload: p.payload,
+        ...(filters?.withVector ? { vector: p.vector } : {}),
+      }))
+      .filter(r => filters?.minScore === undefined || r.score >= filters.minScore)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  }
+
+  async searchSimilar(namespace: string, collection: string, vector: number[], topK: number): Promise<Array<{ id: string; score: number }>> {
+    return [...this.points.values()]
+      .filter(p => p.namespace === namespace && p.collection === collection)
+      .map(p => ({ id: p.id, score: cosineSimilarity(vector, p.vector) }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK);
+  }
+
+  async findNeighborsById(
+    namespace: string,
+    collection: string,
+    pointId: string,
+    topK: number,
+    minScore: number,
+  ): Promise<Array<{ id: string; score: number }>> {
+    const source = [...this.points.values()].find(p => p.namespace === namespace && p.collection === collection && p.id === pointId);
+    if (!source) return [];
+    return [...this.points.values()]
+      .filter(p => p.namespace === namespace && p.collection === collection && p.id !== pointId)
+      .map(p => ({ id: p.id, score: cosineSimilarity(source.vector, p.vector) }))
+      .filter(r => r.score >= minScore)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, topK);
+  }
+}
+
+interface ConformanceHarness {
+  ctx: ToolContext;
+  sqlite: SqliteStore;
+}
+
+async function createConformanceHarness(dataDir: string): Promise<ConformanceHarness> {
+  mkdirSync(join(dataDir, 'backups'), { recursive: true });
+  const fileConfig = loadFileConfig(join(dataDir, 'config.json'));
+  const config: BrainConfig = deriveRuntimeConfig({
+    ...fileConfig,
+    data_dir: dataDir,
+    security: { ...fileConfig.security, expose_admin_tools: true },
+    pipeline: { ...fileConfig.pipeline, extraction_min_chars: 5 },
+  });
+  const logger = createTestLogger();
+  const metrics = {
+    incCounter: vi.fn(),
+    recordHistogram: vi.fn(),
+    setGauge: vi.fn(),
+  } as unknown as MetricsCollector;
+  const sqlite = new SqliteStore(dataDir);
+  await sqlite.init();
+  const embedding: EmbeddingProvider = {
+    provider: 'openai',
+    model: 'text-embedding-3-small',
+    dimensions: 16,
+    identity: 'openai/text-embedding-3-small@16',
+    embed: vi.fn(async (text: string) => fakeEmbeddingVector(text)),
+    embedBatch: vi.fn(async (texts: string[]) => texts.map(fakeEmbeddingVector)),
+    healthCheck: vi.fn(async () => true),
+  };
+  const storage = new StorageManager(sqlite, new InMemoryQdrantStub() as unknown as QdrantStore, embedding, metrics, config);
+  const extraction: ExtractionProvider = {
+    extractCandidates: vi.fn(async (content: string) => content.startsWith('multi:')
+      ? [
+        { content: 'Extracted database preference: PostgreSQL for relational workloads' },
+        { content: 'Extracted caching preference: Redis for ephemeral session cache' },
+      ]
+      : null),
+  };
+  const pipeline = new WritePipeline(config, storage, embedding, logger, extraction, metrics);
+  const search = new SearchService(config, storage, embedding, metrics, logger);
+  const backup = new BackupService(config, storage, logger);
+  const ctx: ToolContext = {
+    config,
+    storage,
+    embedding,
+    pipeline,
+    search,
+    backup,
+    health: {} as HealthService,
+    metrics,
+    logger,
+  };
+  return { ctx, sqlite };
+}
+
+async function seedRemember(ctx: ToolContext, content: string, extra: Record<string, unknown> = {}): Promise<string> {
+  const result = await handleTool(ctx, 'remember', { content, ...extra }, 'conformance-setup') as {
+    id?: string;
+    results?: Array<{ id: string }>;
+    error?: { message: string };
+  };
+  if (result.error) throw new Error(`seedRemember failed: ${result.error.message}`);
+  const id = result.id ?? result.results?.[0]?.id;
+  if (!id) throw new Error(`seedRemember returned no id for "${content}"`);
+  return id;
+}
+
+async function seedBootstrapThroughSection(ctx: ToolContext, lastSection: number): Promise<void> {
+  await handleTool(ctx, 'bootstrap', { action: 'start' }, 'conformance-setup');
+  for (let section = 1; section <= lastSection; section++) {
+    const result = await handleTool(ctx, 'bootstrap', {
+      action: 'submit',
+      section,
+      answers: `Section ${section} answer: Ada Lovelace works on analytical engines and software design.`,
+    }, 'conformance-setup') as { error?: { message: string } };
+    if (result.error) throw new Error(`seedBootstrapThroughSection(${section}) failed: ${result.error.message}`);
+  }
+}
+
+const PROFILE_FIXTURE = '## 1. Identity\nMy name is Ada Lovelace and I design analytical engines.\n\n## 11. Legacy\nIgnored legacy section.';
+
+const TOOL_RESULT_VARIANTS: Record<string, ToolResultVariant[]> = {
+  remember: [
+    { name: 'single', args: { content: 'User prefers dark mode in the code editor' } },
+    { name: 'multi', args: { content: 'multi: remember my database and caching preferences' } },
+  ],
+  recall: [
+    {
+      name: 'default',
+      setup: async ctx => { await seedRemember(ctx, 'User prefers dark mode in the code editor'); return {}; },
+      args: { query: 'dark mode code editor' },
+    },
+    {
+      name: 'follow_links',
+      setup: async ctx => {
+        const baseId = await seedRemember(ctx, 'User prefers dark mode in the code editor');
+        const neighborId = await seedRemember(ctx, 'Theme configuration lives in the user settings file');
+        await handleTool(ctx, 'relate', { action: 'add', from_id: baseId, to_id: neighborId, relation: 'refines' }, 'conformance-setup');
+        return {};
+      },
+      args: { query: 'dark mode code editor', follow_links: true },
+    },
+  ],
+  forget: [
+    {
+      name: 'delete',
+      operation: 'delete',
+      setup: async ctx => ({ id: await seedRemember(ctx, 'Temporary scratch note') }),
+      args: state => ({ id: state.id }),
+    },
+  ],
+  search: [
+    {
+      name: 'hybrid',
+      setup: async ctx => { await seedRemember(ctx, 'User prefers dark mode in the code editor'); return {}; },
+      args: { query: 'dark mode' },
+    },
+    {
+      name: 'fulltext',
+      setup: async ctx => { await seedRemember(ctx, 'User prefers dark mode in the code editor'); return {}; },
+      args: { query: 'dark mode', mode: 'fulltext' },
+    },
+    {
+      name: 'include_archived',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'Graphql federation migration notes', { retention_tier: 'T1' });
+        await handleTool(ctx, 'review', { action: 'archive', id }, 'conformance-setup');
+        return {};
+      },
+      args: { query: 'graphql', include_archived: true },
+    },
+  ],
+  tag: [
+    {
+      name: 'add_remove_pin',
+      operation: 'update',
+      setup: async ctx => ({ id: await seedRemember(ctx, 'Memory to curate with tags') }),
+      args: state => ({ id: state.id, add: ['curated'], pinned: true }),
+    },
+  ],
+  collections: [
+    { name: 'create', args: { action: 'create', name: 'projects' } },
+    {
+      name: 'delete',
+      setup: async ctx => { await handleTool(ctx, 'collections', { action: 'create', name: 'projects' }, 'conformance-setup'); return {}; },
+      args: { action: 'delete', name: 'projects' },
+    },
+    {
+      name: 'delete_force_nonempty',
+      operation: 'delete',
+      setup: async ctx => {
+        await handleTool(ctx, 'collections', { action: 'create', name: 'projects' }, 'conformance-setup');
+        await seedRemember(ctx, 'Project-specific memory', { collection: 'projects' });
+        return {};
+      },
+      args: { action: 'delete', name: 'projects', force: true },
+    },
+  ],
+  collections_list: [
+    {
+      name: 'default',
+      setup: async ctx => { await seedRemember(ctx, 'Memory in general collection'); return {}; },
+      args: {},
+    },
+  ],
+  category: [
+    {
+      name: 'set',
+      args: { action: 'set', name: 'coding-style', slot: 'coding-requirements', content: 'Always use strict TypeScript.' },
+    },
+    {
+      name: 'delete',
+      setup: async ctx => {
+        await handleTool(ctx, 'category', { action: 'set', name: 'coding-style', content: 'Always use strict TypeScript.' }, 'conformance-setup');
+        return {};
+      },
+      args: { action: 'delete', name: 'coding-style' },
+    },
+  ],
+  category_get: [
+    {
+      name: 'get',
+      setup: async ctx => {
+        await handleTool(ctx, 'category', { action: 'set', name: 'coding-style', slot: 'coding-requirements', content: 'Always use strict TypeScript.' }, 'conformance-setup');
+        return {};
+      },
+      args: { name: 'coding-style' },
+    },
+    {
+      name: 'list',
+      setup: async ctx => {
+        await handleTool(ctx, 'category', { action: 'set', name: 'coding-style', slot: 'coding-requirements', content: 'Always use strict TypeScript.' }, 'conformance-setup');
+        return {};
+      },
+      args: {},
+    },
+  ],
+  backup: [
+    {
+      name: 'create',
+      setup: async ctx => { await seedRemember(ctx, 'Backed-up memory'); return {}; },
+      args: { action: 'create' },
+    },
+    {
+      name: 'list',
+      setup: async ctx => { await ctx.backup.create(); return {}; },
+      args: { action: 'list' },
+    },
+    {
+      name: 'restore',
+      operation: 'restore',
+      setup: async ctx => {
+        await seedRemember(ctx, 'Memory captured in backup');
+        const info = await ctx.backup.create();
+        return { path: info.path };
+      },
+      args: state => ({ action: 'restore', path: state.path }),
+    },
+  ],
+  bootstrap: [
+    { name: 'start', args: { action: 'start' } },
+    {
+      name: 'start-complete',
+      setup: async ctx => { await seedBootstrapThroughSection(ctx, 10); return {}; },
+      args: { action: 'start' },
+    },
+    {
+      name: 'submit',
+      setup: async ctx => { await seedBootstrapThroughSection(ctx, 0); return {}; },
+      args: { action: 'submit', section: 1, answers: 'My name is Ada Lovelace and I am a software engineer.' },
+    },
+    {
+      name: 'submit-complete',
+      setup: async ctx => { await seedBootstrapThroughSection(ctx, 9); return {}; },
+      args: { action: 'submit', section: 10, answers: 'My current goal is to ship reliable software.' },
+    },
+    { name: 'status-empty', args: { action: 'status', namespace: 'unstarted' } },
+    {
+      name: 'status',
+      setup: async ctx => { await seedBootstrapThroughSection(ctx, 1); return {}; },
+      args: { action: 'status' },
+    },
+    {
+      name: 'reset',
+      setup: async ctx => { await seedBootstrapThroughSection(ctx, 1); return {}; },
+      args: { action: 'reset', section: 1, confirm: 'RESET' },
+    },
+  ],
+  import: [
+    { name: 'dry-run-profile', args: { format: 'profile', content: PROFILE_FIXTURE, dry_run: true } },
+    { name: 'dry-run-freeform', args: { format: 'freeform', content: 'First standalone fact.\n\nSecond standalone fact.', dry_run: true } },
+    { name: 'import-profile', args: { format: 'profile', content: PROFILE_FIXTURE } },
+    { name: 'import-freeform', args: { format: 'freeform', content: 'First standalone fact.\n\nSecond standalone fact.' } },
+  ],
+  revisions: [
+    {
+      name: 'revert',
+      operation: 'revert',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'Original architecture decision for the storage engine', { category: 'architecture' });
+        await ctx.storage.updateMemory(id, { content: 'Updated architecture decision for the storage engine' }, fakeEmbeddingVector('Updated architecture decision for the storage engine'));
+        return { id };
+      },
+      args: state => ({ action: 'revert', id: state.id, revision: 1 }),
+    },
+  ],
+  revisions_list: [
+    {
+      name: 'default',
+      operation: 'list',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'Original architecture decision for the storage engine', { category: 'architecture' });
+        await ctx.storage.updateMemory(id, { content: 'Updated architecture decision for the storage engine' }, fakeEmbeddingVector('Updated architecture decision for the storage engine'));
+        return { id };
+      },
+      args: state => ({ id: state.id }),
+    },
+  ],
+  review: [
+    {
+      name: 'keep',
+      operation: 'keep',
+      setup: async ctx => ({ id: await seedRemember(ctx, 'T1 memory due for review', { retention_tier: 'T1' }) }),
+      args: state => ({ action: 'keep', id: state.id }),
+    },
+    {
+      name: 'archive',
+      operation: 'archive',
+      setup: async ctx => ({ id: await seedRemember(ctx, 'T1 memory to archive', { retention_tier: 'T1' }) }),
+      args: state => ({ action: 'archive', id: state.id }),
+    },
+    {
+      name: 'restore',
+      operation: 'restore',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'T1 memory to archive and restore', { retention_tier: 'T1' });
+        await handleTool(ctx, 'review', { action: 'archive', id }, 'conformance-setup');
+        return { id };
+      },
+      args: state => ({ action: 'restore', id: state.id }),
+    },
+  ],
+  review_list: [
+    {
+      name: 'default',
+      setup: async ctx => { await seedRemember(ctx, 'T1 memory awaiting review', { retention_tier: 'T1' }); return {}; },
+      args: {},
+    },
+  ],
+  feedback: [
+    {
+      name: 'record',
+      operation: 'record',
+      setup: async ctx => ({ id: await seedRemember(ctx, 'Memory rated by the user') }),
+      args: state => ({ id: state.id, useful: true, query: 'rated memory', score: 0.9 }),
+    },
+  ],
+  relate: [
+    {
+      name: 'add',
+      operation: 'add',
+      setup: async ctx => ({
+        fromId: await seedRemember(ctx, 'PostgreSQL stores relational tables on disk'),
+        toId: await seedRemember(ctx, 'Redis caches ephemeral session keys in memory'),
+      }),
+      args: state => ({ action: 'add', from_id: state.fromId, to_id: state.toId, relation: 'refines' }),
+    },
+    {
+      name: 'remove',
+      operation: 'remove',
+      setup: async ctx => {
+        const fromId = await seedRemember(ctx, 'PostgreSQL stores relational tables on disk');
+        const toId = await seedRemember(ctx, 'Redis caches ephemeral session keys in memory');
+        await handleTool(ctx, 'relate', { action: 'add', from_id: fromId, to_id: toId, relation: 'refines' }, 'conformance-setup');
+        return { fromId, toId };
+      },
+      args: state => ({ action: 'remove', from_id: state.fromId, to_id: state.toId, relation: 'refines' }),
+    },
+  ],
+  relate_list: [
+    {
+      name: 'default',
+      operation: 'list',
+      setup: async ctx => {
+        const fromId = await seedRemember(ctx, 'PostgreSQL stores relational tables on disk');
+        const toId = await seedRemember(ctx, 'Redis caches ephemeral session keys in memory');
+        await handleTool(ctx, 'relate', { action: 'add', from_id: fromId, to_id: toId, relation: 'refines' }, 'conformance-setup');
+        return { fromId };
+      },
+      args: state => ({ id: state.fromId }),
+    },
+  ],
+  repair: [
+    {
+      name: 'from-qdrant-dry-run',
+      setup: async ctx => {
+        const id = randomUUID();
+        await ctx.storage.qdrant.upsert('global', 'general', id, fakeEmbeddingVector('Orphan vector'), {
+          content: 'Orphan vector missing from SQLite',
+          summary: 'Orphan vector',
+          type: 'semantic',
+          tags: [],
+          retention_tier: 'T2',
+          created_at: new Date().toISOString(),
+          last_accessed: new Date().toISOString(),
+        });
+        return {};
+      },
+      args: { mode: 'from-qdrant', dry_run: true },
+    },
+    {
+      name: 'from-qdrant',
+      setup: async ctx => {
+        const id = randomUUID();
+        await ctx.storage.qdrant.upsert('global', 'general', id, fakeEmbeddingVector('Orphan vector'), {
+          content: 'Orphan vector missing from SQLite',
+          summary: 'Orphan vector',
+          type: 'semantic',
+          tags: [],
+          retention_tier: 'T2',
+          created_at: new Date().toISOString(),
+          last_accessed: new Date().toISOString(),
+        });
+        return {};
+      },
+      args: { mode: 'from-qdrant', dry_run: false },
+    },
+    {
+      name: 're-embed-dry-run',
+      setup: async ctx => {
+        await seedRemember(ctx, 'Memory with a legacy embedding stamp');
+        ctx.storage.sqlite.setExpectedEmbeddingIdentity('openai/text-embedding-3-large@3072');
+        return {};
+      },
+      args: { mode: 're-embed', dry_run: true },
+    },
+    {
+      name: 're-embed',
+      setup: async ctx => {
+        await seedRemember(ctx, 'Memory with a legacy embedding stamp');
+        ctx.storage.sqlite.setExpectedEmbeddingIdentity('openai/text-embedding-3-large@3072');
+        return {};
+      },
+      args: { mode: 're-embed', dry_run: false },
+    },
+  ],
+  consolidate: [
+    {
+      name: 'list',
+      setup: async ctx => {
+        const now = new Date().toISOString();
+        const base = {
+          namespace: 'global', collection: 'general', type: 'semantic' as const, category: null,
+          tags: ['dedup'], source: 'cli' as const, importance: 0.5, retention_tier: 'T2' as const,
+          expires_at: null, decay_eligible: true, review_due: null, access_count: 0,
+          last_operation: 'ADD' as const, merged_from: null, archived: false, vector_synced: true,
+          pinned: false, origin: null, confidence: 1, created_at: now, updated_at: now, last_accessed: now,
+        };
+        const targetText = 'The deployment pipeline runs database migrations before starting application servers';
+        const sourceText = 'The deployment pipeline runs database migrations before starting the application servers';
+        const targetId = randomUUID();
+        await ctx.storage.writeMemory({ ...base, id: targetId, content: targetText, summary: 'Deploy runs migrations', checksum: 'chk-target' }, fakeEmbeddingVector(targetText));
+        await ctx.storage.writeMemory({ ...base, id: randomUUID(), content: sourceText, summary: 'Deploy runs migrations too', checksum: 'chk-source' }, fakeEmbeddingVector(sourceText));
+        return {};
+      },
+      args: { action: 'list' },
+    },
+    {
+      name: 'merge',
+      operation: 'merge',
+      setup: async ctx => {
+        const now = new Date().toISOString();
+        const base = {
+          namespace: 'global', collection: 'general', type: 'semantic' as const, category: null,
+          tags: ['dedup'], source: 'cli' as const, importance: 0.5, retention_tier: 'T2' as const,
+          expires_at: null, decay_eligible: true, review_due: null, access_count: 0,
+          last_operation: 'ADD' as const, merged_from: null, archived: false, vector_synced: true,
+          pinned: false, origin: null, confidence: 1, created_at: now, updated_at: now, last_accessed: now,
+        };
+        const targetId = randomUUID();
+        const sourceId = randomUUID();
+        await ctx.storage.writeMemory({ ...base, id: targetId, content: 'Canonical deployment note', summary: 'Canonical', checksum: 'chk-merge-target' }, fakeEmbeddingVector('Canonical deployment note'));
+        await ctx.storage.writeMemory({ ...base, id: sourceId, content: 'Duplicate deployment note', summary: 'Duplicate', checksum: 'chk-merge-source' }, fakeEmbeddingVector('Duplicate deployment note'));
+        return { targetId, sourceId };
+      },
+      args: state => ({ action: 'merge', target_id: state.targetId, source_ids: [state.sourceId] }),
+    },
+  ],
+};
+
+describe('MCP SDK client output-schema conformance (add-server-instructions-and-tool-metadata)', () => {
+  const allVariants = MCP_TOOL_DEFINITIONS.flatMap(tool =>
+    (TOOL_RESULT_VARIANTS[tool.name] ?? []).map(variant => ({ tool, variant })),
+  );
+
+  it('covers every registered tool and every action/mode enum value with at least one variant', () => {
+    expect(Object.keys(TOOL_RESULT_VARIANTS).sort()).toEqual(MCP_TOOL_DEFINITIONS.map(t => t.name).sort());
+
+    for (const tool of MCP_TOOL_DEFINITIONS) {
+      const variants = TOOL_RESULT_VARIANTS[tool.name] ?? [];
+      expect(variants.length, `${tool.name} must have at least one result variant`).toBeGreaterThan(0);
+
+      const operations = tool.inputSchema.properties.action?.enum
+        ?? (tool.name === 'repair' ? tool.inputSchema.properties.mode?.enum : undefined);
+      if (!operations) continue;
+
+      const defaultOperation = tool.name === 'repair' ? 'from-qdrant' : undefined;
+      for (const operation of operations) {
+        const covered = variants.some(v => {
+          if (typeof v.args === 'function') return v.operation === operation;
+          const actual = tool.name === 'repair'
+            ? (v.args.mode ?? defaultOperation)
+            : v.args.action;
+          return actual === operation;
+        });
+        expect(covered, `${tool.name} has no variant exercising "${operation}"`).toBe(true);
+      }
+    }
+  });
+
+  it.each(allVariants.map(({ tool, variant }) => [`${tool.name} :: ${variant.name}`, tool.name, variant] as const))(
+    'SDK client accepts %s',
+    async (_label, toolName, variant) => {
+      const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-conformance-'));
+      const { ctx, sqlite } = await createConformanceHarness(tempDir);
+      const server = buildMcpServer(ctx, { handle: vi.fn() } as unknown as ResourceHandler);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'conformance-client', version: '0.0.0' });
+
+      try {
+        await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+        const listed = await client.listTools();
+        const listedTool = listed.tools.find(t => t.name === toolName)!;
+        expect(listedTool.outputSchema).toBeDefined();
+
+        const state = (await variant.setup?.(ctx)) ?? {};
+        const args = typeof variant.args === 'function' ? variant.args(state) : variant.args;
+
+        // The SDK client's own AJV validator runs inside callTool and throws
+        // on any mismatch between structuredContent and the declared schema.
+        const result = await client.callTool({ name: toolName, arguments: args });
+        expect(result.isError, `${toolName} (${variant.name}) returned a tool error: ${JSON.stringify(result.content)}`).not.toBe(true);
+        expect(result.structuredContent, `${toolName} (${variant.name}) must return structuredContent`).toBeDefined();
+      } finally {
+        await client.close();
+        await server.close();
+        sqlite.close();
+        rmSync(tempDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('a failing call returns isError: true with no structuredContent and no client schema error', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-conformance-err-'));
+    const { ctx, sqlite } = await createConformanceHarness(tempDir);
+    const server = buildMcpServer(ctx, { handle: vi.fn() } as unknown as ResourceHandler);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'conformance-client', version: '0.0.0' });
+
+    try {
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+      await client.listTools();
+
+      const missingId = randomUUID();
+      const result = await client.callTool({ name: 'forget', arguments: { id: missingId } }, CallToolResultSchema);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toBeUndefined();
+      const blocks: unknown[] = Array.isArray(result.content) ? result.content : [];
+      const [block] = blocks;
+      const text = block !== null && typeof block === 'object' && 'text' in block && typeof block.text === 'string'
+        ? block.text
+        : '{}';
+      const payload = JSON.parse(text) as { error?: { code?: string; message?: string } };
+      expect(payload.error?.code).toBe('NOT_FOUND');
+      expect(payload.error?.message).toContain(missingId);
+    } finally {
+      await client.close();
+      await server.close();
+      sqlite.close();
+      rmSync(tempDir, { recursive: true, force: true });
     }
   });
 });

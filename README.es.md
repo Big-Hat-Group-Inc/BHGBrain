@@ -1837,7 +1837,7 @@ El servidor ejecuta un trabajo de limpieza programado (por defecto: diariamente 
 
 1. **Identificar memorias expiradas:** Consultar SQLite para todas las memorias donde `decay_eligible = true` Y `expires_at < now()`. Solo `T2`/`T3` son elegibles para archivar-y-eliminar directamente:
    - `T0` siempre se excluye (T0 nunca es elegible para decaimiento).
-   - `T1` nunca se elimina directamente. Las memorias `T1` expiradas o con `review_due` vencido se muestran como **candidatas de revisión** en el resultado de GC, para que un operador decida si promoverlas, volver a guardarlas o eliminarlas manualmente — o, vía MCP, listarlas y disposicionarlas con la herramienta `review` (`action: "list"` / `"keep"` / `"archive"`; ver [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp)).
+   - `T1` nunca se elimina directamente. Las memorias `T1` expiradas o con `review_due` vencido se muestran como **candidatas de revisión** en el resultado de GC, para que un operador decida si promoverlas, volver a guardarlas o eliminarlas manualmente — o, vía MCP, listarlas con `review_list` y disposicionarlas con la herramienta `review` (`action: "keep"` / `"archive"`; ver [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp)).
 
 2. **Archivar antes de eliminar (si está habilitado):** Para cada candidata `T2`/`T3`, se escribe un registro de resumen en la tabla `memory_archive` y se registra un evento de auditoría `ARCHIVE` distinto:
 
@@ -1890,7 +1890,7 @@ memory_revisions {
 
 Solo las memorias T0 tienen historial de revisiones. El embedding vectorial en Qdrant siempre refleja solo el contenido actual.
 
-El historial de revisiones se puede leer con la herramienta `revisions` (`action: "list"`) o el recurso `memory://{id}/revisions`, más reciente primero. `revisions` (`action: "revert"`) restaura el contenido de una memoria a una revisión anterior elegida — re-generando el embedding, re-insertando el vector, y anexando (sin reescribir) el propio revert como una nueva entrada del historial — y registra un evento de auditoría `REVISE` con la revisión de origen. Vea [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp) y [Recursos MCP](#recursos-mcp).
+El historial de revisiones se puede leer con la herramienta `revisions_list` o el recurso `memory://{id}/revisions`, más reciente primero. `revisions` (`action: "revert"`) restaura el contenido de una memoria a una revisión anterior elegida — re-generando el embedding, re-insertando el vector, y anexando (sin reescribir) el propio revert como una nueva entrada del historial — y registra un evento de auditoría `REVISE` con la revisión de origen. Vea [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp) y [Recursos MCP](#recursos-mcp).
 
 #### Marcado de Obsolescencia (Paso de Consolidación)
 
@@ -3199,7 +3199,7 @@ Respuesta:
 los `results` de `recall` — `truncated: true` marca una respuesta que tuvo que omitir
 revisiones finales (más antiguas) en una memoria con un historial largo.
 
-Para un cliente stdio sin soporte de recursos, use en su lugar la acción `list` de la herramienta `revisions` (los mismos datos — ver [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp)).
+Para un cliente stdio sin soporte de recursos, use en su lugar la herramienta `revisions_list` (los mismos datos — ver [Referencia de Herramientas MCP](#referencia-de-herramientas-mcp)).
 
 ---
 
@@ -3431,18 +3431,39 @@ Las herramientas de escritura cuyos cambios pueden deshacerse o reaplicarse medi
 las herramientas del servidor son `destructiveHint: false` (`tag`, `feedback`,
 `relate`, `repair`).
 
-**outputSchema:** `recall`, `search`, `remember` y las cinco herramientas de solo
-lectura (`collections_list`, `category_get`, `revisions_list`, `review_list`,
-`relate_list`) declaran un `outputSchema` que describe la forma de su
-`structuredContent`, de modo que los clientes MCP pueden validar los resultados en
-lugar de solo parsear el bloque de texto como JSON. Las formas de resultado de las
-demás herramientas de escritura dependen de la acción y aún no están descritas por esquema.
+**Instrucciones del servidor:** en ambos transportes (stdio y Streamable HTTP `/mcp`),
+el servidor devuelve una cadena `instructions` en el resultado `initialize` de MCP
+(1.272 caracteres, presupuesto ≤ 1.500). Le indica al modelo qué almacena BHGBrain,
+que llame a `recall` antes de responder preguntas que dependan de sesiones anteriores,
+que prefiera `search` para coincidencia de palabras clave/texto completo, un modo
+específico o memorias archivadas, que guarde hechos y decisiones duraderos con
+`remember` (no charla transitoria ni secretos), que un `remember` que corrige puede
+reemplazar una memoria anterior, y que las acciones destructivas requieren la solicitud
+del usuario. También indica los **valores predeterminados de namespace**: `remember`,
+`recall`, `search`, `collections`, `collections_list`, `review_list` y `consolidate`
+usan `global` por defecto; `bootstrap` e `import` usan `profile` (pasa
+`namespace: "profile"` a `recall`/`search` para encontrar lo que guardaron);
+`forget`, `tag`, `revisions`, `revisions_list`, `review`, `feedback`, `relate` y
+`relate_list` buscan por `id` sin argumento de namespace; `category`, `category_get`,
+`backup` y `repair` no están acotados por namespace.
+
+**outputSchema:** todas las herramientas declaran un `outputSchema` con raíz
+`type: "object"` que describe la forma de su `structuredContent`, de modo que los
+clientes MCP pueden validar y tipar los resultados en lugar de solo parsear el bloque
+de texto como JSON. Las herramientas con una sola forma de resultado usan un esquema
+de objeto simple; las cuyo resultado varía según la acción, el modo o la opción
+(`collections`, `category`, `category_get`, `backup`, `bootstrap`, `import`, `review`,
+`relate`, `repair`, `consolidate`) usan `anyOf` con una rama titulada por forma (nunca
+`oneOf`, porque formas como `create` y `delete` de `collections` se solapan). Cada rama
+deja `additionalProperties` abierto. Una prueba de conformidad con un cliente SDK llama
+a cada herramienta para cada forma de resultado distinta, y el tamaño de la carga
+serializada de `tools/list` está limitado por una prueba.
 
 ---
 
 ### `remember` — Almacenar una Memoria
 
-Almacena contenido en BHGBrain con deduplicación automática, normalización, embedding y clasificación por nivel.
+Almacena un hecho, decisión o preferencia duradera para sesiones futuras con deduplicación automática, normalización, embedding y clasificación por nivel. Úsalo para conocimiento duradero del usuario o del proyecto, no para charla transitoria ni secretos; una corrección puede reemplazar una memoria anterior. Usa por defecto el namespace `global` y la colección `general`. Por MCP devuelve `{ "results": [{ "id", "summary", "type", "operation", "merged_with_id"?, "created_at" }] }`.
 
 **Entrada:**
 
@@ -3562,7 +3583,7 @@ array y objeto antes de habilitar `extraction_enabled`.
 
 ### `recall` — Recall Semántico
 
-Recupera las memorias más relevantes para una consulta usando búsqueda de similitud semántica (vectorial) con filtrado opcional.
+Recupera memorias activas por similitud semántica (vectorial) a una consulta en lenguaje natural, filtradas opcionalmente por colección, tipo, etiquetas, rango de fechas o enlaces de un salto. Prefiere `recall` antes de responder preguntas que dependan de sesiones anteriores; usa [`search`](#search--búsqueda-multi-modo) cuando necesites palabras clave, modos de texto completo/híbrido o memorias archivadas. Namespace predeterminado: `global`. Devuelve `{ "results": [...], "truncated" }`.
 
 **Entrada:**
 
@@ -3633,7 +3654,7 @@ acotar la consulta o reducir `limit`.
 
 ### `forget` — Eliminar una Memoria
 
-Elimina permanentemente una memoria específica por su UUID. Elimina tanto de SQLite como de Qdrant. Crea una entrada en el log de auditoría.
+Elimina permanentemente una memoria y su vector por UUID, sin archivo, creando una entrada de auditoría. Úsala solo cuando el usuario pida eliminar una memoria concreta; para eliminar una colección entera usa `collections` con `action: "delete"`. Encuentra la memoria por ID en todos los namespaces (sin argumento `namespace`). Devuelve `{ "deleted", "id" }`.
 
 **Entrada:**
 
@@ -3656,7 +3677,7 @@ Devuelve el error `NOT_FOUND` si el ID no existe o ya está archivado.
 
 ### `search` — Búsqueda Multi-Modo
 
-Busca memorias usando modos semántico, de texto completo o híbrido. Ofrece más control que `recall` y admite límites de resultados más altos.
+Busca memorias en modo `semantic`, `fulltext` (palabra clave/BM25) o `hybrid` (predeterminado), opcionalmente con `include_archived: true` para añadir coincidencias de resúmenes archivados. Prefiere `search` para términos exactos, un modo elegido o memorias archivadas; usa [`recall`](#recall--recall-semántico) para búsqueda semántica con filtros de tipo/etiqueta o vecinos enlazados. Namespace predeterminado: `global`. Devuelve `{ "results": [...], "degraded", "truncated" }`.
 
 **Entrada:**
 
@@ -3677,7 +3698,7 @@ Busca memorias usando modos semántico, de texto completo o híbrido. Ofrece má
 
 ### `tag` — Gestionar Etiquetas
 
-Añade o elimina etiquetas de una memoria, y/o la fija o desfija. Las etiquetas y el estado de fijado se actualizan atómicamente; el contenido y el embedding de la memoria no se ven afectados.
+Añade o elimina etiquetas de una memoria existente, o la fija/desfija para `memory://inject` sin cambiar su contenido ni su embedding. Úsala para organizar y curar memorias tras guardarlas; los cambios son reversibles (`destructiveHint: false`). Encuentra la memoria por ID en todos los namespaces. Devuelve `{ "id", "tags" }` con la lista de etiquetas actualizada.
 
 **Entrada:**
 
@@ -3703,8 +3724,7 @@ Devuelve `INVALID_INPUT` si añadir etiquetas excedería el límite de 20 etique
 
 ### `collections` — Gestionar Colecciones
 
-Crea o elimina colecciones dentro de un namespace. Para listar colecciones, usa la
-herramienta de solo lectura [`collections_list`](#collections_list--listar-colecciones).
+Gestiona colecciones de memorias en un namespace (predeterminado: `global`). `action: "create"` registra una colección para `remember` o `import`; `action: "delete"` la elimina (pasa `force: true` para eliminar permanentemente también sus memorias). Devuelve `{ "ok", "namespace", "name" }` en `create`, más `deleted_memory_count` en `delete`. Para listar colecciones y recuentos, usa [`collections_list`](#collections_list--listar-colecciones).
 
 **Entrada:**
 
@@ -3740,8 +3760,10 @@ herramienta de solo lectura [`collections_list`](#collections_list--listar-colec
 
 ### `collections_list` — Listar Colecciones
 
-Solo lectura (`readOnlyHint: true`). Lista las colecciones de un namespace con su
-recuento de memorias activas. Declara un `outputSchema`.
+Solo lectura (`readOnlyHint: true`). Lista las colecciones de un namespace
+(predeterminado: `global`) con su recuento de memorias activas. Úsala antes de crear
+una colección o elegir un filtro `collection` para `remember`, `recall` o `search`.
+Devuelve `{ "collections": [{ "name", "count" }], "truncated" }`.
 
 **Entrada:**
 
@@ -3796,7 +3818,8 @@ o listarlas todas, usa la herramienta de solo lectura
 
 Solo lectura (`readOnlyHint: true`). Lee el contenido completo de una categoría cuando
 se indica `name`, o lista todas las categorías con vistas previas de 200 caracteres
-cuando se omite `name`. Declara un `outputSchema`.
+cuando se omite `name`. Úsala para consultar reglas vigentes antes de aplicarlas o
+actualizarlas con `category`.
 
 **Entrada:**
 
@@ -3894,7 +3917,7 @@ La retención de archivos de copia de seguridad (`backup.retention.max_count`/`m
 
 ### `bootstrap` — Incorporación Interactiva
 
-Conduce una entrevista con estado de 10 secciones para construir tu perfil de trabajo. Admite pausar/reanudar entre sesiones.
+Ejecuta la entrevista de incorporación con estado de 10 secciones que guarda memorias de perfil (namespace predeterminado: `profile` — pasa `namespace: "profile"` a `recall` o `search` para leer las respuestas guardadas). Admite pausar/reanudar entre sesiones. `start`/`submit` devuelven la sección actual/siguiente con preguntas y progreso (o un resumen de finalización), `status` devuelve progreso `{ "exists", ... }` (con `last_updated` nullable), y `reset` devuelve `{ "section", "message", "memories_removed" }`.
 
 **Entrada:**
 
@@ -3921,6 +3944,7 @@ Conduce una entrevista con estado de 10 secciones para construir tu perfil de tr
   "current_section": 1,
   "title": "Identity & Role",
   "questions": ["What is your full name...?", "..."],
+  "instructions": "Answer the questions for Section 1: Identity & Role. Then call bootstrap with action: \"submit\", section: 1, and your answers.",
   "progress": { "complete": 0, "total": 10 }
 }
 ```
@@ -3934,7 +3958,7 @@ Conduce una entrevista con estado de 10 secciones para construir tu perfil de tr
 
 ### `import` — Importación de Perfil por Lotes
 
-Importa un perfil estructurado o un documento de formato libre como memorias discretas de una sola vez.
+Importa un documento `profile` de 10 secciones o `freeform` como memorias discretas, dividiendo texto largo. Namespace predeterminado: `profile` (pasa `namespace: "profile"` a `recall` o `search` para encontrarlas). Devuelve `{ "dry_run", "format", "memories_created", "duplicates_skipped", "collections", "sections_processed"?, "sections_ignored"?, "previews"? (dry run), "failed"?, "failures"? }`.
 
 **Entrada:**
 
@@ -3962,7 +3986,22 @@ Importa un perfil estructurado o un documento de formato libre como memorias dis
 - `format: "profile"` reconoce encabezados de sección `## N.` y mapea cada uno a la colección, el nivel, el tipo, la importancia y las etiquetas correctas.
 - `format: "freeform"` divide por encabezados y límites de párrafo con metadatos por defecto (colección: `general`, nivel: `T2`).
 - Se aplica deduplicación vía el pipeline de escritura existente — reimportar contenido idéntico produce `NOOP`, pero contenido que invalida, contradice o coincide estrechamente con una memoria existente puede `DELETE`arla o actualizarla (`UPDATE`, sobrescribir), por lo que `import` está anotada con `destructiveHint: true` (usa `dry_run: true` para previsualizar).
-- `dry_run: true` devuelve vistas previas de memorias sin ninguna escritura.
+- `dry_run: true` devuelve vistas previas de memorias sin ninguna escritura:
+
+  ```json
+  {
+    "dry_run": true,
+    "format": "profile",
+    "memories_created": 1,
+    "duplicates_skipped": 0,
+    "collections": ["identity"],
+    "sections_processed": 1,
+    "sections_ignored": [11],
+    "previews": [
+      { "content_snippet": "My name is Ada Lovelace...", "collection": "identity", "type": "semantic", "retention_tier": "T0", "tags": ["identity", "role", "profile"], "section": 1 }
+    ]
+  }
+  ```
 - Los encabezados numerados fuera de las 10 secciones mapeadas al almacenamiento (p. ej. un documento escrito contra una plantilla de 12 secciones más antigua) no se descartan silenciosamente — sus números se reportan en `sections_ignored` para que sepas que se omitió contenido en lugar de perderlo sin aviso.
 - Si [`remember`](#remember--almacenar-una-memoria) rechazó tu contenido por exceder `pipeline.long_content_threshold_chars`, usa `import` con `format: "freeform"` aquí en su lugar — divide el documento por límites de encabezado/párrafo e incrusta cada fragmento de forma independiente, evitando el problema del vector único y mezclado contra el que protege el umbral de `remember`.
 - Un fragmento analizado más largo que `import.max_chunk_chars` (predeterminado `8000`) se divide determinísticamente en piezas de ese tamaño en caracteres, en lugar de incrustarse como un fragmento sobredimensionado o rechazarse por completo — cada pieza sigue convirtiéndose en su propio candidato a memoria.
@@ -4004,7 +4043,7 @@ Revierte el contenido de una memoria a una revisión anterior. La visibilidad po
 
 ### `revisions_list` — Listar Revisiones de una Memoria
 
-Solo lectura (`readOnlyHint: true`). Lista el historial de revisiones de una memoria, de la más reciente a la más antigua. Declara un `outputSchema`.
+Solo lectura (`readOnlyHint: true`). Lista el historial de revisiones de una memoria, de la más reciente a la más antigua, con el contenido histórico completo de cada revisión. Llámala antes de `revisions` con `action: "revert"` para elegir un número de revisión. Devuelve `{ "id", "revisions": [...], "truncated" }`.
 
 **Entrada:**
 
@@ -4082,7 +4121,7 @@ Recrea una memoria activa a partir del resumen y las etiquetas conservados en el
 
 ### `review_list` — Listar la Cola de Revisión
 
-Solo lectura (`readOnlyHint: true`). Lista memorias T1 no archivadas pendientes de revisión en un namespace, de vencimiento más antiguo primero. Declara un `outputSchema`.
+Solo lectura (`readOnlyHint: true`). Lista memorias T1 no archivadas pendientes de revisión en un namespace (predeterminado: `global`), de vencimiento más antiguo primero, con paginación por cursor. Úsala para encontrar memorias que `keep` o `archive` con `review`. Devuelve `{ "items": [...], "cursor" }`.
 
 **Entrada:**
 
@@ -4222,7 +4261,7 @@ referencia colgante a una memoria inexistente. No se registra ninguna nueva
 
 ### `relate_list` — Listar Enlaces de una Memoria
 
-Solo lectura (`readOnlyHint: true`). Lista los bordes tipados conectados a una memoria. Declara un `outputSchema`.
+Solo lectura (`readOnlyHint: true`). Lista los bordes tipados conectados a una memoria, en ambas direcciones por defecto, filtrados opcionalmente por `relation` o `direction`. Funciona con memorias activas y archivadas. Devuelve `{ "id", "links": [...] }`.
 
 **Entrada:**
 
@@ -4296,10 +4335,10 @@ difiere del `embedding.provider`/`embedding.model` activo — ver
   "points_scanned": 47,
   "already_in_sqlite": 12,
   "skipped_no_content": 3,
-  "recovered": 32,
-  "errors": 0
+  "recovered": 32
 }
 ```
+Cuando se pasa `device_id`, `device_id_filter` contiene ese ID y `all_devices` es `false`, y `skipped_device_filter` indica cuántos puntos omitió el filtro. `errors` se omite cuando está vacío, o es un array de cadenas de error (`["Failed to insert ...: ..."]`) cuando falló alguna página o fila.
 
 **Notas:**
 - Solo los puntos con `content` en su payload de Qdrant pueden recuperarse. Las memorias pre-1.3 sin contenido en Qdrant se reportan como `skipped_no_content`.
@@ -4308,7 +4347,22 @@ difiere del `embedding.provider`/`embedding.model` activo — ver
 - Pasar tanto `device_id` como `all_devices: true` se rechaza como entrada inválida.
 - Después de la recuperación, ejecuta `npm run build` y reinicia el servidor si es necesario. Las memorias recuperadas están inmediatamente disponibles para búsqueda y recall.
 
-**Salida (`mode: "re-embed"`):**
+**Salida (`mode: "re-embed"`, `dry_run: true`):**
+
+```json
+{
+  "mode": "re-embed",
+  "dry_run": true,
+  "active_identity": "openai/text-embedding-3-small@1536",
+  "expected_identity": "openai/text-embedding-3-large@3072",
+  "include_legacy": false,
+  "would_re_embed": 118
+}
+```
+
+(`expected_identity` es `null` cuando aún no se ha adoptado ninguna identidad.)
+
+**Salida (`mode: "re-embed"`, `dry_run: false`):**
 
 ```json
 {
@@ -4394,7 +4448,7 @@ siguiente llamada a `list` usando ese cursor.
 **Salida (`action: "merge"`):**
 
 ```json
-{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
+{ "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [], "failures": [] }
 ```
 
 Si tiene éxito, los `tags` del objetivo pasan a ser la unión de sus propias etiquetas y las de todos los orígenes, su `importance` pasa a ser el máximo entre el objetivo y todos los orígenes, y su campo `merged_from` registra cada id de origen fusionado (separados por comas, añadidos a cualquier valor previo — una memoria puede ser objetivo de más de una consolidación a lo largo de su vida). Cada origen se archiva mediante la misma transición que usa la acción `archive` de `review`: se eliminan el vector y los enlaces, solo se conservan resumen/etiquetas/nivel en `memory_archive`, y se registra un evento de auditoría `ARCHIVE` con `action: "consolidate"` y `merged_into` señalando el objetivo. Tampoco se guarda instantánea de los `tags`/`importance` previos del objetivo, por lo que `consolidate` está anotada con `destructiveHint: true` — el contenido completo de los orígenes no se puede recuperar mediante las herramientas del servidor (`review restore` devuelve solo un stub de resumen). Se rechaza con `INVALID_INPUT` si `target_id` aparece en `source_ids` o si un origen pertenece a un namespace/colección distinto al del objetivo (en ese caso no se archiva nada), y con `NOT_FOUND` si un id de origen nunca existió. Un origen ya archivado se omite silenciosamente en lugar de rechazarse, de modo que reintentar una llamada `merge` que tuvo éxito parcial es seguro. Si el archivado de un origen falla a mitad de camino, los arrays `merged`/`failed` de la respuesta distinguen qué tuvo éxito y qué no — el origen fallido queda activo, no archivado y sin eliminar a la vez.
