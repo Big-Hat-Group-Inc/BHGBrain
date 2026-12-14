@@ -18,7 +18,10 @@ describe('createHttpServer', () => {
     overrides?: {
       trustProxy?: false | number | string[];
       rateLimitRpm?: number;
-      mcpSession?: { idle_timeout_ms?: number; max_sessions?: number; sweep_interval_ms?: number };
+      host?: string;
+      requireLoopback?: boolean;
+      allowedOrigins?: string[];
+      allowedHosts?: string[];
     },
   ): BrainConfig {
     return {
@@ -36,17 +39,12 @@ describe('createHttpServer', () => {
       transport: {
         http: {
           enabled: true,
-          host: '127.0.0.1',
+          host: overrides?.host ?? '127.0.0.1',
           port: 3721,
           bearer_token_env: 'BHGBRAIN_TOKEN',
           keep_alive_timeout_ms: 65000,
           headers_timeout_ms: 66000,
           request_timeout_ms: 300000,
-          mcp_session: {
-            idle_timeout_ms: overrides?.mcpSession?.idle_timeout_ms ?? 30 * 60_000,
-            max_sessions: overrides?.mcpSession?.max_sessions ?? 1000,
-            sweep_interval_ms: overrides?.mcpSession?.sweep_interval_ms ?? 60_000,
-          },
         },
         stdio: { enabled: true },
       },
@@ -85,8 +83,10 @@ describe('createHttpServer', () => {
       },
       search: { hybrid_weights: { semantic: 0.7, fulltext: 0.3 } },
       security: {
-        require_loopback_http: true,
+        require_loopback_http: overrides?.requireLoopback ?? true,
         allow_unauthenticated_http: !authRequired,
+        ...(overrides?.allowedOrigins !== undefined ? { allowed_origins: overrides.allowedOrigins } : {}),
+        ...(overrides?.allowedHosts !== undefined ? { allowed_hosts: overrides.allowedHosts } : {}),
         log_redaction: true,
         rate_limit_rpm: overrides?.rateLimitRpm ?? 100,
         rate_limit_max_buckets: 10_000,
@@ -104,7 +104,7 @@ describe('createHttpServer', () => {
       auto_summarize: true,
       // See the identical cast in embedding/index.test.ts's createConfig:
       // this fixture only needs the sections the HTTP transport tests
-      // actually exercise (auth, rate limiting, MCP session bounds, etc.).
+      // actually exercise (auth, rate limiting, /mcp behavior, etc.).
     } as unknown as BrainConfig;
   }
 
@@ -122,8 +122,17 @@ describe('createHttpServer', () => {
       recordHistogram: (name: string, value: number) => void;
     }>;
     resources?: { handle: (uri: string) => Promise<unknown> };
+    authToken?: string | null;
   }) {
-    process.env.BHGBRAIN_TOKEN = 'secret-token';
+    if (overrides && 'authToken' in overrides) {
+      if (overrides.authToken === null) {
+        delete process.env.BHGBRAIN_TOKEN;
+      } else {
+        process.env.BHGBRAIN_TOKEN = overrides.authToken;
+      }
+    } else {
+      process.env.BHGBRAIN_TOKEN = 'secret-token';
+    }
     handleToolMock.mockClear();
 
     const { createHttpServer } = await import('./http.js');
@@ -156,14 +165,14 @@ describe('createHttpServer', () => {
     };
     const resources = overrides?.resources ?? { handle: vi.fn(async (uri: string) => ({ uri })) };
 
-    const { app, mcpSessions } = createHttpServer(
+    const { app, mcp } = createHttpServer(
       config,
       ctx as never,
       resources as never,
       logger as never,
     );
 
-    return { app, resources, mcpSessions, metrics: ctx.metrics, logger };
+    return { app, resources, mcp, metrics: ctx.metrics, logger };
   }
 
   afterEach(() => {
@@ -559,6 +568,199 @@ describe('createHttpServer', () => {
     });
   });
 
+  // validate-http-origin-and-host (BIG-1262) tasks 2.5 and 3.1-3.3.
+  describe('Origin and Host validation (validate-http-origin-and-host)', () => {
+    const MCP_ACCEPT = 'application/json, text/event-stream';
+
+    function initializeBody() {
+      return {
+        jsonrpc: '2.0' as const,
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '0.0.0' },
+        },
+      };
+    }
+
+    it('refuses a foreign Origin with 403 before auth (no 401, no auth_failed log) and still stamps X-Request-Id (task 2.5)', async () => {
+      const { app, logger } = await buildApp(createConfig(false, true));
+      handleToolMock.mockClear();
+
+      const res = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://attacker.example:3721')
+        .send({ query: 'anything' });
+
+      expect(res.status).toBe(403);
+      expect(res.headers['x-request-id']).toBeTruthy();
+      expect(res.body).toEqual({
+        error: { code: 'FORBIDDEN', message: expect.stringContaining('security.allowed_origins'), retryable: false },
+      });
+      expect(handleToolMock).not.toHaveBeenCalled();
+      const events = logger.warn.mock.calls.map(call => (call[0] as { event?: string }).event);
+      expect(events).toContain('origin_rejected');
+      expect(events).not.toContain('auth_failed');
+    });
+
+    it('refuses a foreign Origin on /mcp, /tool/recall, /resource and /health/live with no token, running no handler (task 3.1)', async () => {
+      const checkLiveness = vi.fn(() => ({ status: 'ok' as const, uptime_seconds: 1 }));
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app, mcp } = await buildApp(createConfig(false, false), {
+        authToken: null,
+        health: { check: vi.fn(), checkLiveness },
+        resources: { handle: resourcesHandle },
+      });
+      handleToolMock.mockClear();
+      const handlePost = vi.spyOn(mcp, 'handlePost');
+
+      const mcpRes = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Origin', 'http://attacker.example:3721')
+        .send(initializeBody());
+      expect(mcpRes.status).toBe(403);
+      expect(mcpRes.body.error.code).toBe('FORBIDDEN');
+      expect(handlePost).not.toHaveBeenCalled();
+
+      const toolRes = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://attacker.example:3721')
+        .send({ query: 'anything' });
+      expect(toolRes.status).toBe(403);
+      expect(toolRes.body.error.code).toBe('FORBIDDEN');
+      expect(handleToolMock).not.toHaveBeenCalled();
+
+      const resourceRes = await request(app)
+        .get('/resource')
+        .query({ uri: 'memory://list' })
+        .set('Origin', 'http://attacker.example:3721');
+      expect(resourceRes.status).toBe(403);
+      expect(resourceRes.body.error.code).toBe('FORBIDDEN');
+      expect(resourcesHandle).not.toHaveBeenCalled();
+
+      const liveRes = await request(app)
+        .get('/health/live')
+        .set('Origin', 'http://attacker.example:3721');
+      expect(liveRes.status).toBe(403);
+      expect(liveRes.body.error.code).toBe('FORBIDDEN');
+      expect(checkLiveness).not.toHaveBeenCalled();
+    });
+
+    it.each(['http://localhost.attacker.example', 'http://127.0.0.1.attacker.example', 'null'])(
+      'refuses Origin %s with 403',
+      async (origin) => {
+        const { app } = await buildApp(createConfig(false, false), { authToken: null });
+        const res = await request(app).get('/health/live').set('Origin', origin);
+        expect(res.status).toBe(403);
+        expect(res.body.error.code).toBe('FORBIDDEN');
+      },
+    );
+
+    it.each([
+      { bindHost: '127.0.0.1', requireLoopback: true },
+      { bindHost: '0.0.0.0', requireLoopback: false },
+    ])('refuses a rebinding GET /resource with Host: attacker.example:3721 and no Origin on $bindHost bind with no token (task 3.2)', async ({ bindHost, requireLoopback }) => {
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app } = await buildApp(
+        createConfig(false, false, { host: bindHost, requireLoopback }),
+        { authToken: null, resources: { handle: resourcesHandle } },
+      );
+
+      const res = await request(app)
+        .get('/resource?uri=memory://list')
+        .set('Host', 'attacker.example:3721');
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(resourcesHandle).not.toHaveBeenCalled();
+    });
+
+    it('exempts /health/live and /health/ready from the Host rule with no token (task 2.3)', async () => {
+      const { app } = await buildApp(createConfig(false, false), { authToken: null });
+
+      const live = await request(app).get('/health/live').set('Host', '10.0.0.12:3721');
+      expect(live.status).toBe(200);
+      expect(live.body.status).toBe('ok');
+
+      const ready = await request(app).get('/health/ready').set('Host', '10.0.0.12:3721');
+      expect(ready.status).toBe(200);
+      expect(ready.body.ready).toBe(true);
+    });
+
+    it('serves an authenticated request with an arbitrary Host when allowed_hosts is empty (task 3.3)', async () => {
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app } = await buildApp(
+        createConfig(false, true, { allowedHosts: [] }),
+        { resources: { handle: resourcesHandle } },
+      );
+
+      const res = await request(app)
+        .get('/resource?uri=memory://list')
+        .set('Host', 'arbitrary-proxy-name.example:3721')
+        .set('Authorization', 'Bearer secret-token');
+
+      expect(res.status).toBe(200);
+      expect(resourcesHandle).toHaveBeenCalledWith('memory://list');
+    });
+
+    it('enforces Host on /mcp when a token and a non-empty allowed_hosts list are set', async () => {
+      const { app } = await buildApp(createConfig(false, true, { allowedHosts: ['bhgbrain'] }));
+
+      const refused = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Host', 'other.example')
+        .set('Authorization', 'Bearer secret-token')
+        .send(initializeBody());
+      expect(refused.status).toBe(403);
+      expect(refused.body.error.code).toBe('FORBIDDEN');
+
+      const allowed = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Host', 'bhgbrain:3721')
+        .set('Authorization', 'Bearer secret-token')
+        .send(initializeBody());
+      expect(allowed.status).toBe(200);
+    });
+
+    it('serves allow-listed origins and loopback origins without config changes for CLI clients', async () => {
+      handleToolMock.mockResolvedValue({ ok: true });
+      const { app } = await buildApp(
+        createConfig(false, false, { allowedOrigins: ['https://tools.example'] }),
+        { authToken: null },
+      );
+
+      const cli = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .send({ query: 'hello' });
+      expect(cli.status).toBe(200);
+
+      const loopback = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://localhost:5173')
+        .send({ query: 'hello' });
+      expect(loopback.status).toBe(200);
+
+      const listed = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'https://tools.example')
+        .send({ query: 'hello' });
+      expect(listed.status).toBe(200);
+    });
+  });
+
   // harden-http-server-lifecycle task 6.3: header hygiene.
   describe('security headers (task 6.3)', () => {
     it('sends no X-Powered-By and sends X-Content-Type-Options: nosniff', async () => {
@@ -669,26 +871,6 @@ describe('createHttpServer /mcp routes', () => {
     delete process.env.BHGBRAIN_TOKEN;
   });
 
-  it('creates a session on initialize and accepts a follow-up request with the session id (3.2)', async () => {
-    const { app } = await buildApp(createConfig(false, true));
-
-    const initRes = await initializeSession(app);
-    expect(initRes.status).toBe(200);
-    const sessionId = initRes.headers['mcp-session-id'];
-    expect(sessionId).toBeTruthy();
-    expect(initRes.body.result.serverInfo.name).toBe('bhgbrain');
-
-    const listRes = await request(app)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .set('mcp-session-id', sessionId)
-      .send(toolsListBody());
-    expect(listRes.status).toBe(200);
-    expect(Array.isArray(listRes.body.result.tools)).toBe(true);
-  });
-
   it('includes the server instructions in the HTTP initialize result (add-server-instructions-and-tool-metadata task 2.4)', async () => {
     const { SERVER_INSTRUCTIONS } = await import('./instructions.js');
     const { app } = await buildApp(createConfig(false, true));
@@ -698,667 +880,234 @@ describe('createHttpServer /mcp routes', () => {
     expect(initRes.body.result.instructions).toBe(SERVER_INSTRUCTIONS);
   });
 
-  it('rejects an unknown session id with 404 and a sessionless non-initialize POST with 400 (3.3)', async () => {
-    const { app } = await buildApp(createConfig(false, true));
-
-    const unknown = await request(app)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .set('mcp-session-id', 'this-session-does-not-exist')
-      .send(toolsListBody());
-    expect(unknown.status).toBe(404);
-
-    const missing = await request(app)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .send(toolsListBody());
-    expect(missing.status).toBe(400);
-  });
-
-  it('DELETE /mcp closes a session and a subsequent request with that id 404s (3.3)', async () => {
-    const { app } = await buildApp(createConfig(false, true));
-
-    const initRes = await initializeSession(app);
-    const sessionId = initRes.headers['mcp-session-id'];
-
-    const deleteRes = await request(app)
-      .delete('/mcp')
-      .set('Authorization', 'Bearer secret-token')
-      .set('mcp-session-id', sessionId);
-    expect(deleteRes.status).toBeLessThan(300);
-
-    const afterDelete = await request(app)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .set('mcp-session-id', sessionId)
-      .send(toolsListBody());
-    expect(afterDelete.status).toBe(404);
-  });
-
-  it('requires auth before a session is created and applies rate limiting to /mcp (3.4)', async () => {
-    const { app: authApp } = await buildApp(createConfig(false, true));
-    const unauthenticated = await request(authApp)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .send(initializeBody());
-    expect(unauthenticated.status).toBe(401);
-
-    const { app: limitedApp } = await buildApp(
-      createConfig(false, true, { rateLimitRpm: 1 }),
-    );
-    const first = await initializeSession(limitedApp);
-    expect(first.status).toBe(200);
-
-    const second = await request(limitedApp)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .send(initializeBody(2));
-    expect(second.status).toBe(429);
-  });
-
-  it('closeAll() empties the session registry and previously issued ids 404 (3.5)', async () => {
-    const { app, mcpSessions } = await buildApp(createConfig(false, true));
-
-    const initRes = await initializeSession(app);
-    const sessionId = initRes.headers['mcp-session-id'];
-    expect(mcpSessions.size).toBe(1);
-
-    await mcpSessions.closeAll();
-    expect(mcpSessions.size).toBe(0);
-
-    const afterTeardown = await request(app)
-      .post('/mcp')
-      .set('Content-Type', 'application/json')
-      .set('Accept', MCP_ACCEPT)
-      .set('Authorization', 'Bearer secret-token')
-      .set('mcp-session-id', sessionId)
-      .send(toolsListBody());
-    expect(afterTeardown.status).toBe(404);
-  });
-
-  // bound-qdrant-http-runtime task 3.1-3.3: MCP session lifecycle bounds.
-  describe('MCP session lifecycle bounds (bound-qdrant-http-runtime tasks 3.1-3.3)', () => {
-    // Every test here uses a short idle_timeout_ms/sweep_interval_ms so its
-    // idle sweep fires within the test's own real-timer wait. Several tests
-    // deliberately leave a session alive at the end (e.g. "activity postpones
-    // idle expiry"); without closeAll() here that session's unref'd sweep
-    // timer keeps running with real timers into whichever test runs next,
-    // eventually evicting it there — a leaked-timer cross-test leak that
-    // strengthen-verification-and-code-boundaries task 2.2's "closed exactly
-    // once" test below would otherwise observe as spurious extra close()
-    // calls unrelated to the scenario it's asserting on.
-    const builtSessionManagers: Array<{ closeAll: () => Promise<void> }> = [];
-    async function buildTrackedApp(...args: Parameters<typeof buildApp>): ReturnType<typeof buildApp> {
-      const built = await buildApp(...args);
-      builtSessionManagers.push(built.mcpSessions);
-      return built;
-    }
-
-    afterEach(async () => {
-      await Promise.all(builtSessionManagers.map(m => m.closeAll()));
-      builtSessionManagers.length = 0;
-    });
-
-    it('evicts the oldest session to make room once at max_sessions capacity', async () => {
-      const { app, mcpSessions, metrics } = await buildTrackedApp(
-        createConfig(false, true, { mcpSession: { max_sessions: 1 } }),
-      );
-
-      const firstInit = await initializeSession(app);
-      const firstSessionId = firstInit.headers['mcp-session-id'];
-      expect(mcpSessions.size).toBe(1);
-
-      // A second initialize while already at capacity (max_sessions: 1)
-      // evicts the first (only, hence oldest) session rather than growing
-      // the registry past its cap or refusing the new client outright.
-      const secondInit = await initializeSession(app);
-      expect(secondInit.status).toBe(200);
-      const secondSessionId = secondInit.headers['mcp-session-id'];
-      expect(mcpSessions.size).toBe(1);
-      expect(secondSessionId).not.toBe(firstSessionId);
-
-      // The evicted session is gone from the registry.
-      const afterEviction = await request(app)
-        .post('/mcp')
-        .set('Content-Type', 'application/json')
-        .set('Accept', MCP_ACCEPT)
-        .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', firstSessionId)
-        .send(toolsListBody());
-      expect(afterEviction.status).toBe(404);
-
-      // The newly created session still works.
-      const stillWorks = await request(app)
-        .post('/mcp')
-        .set('Content-Type', 'application/json')
-        .set('Accept', MCP_ACCEPT)
-        .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', secondSessionId)
-        .send(toolsListBody());
-      expect(stillWorks.status).toBe(200);
-
-      expect(metrics.incCounter).toHaveBeenCalledWith(
-        'bhgbrain_mcp_sessions_evicted_total', 1, { reason: 'capacity' },
-      );
-      expect(metrics.setGauge).toHaveBeenCalledWith('bhgbrain_mcp_sessions_active', 1);
-    });
-
-    it('closes an idle session once it exceeds idle_timeout_ms, via the independent sweep', async () => {
-      const { app, mcpSessions, metrics } = await buildTrackedApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: 30, sweep_interval_ms: 20 } }),
-      );
+  // remove-mcp-http-sessions (BIG-1268): POST /mcp is served statelessly.
+  // Task 1.1 first proved these three behaviors on a scratch route against
+  // the installed SDK, before anything was deleted; they now run against the
+  // real route. The session-registry tests they replace (session lifecycle
+  // bounds from bound-qdrant-http-runtime, liveness from
+  // fix-streaming-session-idle-eviction) went away with the session manager
+  // itself.
+  describe('stateless /mcp behavior (remove-mcp-http-sessions)', () => {
+    it('answers initialize with a result and no Mcp-Session-Id header (1.1/2.1)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
 
       const initRes = await initializeSession(app);
-      const sessionId = initRes.headers['mcp-session-id'];
-      expect(mcpSessions.size).toBe(1);
-
-      // Real elapsed time (not fake timers, to keep the real HTTP round trip
-      // above intact) comfortably past idle_timeout_ms and at least one
-      // sweep_interval_ms tick.
-      await new Promise(resolve => setTimeout(resolve, 200));
-
-      expect(mcpSessions.size).toBe(0);
-      expect(metrics.incCounter).toHaveBeenCalledWith(
-        'bhgbrain_mcp_sessions_evicted_total', 1, { reason: 'idle' },
-      );
-
-      const afterIdleExpiry = await request(app)
-        .post('/mcp')
-        .set('Content-Type', 'application/json')
-        .set('Accept', MCP_ACCEPT)
-        .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', sessionId)
-        .send(toolsListBody());
-      expect(afterIdleExpiry.status).toBe(404);
+      expect(initRes.status).toBe(200);
+      expect(initRes.headers['mcp-session-id']).toBeUndefined();
+      expect(initRes.body.result.serverInfo.name).toBe('bhgbrain');
     });
 
-    it('activity postpones idle expiry', async () => {
-      const { app, mcpSessions } = await buildTrackedApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: 150, sweep_interval_ms: 20 } }),
-      );
+    // fix-mcp-protocol-conformance-gaps task 2.4 (eval finding F-6): HTTP
+    // requests are never wired to deliver notifications/resources/list_changed,
+    // so the initialize result must not declare it — only stdio does.
+    it('does not declare resources.listChanged in the initialize result over HTTP (2.4)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
 
       const initRes = await initializeSession(app);
-      const sessionId = initRes.headers['mcp-session-id'];
+      expect(initRes.status).toBe(200);
+      const resourcesCapability = initRes.body.result.capabilities.resources;
+      expect(resourcesCapability).toBeDefined();
+      expect(resourcesCapability.listChanged).toBeUndefined();
+    });
 
-      // Send activity partway through the idle window...
-      await new Promise(resolve => setTimeout(resolve, 80));
-      const midway = await request(app)
+    it('serves tools/list with no earlier initialize (1.1/2.1)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
+
+      const listRes = await request(app)
         .post('/mcp')
         .set('Content-Type', 'application/json')
         .set('Accept', MCP_ACCEPT)
         .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', sessionId)
         .send(toolsListBody());
-      expect(midway.status).toBe(200);
-
-      // ...then wait past the ORIGINAL deadline (but well within a fresh one
-      // counted from the activity above) — the session must still be alive.
-      await new Promise(resolve => setTimeout(resolve, 100));
-      expect(mcpSessions.size).toBe(1);
-
-      const stillAlive = await request(app)
-        .post('/mcp')
-        .set('Content-Type', 'application/json')
-        .set('Accept', MCP_ACCEPT)
-        .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', sessionId)
-        .send(toolsListBody());
-      expect(stillAlive.status).toBe(200);
-    });
-
-    it('closeAll() stops the idle sweep timer', async () => {
-      const { mcpSessions } = await buildTrackedApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: 30, sweep_interval_ms: 20 } }),
-      );
-
-      await mcpSessions.closeAll();
-
-      // No open handle/exception from a sweep continuing to fire after
-      // teardown — if the timer weren't cleared this would still pass
-      // functionally, so this test mainly documents the expectation and
-      // guards against `closeAll` throwing.
-      await new Promise(resolve => setTimeout(resolve, 50));
-      expect(mcpSessions.size).toBe(0);
-    });
-
-    // strengthen-verification-and-code-boundaries task 2.2: every session
-    // McpSessionManager itself tears down (idle sweep, capacity eviction,
-    // closeAll) must have its transport closed exactly once — a double close
-    // would surface as a second `transport.close()` call on an
-    // already-removed registry entry. (An explicit `DELETE /mcp` closes
-    // itself through the SDK's own internal request handling rather than
-    // through `McpSessionManager.evictSession`/`closeAll`, so that path is
-    // verified separately below by confirming it removes the session from
-    // the registry — leaving nothing there for a later `closeAll()` to
-    // double-close.)
-    it('closes each manager-evicted session\'s transport exactly once across idle eviction, capacity eviction, and closeAll', async () => {
-      const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
-      try {
-        const { app, mcpSessions } = await buildApp(
-          createConfig(false, true, { mcpSession: { max_sessions: 1, idle_timeout_ms: 30, sweep_interval_ms: 20 } }),
-        );
-
-        // Idle-swept session: evictSession() -> exactly one close() call.
-        const idleInit = await initializeSession(app);
-        expect(idleInit.status).toBe(200);
-        await new Promise(resolve => setTimeout(resolve, 200));
-        expect(mcpSessions.size).toBe(0);
-        expect(closeSpy).toHaveBeenCalledTimes(1);
-
-        // Capacity-evicted session (max_sessions: 1): the second initialize
-        // evicts the first via the same evictSession() path -> one more
-        // close() call, and only one — the surviving second session is
-        // untouched.
-        const first = await initializeSession(app);
-        expect(first.status).toBe(200);
-        const second = await initializeSession(app);
-        expect(second.status).toBe(200);
-        expect(closeSpy).toHaveBeenCalledTimes(2);
-        expect(mcpSessions.size).toBe(1);
-
-        // DELETE the survivor: closes itself via the SDK's own internal
-        // handling (not McpSessionManager.evictSession, so it does not add
-        // to closeSpy's count), but must still leave the registry empty so
-        // it can never be double-closed by a later closeAll().
-        const secondSessionId = second.headers['mcp-session-id'];
-        await request(app)
-          .delete('/mcp')
-          .set('Authorization', 'Bearer secret-token')
-          .set('mcp-session-id', secondSessionId);
-        expect(mcpSessions.size).toBe(0);
-        expect(closeSpy).toHaveBeenCalledTimes(2);
-
-        // closeAll() on one freshly created, still-live session: exactly one
-        // more close() call, proving it did not also re-close the
-        // already-DELETEd session above.
-        const third = await initializeSession(app);
-        expect(third.status).toBe(200);
-        await mcpSessions.closeAll();
-        expect(closeSpy).toHaveBeenCalledTimes(3);
-
-        // Every recorded close() call targeted a distinct transport instance
-        // — the counts above already prove no session was closed twice, but
-        // this additionally rules out the same instance being invoked
-        // multiple times under a mock that could otherwise mask it.
-        const closedInstances = new Set(closeSpy.mock.instances);
-        expect(closedInstances.size).toBe(closeSpy.mock.calls.length);
-      } finally {
-        closeSpy.mockRestore();
-      }
-    });
-  });
-
-  // fix-streaming-session-idle-eviction (BIG-1261): a session whose client is
-  // still connected on the standalone event stream (`GET /mcp`) is not idle.
-  describe('MCP session liveness (fix-streaming-session-idle-eviction)', () => {
-    // supertest buffers a response until it ends, so it cannot hold an event
-    // stream open. The stream itself is therefore read with `fetch` and an
-    // `AbortController` against a real listener (`listenAsync(app, 0)`);
-    // every other request still goes through supertest(app), which reaches
-    // the same session manager. Each built app registers a cleanup that
-    // aborts its streams, stops its sweep timer, and closes its listener, so
-    // no socket or timer leaks into a later test (the leak `buildTrackedApp`
-    // above exists to prevent).
-    const cleanups: Array<() => Promise<void>> = [];
-
-    afterEach(async () => {
-      await Promise.all(cleanups.map(cleanup => cleanup()));
-      cleanups.length = 0;
-    });
-
-    const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
-
-    interface OpenedStream {
-      status: number;
-      /** True once the response body has ended, for any reason. */
-      hasEnded: () => boolean;
-      /** Resolves once the response body has ended, for any reason. */
-      ended: Promise<void>;
-      /** Drops the connection the way a client that goes away does (no DELETE). */
-      abort: () => void;
-    }
-
-    async function buildListeningApp(config: BrainConfig) {
-      const built = await buildApp(config);
-      const { listenAsync } = await import('./http.js');
-      const server = await listenAsync(built.app, 0, '127.0.0.1');
-      const address = server.address();
-      if (address === null || typeof address === 'string') {
-        throw new Error('expected the test listener to report a port');
-      }
-      const baseUrl = `http://127.0.0.1:${address.port}`;
-      const controllers: AbortController[] = [];
-
-      cleanups.push(async () => {
-        for (const controller of controllers) controller.abort();
-        await built.mcpSessions.closeAll();
-        server.closeAllConnections();
-        await new Promise<void>(resolve => server.close(() => resolve()));
-      });
-
-      async function openStream(sessionId: string): Promise<OpenedStream> {
-        const controller = new AbortController();
-        controllers.push(controller);
-        const res = await fetch(`${baseUrl}/mcp`, {
-          headers: {
-            Accept: 'text/event-stream',
-            Authorization: 'Bearer secret-token',
-            'mcp-session-id': sessionId,
-          },
-          signal: controller.signal,
-        });
-        let hasEnded = false;
-        const reader = res.body?.getReader();
-        const ended = (async () => {
-          try {
-            while (reader) {
-              const { done } = await reader.read();
-              if (done) break;
-            }
-          } catch {
-            // An aborted or reset stream rejects the pending read. Either
-            // way the stream is over, which is all the tests need to know.
-          } finally {
-            hasEnded = true;
-          }
-        })();
-        return { status: res.status, hasEnded: () => hasEnded, ended, abort: () => controller.abort() };
-      }
-
-      return { ...built, openStream };
-    }
-
-    async function newSession(app: import('express').Express): Promise<string> {
-      const res = await initializeSession(app);
-      expect(res.status).toBe(200);
-      return res.headers['mcp-session-id'] as string;
-    }
-
-    function toolsList(app: import('express').Express, sessionId: string) {
-      return request(app)
-        .post('/mcp')
-        .set('Content-Type', 'application/json')
-        .set('Accept', MCP_ACCEPT)
-        .set('Authorization', 'Bearer secret-token')
-        .set('mcp-session-id', sessionId)
-        .send(toolsListBody());
-    }
-
-    interface LoggedEvent { event?: string; session_id?: string; reason?: string; status?: number | null }
-
-    /** Every `logger.info` payload naming this session, in call order. */
-    function eventsFor(logger: { info: ReturnType<typeof vi.fn> }, sessionId: string): LoggedEvent[] {
-      return logger.info.mock.calls
-        .map(call => call[0] as LoggedEvent)
-        .filter(payload => payload?.session_id === sessionId);
-    }
-
-    function eventNames(logger: { info: ReturnType<typeof vi.fn> }, sessionId: string): string[] {
-      return eventsFor(logger, sessionId).map(payload => payload.event ?? '');
-    }
-
-    it('keeps a session with an open event stream and no requests through several idle intervals (2.2)', async () => {
-      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: 60, sweep_interval_ms: 20 } }),
-      );
-      const sessionId = await newSession(app);
-      const stream = await openStream(sessionId);
-      expect(stream.status).toBe(200);
-
-      // More than six idle intervals and about twenty sweeps, with no request.
-      await sleep(400);
-
-      expect(mcpSessions.size).toBe(1);
-      expect(stream.hasEnded()).toBe(false);
-      expect(eventNames(logger, sessionId)).not.toContain('mcp_session_evicted');
-
-      const listRes = await toolsList(app, sessionId);
       expect(listRes.status).toBe(200);
       expect(Array.isArray(listRes.body.result.tools)).toBe(true);
     });
 
-    it('restarts the idle interval when the client drops the stream, then evicts the session as idle (2.3)', async () => {
-      const idleTimeoutMs = 300;
-      const { app, mcpSessions, logger, metrics, openStream } = await buildListeningApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: idleTimeoutMs, sweep_interval_ms: 20 } }),
-      );
-      const sessionId = await newSession(app);
-      const stream = await openStream(sessionId);
-      expect(stream.status).toBe(200);
+    it('serves a request carrying an unknown session id, ignoring the header (1.1/2.1)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
 
-      // Hold the stream for longer than idle_timeout_ms, so the session's
-      // last request is already "expired" by the time the client goes away.
-      await sleep(idleTimeoutMs + 200);
-      expect(mcpSessions.size).toBe(1);
-
-      // The client vanishes without DELETE /mcp.
-      const abortedAt = Date.now();
-      stream.abort();
-      await vi.waitFor(() => {
-        expect(eventNames(logger, sessionId)).toContain('mcp_stream_closed');
-      }, { timeout: 2000, interval: 5 });
-
-      // Still resident right after the disconnect: the interval restarted.
-      expect(mcpSessions.size).toBe(1);
-
-      await vi.waitFor(() => {
-        expect(mcpSessions.size).toBe(0);
-      }, { timeout: 5000, interval: 10 });
-
-      // Not before a full idle_timeout_ms had passed since the disconnect.
-      expect(Date.now() - abortedAt).toBeGreaterThanOrEqual(idleTimeoutMs);
-      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: sessionId, reason: 'idle' });
-      expect(metrics.incCounter).toHaveBeenCalledWith(
-        'bhgbrain_mcp_sessions_evicted_total', 1, { reason: 'idle' },
-      );
-
-      const afterEviction = await toolsList(app, sessionId);
-      expect(afterEviction.status).toBe(404);
+      const staleRes = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Authorization', 'Bearer secret-token')
+        .set('mcp-session-id', 'this-session-does-not-exist')
+        .send({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
+      expect(staleRes.status).toBe(200);
+      expect(Array.isArray(staleRes.body.result.tools)).toBe(true);
     });
 
-    it('does not let a refused second GET /mcp (409) pin the session (2.4)', async () => {
-      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: 150, sweep_interval_ms: 20 } }),
+    it('answers GET /mcp and DELETE /mcp with 405 and Allow: POST, and 401 without a token (2.2)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
+
+      const getRes = await request(app)
+        .get('/mcp')
+        .set('Authorization', 'Bearer secret-token');
+      expect(getRes.status).toBe(405);
+      expect(getRes.headers.allow).toBe('POST');
+      expect(getRes.body).toMatchObject({ jsonrpc: '2.0', id: null });
+      expect(getRes.body.error.code).toBe(-32000);
+
+      const deleteRes = await request(app)
+        .delete('/mcp')
+        .set('Authorization', 'Bearer secret-token');
+      expect(deleteRes.status).toBe(405);
+      expect(deleteRes.headers.allow).toBe('POST');
+      expect(deleteRes.body).toMatchObject({ jsonrpc: '2.0', id: null });
+
+      // Auth and rate limiting still run first: no token, no 405 reveal.
+      const unauthenticated = await request(app).get('/mcp');
+      expect(unauthenticated.status).toBe(401);
+    });
+
+    it('requires auth and applies rate limiting to /mcp (2.7)', async () => {
+      const { app: authApp } = await buildApp(createConfig(false, true));
+      const unauthenticated = await request(authApp)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .send(initializeBody());
+      expect(unauthenticated.status).toBe(401);
+      // fix-mcp-protocol-conformance-gaps task 3.2 (eval finding F-4): the 401
+      // carries RFC 6750's Bearer challenge, with error="invalid_token" when a
+      // token was sent and rejected. No resource_metadata — not an OAuth
+      // resource server.
+      expect(unauthenticated.headers['www-authenticate']).toBe('Bearer realm="bhgbrain"');
+
+      const invalidToken = await request(authApp)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Authorization', 'Bearer wrong-token')
+        .send(initializeBody());
+      expect(invalidToken.status).toBe(401);
+      expect(invalidToken.headers['www-authenticate']).toBe('Bearer realm="bhgbrain", error="invalid_token"');
+
+      const { app: limitedApp } = await buildApp(
+        createConfig(false, true, { rateLimitRpm: 1 }),
       );
-      const sessionId = await newSession(app);
-      const first = await openStream(sessionId);
+      const first = await initializeSession(limitedApp);
       expect(first.status).toBe(200);
 
-      const second = await openStream(sessionId);
-      expect(second.status).toBe(409);
-      await second.ended;
-
-      // The refusal did not close the first stream or uncount it: the
-      // session is still protected well past idle_timeout_ms.
-      await sleep(400);
-      expect(mcpSessions.size).toBe(1);
-      expect(first.hasEnded()).toBe(false);
-
-      // Once the first stream closes, nothing is left holding the session.
-      // A count left raised by the refused request would keep it resident
-      // forever and this wait would time out.
-      first.abort();
-      await vi.waitFor(() => {
-        expect(mcpSessions.size).toBe(0);
-      }, { timeout: 5000, interval: 10 });
-      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: sessionId, reason: 'idle' });
+      const second = await request(limitedApp)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Authorization', 'Bearer secret-token')
+        .send(initializeBody(2));
+      expect(second.status).toBe(429);
     });
 
-    describe('capacity with max_sessions: 2 and a third initialize (2.5)', () => {
-      it('evicts a quiet disconnected session ahead of an older connected one', async () => {
-        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-          createConfig(false, true, { mcpSession: { max_sessions: 2, idle_timeout_ms: 60_000, sweep_interval_ms: 40 } }),
-        );
-        const connected = await newSession(app);
-        const connectedStream = await openStream(connected);
-        expect(connectedStream.status).toBe(200);
-        await sleep(10);
-        const disconnected = await newSession(app);
+    // 2.4: every completed request drops its transport from the in-flight
+    // set, so the process holds nothing after any number of requests. The
+    // rate limit is raised so 1,000 requests in one burst stay under it —
+    // this test is about retention, not limiting.
+    it('retains nothing after 1,000 sequential requests (2.4)', async () => {
+      const { app, mcp } = await buildApp(createConfig(false, true, { rateLimitRpm: 100_000 }));
 
-        // Quiet for longer than sweep_interval_ms (the capacity quiet period).
-        await sleep(150);
+      for (let i = 0; i < 1000; i++) {
+        const res = await request(app)
+          .post('/mcp')
+          .set('Content-Type', 'application/json')
+          .set('Accept', MCP_ACCEPT)
+          .set('Authorization', 'Bearer secret-token')
+          .send(toolsListBody(i));
+        expect(res.status).toBe(200);
+      }
 
-        const newcomer = await newSession(app);
+      expect(mcp.inFlightCount).toBe(0);
+    });
 
-        expect(mcpSessions.size).toBe(2);
-        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: disconnected, reason: 'capacity' });
-        expect((await toolsList(app, disconnected)).status).toBe(404);
-        expect((await toolsList(app, connected)).status).toBe(200);
-        expect((await toolsList(app, newcomer)).status).toBe(200);
-        expect(connectedStream.hasEnded()).toBe(false);
-      });
+    // 2.3: the shutdown drain in src/index.ts closes in-flight transports via
+    // closeAll(). A slow tool call keeps its request transport in the set;
+    // closeAll() must close it (which also aborts the SDK's in-flight handler
+    // signal) and empty the set — the process then exits with no leaked
+    // timer or socket.
+    it('closeAll() closes the transport of an in-flight request (2.3)', async () => {
+      // Never resolves: keeps the tool call pending without a timer, so the
+      // test needs no real-time wait and leaks nothing when the transport
+      // close aborts the request.
+      handleToolMock.mockImplementationOnce(() => new Promise(() => {}));
+      const { app, mcp } = await buildApp(createConfig(false, true));
+      const { listenAsync } = await import('./http.js');
+      const server = await listenAsync(app, 0, '127.0.0.1');
+      const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
+      try {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        const call = fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: MCP_ACCEPT,
+            Authorization: 'Bearer secret-token',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall', arguments: {} } }),
+        });
+        // The request settles by failing when its connection is torn down —
+        // attach the rejection handler up front so it is never unhandled.
+        call.catch(() => {});
 
-      it('evicts a quiet connected session ahead of a disconnected one that has just completed a request', async () => {
-        // Default sweep_interval_ms (60 s): nothing here is quiet for that long.
-        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
-        );
-        const connected = await newSession(app);
-        const connectedStream = await openStream(connected);
-        expect(connectedStream.status).toBe(200);
-        await sleep(10);
-        const active = await newSession(app);
-        expect((await toolsList(app, active)).status).toBe(200);
-
-        const newcomer = await newSession(app);
-
-        expect(mcpSessions.size).toBe(2);
-        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: connected, reason: 'capacity' });
-        expect((await toolsList(app, connected)).status).toBe(404);
-        await connectedStream.ended;
-
-        // The recently active session still works and can open its stream.
-        expect((await toolsList(app, active)).status).toBe(200);
-        expect((await openStream(active)).status).toBe(200);
-        expect((await toolsList(app, newcomer)).status).toBe(200);
-      });
-
-      it('evicts the least-recently-active session when every session is connected, and stays at the cap', async () => {
-        const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
-        );
-        const oldest = await newSession(app);
-        const oldestStream = await openStream(oldest);
-        expect(oldestStream.status).toBe(200);
-        await sleep(10);
-        const newer = await newSession(app);
-        const newerStream = await openStream(newer);
-        expect(newerStream.status).toBe(200);
-        await sleep(10);
-
-        const newcomer = await newSession(app);
-
-        expect(mcpSessions.size).toBe(2);
-        expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_session_evicted', session_id: oldest, reason: 'capacity' });
-        expect((await toolsList(app, oldest)).status).toBe(404);
-        expect((await toolsList(app, newer)).status).toBe(200);
-        expect((await toolsList(app, newcomer)).status).toBe(200);
-        expect(newerStream.hasEnded()).toBe(false);
-
-        // Eviction closes the transport, which ends the evicted session's
-        // stream. Its `close` arrives after the entry has left the registry
-        // and must change nothing there.
-        await oldestStream.ended;
         await vi.waitFor(() => {
-          expect(eventNames(logger, oldest)).toContain('mcp_stream_closed');
+          expect(mcp.inFlightCount).toBe(1);
         }, { timeout: 2000, interval: 5 });
-        expect(mcpSessions.size).toBe(2);
-        expect((await toolsList(app, newer)).status).toBe(200);
-      });
 
-      it('lets the first of two back-to-back new clients still open its stream when every resident session is connected', async () => {
-        const { app, mcpSessions, openStream } = await buildListeningApp(
-          createConfig(false, true, { mcpSession: { max_sessions: 2 } }),
-        );
-        const residentA = await newSession(app);
-        expect((await openStream(residentA)).status).toBe(200);
-        await sleep(10);
-        const residentB = await newSession(app);
-        expect((await openStream(residentB)).status).toBe(200);
-        await sleep(10);
+        await mcp.closeAll();
 
-        // Two new clients initialize before either opens its stream. The
-        // second must not evict the first just because it has no stream yet.
-        const firstNew = await newSession(app);
-        const secondNew = await newSession(app);
-
-        expect(mcpSessions.size).toBe(2);
-        expect((await openStream(firstNew)).status).toBe(200);
-        expect((await toolsList(app, firstNew)).status).toBe(200);
-        expect((await toolsList(app, secondNew)).status).toBe(200);
-        expect((await toolsList(app, residentA)).status).toBe(404);
-        expect((await toolsList(app, residentB)).status).toBe(404);
-      });
+        expect(closeSpy).toHaveBeenCalled();
+        expect(mcp.inFlightCount).toBe(0);
+      } finally {
+        closeSpy.mockRestore();
+        server.closeAllConnections?.();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
     });
 
-    it('serves a new stream on the same session after the old one closes, and the session outlives the original deadline (2.6)', async () => {
-      const idleTimeoutMs = 200;
-      const { app, mcpSessions, logger, openStream } = await buildListeningApp(
-        createConfig(false, true, { mcpSession: { idle_timeout_ms: idleTimeoutMs, sweep_interval_ms: 20 } }),
-      );
-      const sessionId = await newSession(app);
-      const first = await openStream(sessionId);
-      expect(first.status).toBe(200);
-      await sleep(idleTimeoutMs + 100);
+    // 2.5: a client that disconnects mid-request closes that request's
+    // transport (the hook the SDK uses to abort in-flight handler signals).
+    it('closes the request transport when the client disconnects mid-request (2.5)', async () => {
+      handleToolMock.mockImplementationOnce(() => new Promise(() => {}));
+      const { app, mcp } = await buildApp(createConfig(false, true));
+      const { listenAsync } = await import('./http.js');
+      const server = await listenAsync(app, 0, '127.0.0.1');
+      const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
+      try {
+        const address = server.address();
+        const port = typeof address === 'object' && address ? address.port : 0;
+        const controller = new AbortController();
+        const call = fetch(`http://127.0.0.1:${port}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: MCP_ACCEPT,
+            Authorization: 'Bearer secret-token',
+          },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'recall', arguments: {} } }),
+          signal: controller.signal,
+        });
+        call.catch(() => {});
 
-      first.abort();
-      await vi.waitFor(() => {
-        expect(eventNames(logger, sessionId)).toContain('mcp_stream_closed');
-      }, { timeout: 2000, interval: 5 });
+        await vi.waitFor(() => {
+          expect(mcp.inFlightCount).toBe(1);
+        }, { timeout: 2000, interval: 5 });
 
-      // Reconnect well inside idle_timeout_ms of the close.
-      const second = await openStream(sessionId);
-      expect(second.status).toBe(200);
+        controller.abort();
 
-      // Past the deadline counted from the close of the first stream.
-      await sleep(idleTimeoutMs * 3);
-      expect(mcpSessions.size).toBe(1);
-      expect(second.hasEnded()).toBe(false);
-      expect(eventNames(logger, sessionId)).not.toContain('mcp_session_evicted');
-      expect((await toolsList(app, sessionId)).status).toBe(200);
-    });
-
-    it('logs stream requests, closes, and refusals as separate events (2.7)', async () => {
-      const { app, logger, openStream } = await buildListeningApp(createConfig(false, true));
-      const sessionId = await newSession(app);
-      const streamEvents = () => eventNames(logger, sessionId).filter(name => name.startsWith('mcp_stream_'));
-
-      const first = await openStream(sessionId);
-      expect(first.status).toBe(200);
-      expect(streamEvents()).toEqual(['mcp_stream_requested']);
-
-      // A second stream on the same session is refused by the SDK transport.
-      const second = await openStream(sessionId);
-      expect(second.status).toBe(409);
-      await second.ended;
-      await vi.waitFor(() => {
-        expect(streamEvents()).toContain('mcp_stream_refused');
-      }, { timeout: 2000, interval: 5 });
-
-      // The refusal is not reported as a close while the first stream is open.
-      expect(streamEvents()).toEqual(['mcp_stream_requested', 'mcp_stream_requested', 'mcp_stream_refused']);
-      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_stream_refused', session_id: sessionId, status: 409 });
-      expect(first.hasEnded()).toBe(false);
-
-      first.abort();
-      await vi.waitFor(() => {
-        expect(streamEvents()).toContain('mcp_stream_closed');
-      }, { timeout: 2000, interval: 5 });
-      expect(streamEvents()).toEqual([
-        'mcp_stream_requested', 'mcp_stream_requested', 'mcp_stream_refused', 'mcp_stream_closed',
-      ]);
-      expect(logger.info).toHaveBeenCalledWith({ event: 'mcp_stream_closed', session_id: sessionId });
+        // The SDK may close the transport itself on the aborted connection
+        // before our response-'close' cleanup runs, so wait for the in-flight
+        // set to drain rather than asserting synchronously after close().
+        await vi.waitFor(() => {
+          expect(mcp.inFlightCount).toBe(0);
+        }, { timeout: 2000, interval: 5 });
+        expect(closeSpy).toHaveBeenCalled();
+      } finally {
+        closeSpy.mockRestore();
+        server.closeAllConnections?.();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
     });
   });
+
 });
 
 describe('listenAsync (align-runtime-entrypoint-contracts task 3.2)', () => {

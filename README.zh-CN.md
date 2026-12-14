@@ -357,23 +357,13 @@ BHGBrain 从以下位置加载配置文件：
       // ECONNRESET 竞态——配置校验会拒绝不满足该条件的值）。
       "keep_alive_timeout_ms": 65000,
       "headers_timeout_ms": 66000,
-      // 完整接收一个请求所允许的时间；不会限制 GET /mcp 上长期存在的 SSE
-      // 响应，因为该响应只接收请求，不发送请求。
-      "request_timeout_ms": 300000,
-      // 为内存中的 MCP HTTP 会话注册表设置边界（参见"健康状态与指标"下的
-      // "MCP 会话生命周期"）。
-      "mcp_session": {
-        // 超过这一时长既没有请求、也没有打开的事件流（GET /mcp）的会话会被
-        // 自动关闭。
-        "idle_timeout_ms": 1800000,
-        // 常驻会话数的硬上限；达到容量上限后的新会话会驱逐一个会话以腾出
-        // 空间：优先驱逐没有打开事件流且已安静下来的会话，否则驱逐最近最少
-        // 活跃的会话。
-        "max_sessions": 1000,
-        // 独立的空闲会话清扫器运行的频率。同时也是容量驱逐优先选择某个没有
-        // 打开事件流的会话之前，该会话必须保持不活跃的时长。
-        "sweep_interval_ms": 60000
-      }
+      // 完整接收一个请求并发送响应所允许的时间；不会中断 POST /mcp 上正在
+      // 进行的工具调用。
+      "request_timeout_ms": 300000
+      // 原来的 "mcp_session" 块（idle_timeout_ms / max_sessions /
+      // sweep_interval_ms）已随 HTTP MCP 会话机制一并移除。仍然包含该块的
+      // 配置文件可以正常加载：该块会被忽略；如果某个值与旧默认值不同，服务
+      // 器会在启动时恰好记录一次 config_deprecated 事件。
     },
     "stdio": {
       // 启用 MCP stdio 传输
@@ -613,6 +603,12 @@ BHGBrain 从以下位置加载配置文件：
     // 默认 false 将其保留给 CLI；`backup create` 和 `backup list`
     // 在两种情况下都可通过 MCP 和 REST 调用。
     "expose_admin_tools": false,
+    // 除回环来源外，在 Origin 请求头中额外接受的完整来源（scheme://host[:port]），
+    // 适用于所有路由（参见 Origin 与 Host 检查）。
+    "allowed_origins": [],
+    // 在 Host 请求头中额外接受的主机名（不含端口）。未配置 Bearer token 时始终与
+    // 回环名称一起强制检查；配置 token 后仅在此列表非空时检查（参见 Origin 与 Host 检查）。
+    "allowed_hosts": [],
     // 在结构化日志中脱敏 token 值
     "log_redaction": true,
     // HTTP 传输下每个客户端 IP 每分钟的最大请求数
@@ -777,18 +773,18 @@ node dist/index.js
 | `GET /health/live` | 否 | 存活检查（liveness）：极简，不涉及任何依赖 I/O —— 可任意频率轮询 |
 | `GET /health/ready` | 否 | 就绪检查（readiness）：带缓存的 SQLite/Qdrant 检查；必需依赖降级时返回 503 |
 | `GET /health` | 是 | 完整诊断快照（embedding、retention、调度器、断路器等） |
-| `POST /mcp` | 是 | MCP Streamable HTTP：JSON-RPC 请求；`initialize` 请求会创建新会话 |
-| `GET /mcp` | 是 | MCP Streamable HTTP：既有会话的独立 SSE 通道 |
-| `DELETE /mcp` | 是 | MCP Streamable HTTP：终止会话 |
+| `POST /mcp` | 是 | MCP Streamable HTTP：JSON-RPC 请求，以无状态方式提供服务 —— 不颁发也不要求会话 ID |
+| `GET /mcp` | 是 | `405` —— 无状态传输不提供独立的事件流 |
+| `DELETE /mcp` | 是 | `405` —— 没有可终止的会话 |
 | `POST /tool/:name` | 是 | REST 便捷层：直接调用指定 MCP 工具 |
 | `GET /resource?uri=...` | 是 | REST 便捷层：直接通过 URI 读取 MCP 资源 |
 | `GET /metrics` | 是 | Prometheus 格式的指标（需 `metrics_enabled: true`） |
 
-每个 `/mcp` 会话都是一个全新的内存态 MCP 服务器，与其他会话及 REST 端点共享同一底层
-存储 —— 重启进程会丢弃所有会话，符合规范的客户端会自动重新初始化。空闲超过
-`transport.http.mcp_session.idle_timeout_ms` 的会话会被自动关闭。只要客户端仍然保持其
-事件流（`GET /mcp`）打开，无论距离上一次请求有多久，该会话都不算空闲。完整的会话生命
-周期与端点划分详见[健康状态与指标](#健康状态与指标)。
+每个 `POST /mcp` 请求都被独立处理：它会获得一个全新的内存态 MCP 服务器和一个传输
+实例，与 REST 端点共享同一底层存储，响应关闭后不会保留任何东西。服务器不颁发也不要求
+`Mcp-Session-Id` —— 携带该 ID 的请求（升级前遗留）会被正常处理并忽略该头 —— 因此空闲的
+客户端、服务器重启或未曾 `initialize` 的客户端都不需要重新初始化。`GET /mcp` 和
+`DELETE /mcp` 返回 `405`。完整细节见[健康状态与指标](#健康状态与指标)。
 
 健康检查示例：
 
@@ -2539,37 +2535,25 @@ scroll/列出/删除 —— 都受 `qdrant.operation_timeout_ms` 约束（默认
 通用信息替换它；混合搜索退化为纯全文检索的路径也会记录并度量同样的分类信息，并连同
 `fulltext_only` 回退一起上报，使运维人员在两种模式下都能区分瞬时限流与永久性认证失败。
 
-### MCP 会话生命周期
+### MCP over HTTP 为无状态
 
-每次 `POST /mcp initialize` 调用都会打开一个在进程生命周期内保存在内存中的会话。
-`transport.http.mcp_session` 为这一注册表设置边界，使得一个未发送 `DELETE /mcp` 就断开
-连接的 HTTP MCP 客户端（普通客户端崩溃或网络中断的常见情形）不会无限期泄漏会话：
+HTTP 传输以无协议会话的方式提供 MCP（本版本中的重大变更）。每个 `POST /mcp` 请求
+—— 无论是 `initialize`、`tools/call` 还是其他任何请求 —— 都会获得一个全新的内存态
+MCP 服务器和一个无状态的 SDK 传输实例，并被独立应答。服务器不颁发、不要求任何
+`Mcp-Session-Id`，并忽略客户端发送的任何会话 ID，因此工具调用无需事先 `initialize`、
+无论空闲多久、即使在服务器重启之后都能成功。当请求完成时 —— 或其客户端在请求中途断开
+连接时 —— 为该请求创建的一切都会被关闭并释放。
 
-- `idle_timeout_ms`（默认 1,800,000 = 30 分钟）—— 超过这一时长既没有请求、也没有打开
-  的事件流（`GET /mcp`）的会话会被独立的、`unref` 的清扫器关闭（`sweep_interval_ms`，
-  默认 60000）。通过某个会话发出的任何请求都会刷新其活跃度，从而推迟过期。只要客户端
-  保持事件流打开，会话就绝不会因空闲而被关闭；该事件流关闭时，空闲计时重新开始：未发
-  送 `DELETE /mcp` 就消失的客户端，会在断开后经过完整的一个 `idle_timeout_ms` 才被驱
-  逐。被拒绝的 `GET /mcp`（例如同一会话上的第二个流得到的 `409`）不会让会话保持存活。
-- `max_sessions`（默认 1000）—— 常驻会话数的硬上限。达到容量上限后的新 `initialize`
-  会驱逐一个会话以腾出空间：优先驱逐没有打开事件流、且至少已有 `sweep_interval_ms` 不
-  活跃的会话中最近最少活跃的那个；如果没有会话同时满足这两个条件，则驱逐全部会话中最近
-  最少活跃的那个。因此即使所有会话都处于连接状态，上限依然成立；而刚刚发出过请求的客户
-  端，或已初始化但尚未打开事件流的客户端，不会先于安静的会话被驱逐。如果注册表本已为空
-  却仍然“达到容量”（只有在 `max_sessions: 0` 这种误配置下才可能发生），请求会以失败关
-  闭（fail closed）的方式返回 `503`。
-- 在任一驱逐路径之后重用某个 ID，会得到与 `DELETE /mcp` 已经产生的相同的
-  `404 Session not found` 响应 —— 无需处理另一套错误形态。
+`GET /mcp` 和 `DELETE /mcp` 以 `405` 和 `Allow: POST` 应答（同样是重大变更）：无状态
+传输不会保持任何独立事件流打开，也没有可终止的会话。身份验证、限流和请求大小限制仍然
+先于这一切执行，与任何其他路由完全一致。
 
-当前及被驱逐的会话数分别以 `bhgbrain_mcp_sessions_active` 仪表和
-`bhgbrain_mcp_sessions_evicted_total{reason="idle"|"capacity"}` 计数器发布（参见
-[指标](#指标)）。`closeAll()`（进程关闭时）会停止清扫定时器并关闭每个存活会话的传输层。
-
-事件流的生命周期以 `info` 级别记录日志，每个事件都带有 `session_id`：`GET /mcp` 被交给
-会话时记录 `mcp_stream_requested`；已被接受的流因任何原因结束时记录
-`mcp_stream_closed`；请求没有成为事件流时记录 `mcp_stream_refused`（附带响应的
-`status`）。拒绝绝不会被记录为关闭。结合 `mcp_session_evicted`（`reason: "idle"` 或
-`"capacity"`），这些事件可以说明一个消失的客户端是否被发现，以及它的会话何时过期。
+在运维层面，会话注册表、空闲清扫、容量上限和流计数均已移除，与其一起移除的还有对应的
+指标（`bhgbrain_mcp_sessions_active`、`bhgbrain_mcp_sessions_evicted_total`）和日志事件
+（`mcp_session_*`、`mcp_stream_*`） —— 原先监控它们的人应改用 `tool_call`/`tool_error`
+（每次调用，带 `request_id`）和 `/health/live`。原来的 `transport.http.mcp_session` 设置已
+不存在；仍包含该块的 `config.json` 可以加载（该块会被忽略），如果某个值与旧默认值不同，
+服务器会在启动时恰好记录一次 `config_deprecated` 事件。
 
 ### 指标
 
@@ -2613,10 +2597,9 @@ GET /metrics
 | `bhgbrain_rate_limit_buckets` | gauge | 活跃的速率限制追踪桶 |
 | `bhgbrain_rate_limited_total` | counter | 被速率限制的请求总数 |
 | `bhgbrain_rate_limit_capacity_rejected_total` | counter | 因速率限制桶映射对某个全新客户端身份已达到 `security.rate_limit_max_buckets` 容量上限而以 429 拒绝的请求总数 |
+| `bhgbrain_http_origin_rejected_total` | counter | 被 Origin/Host 检查以 403 `FORBIDDEN` 拒绝的 HTTP 请求总数，标签 `reason`（`origin` 或 `host`） |
 | `bhgbrain_qdrant_fanout_width` | gauge | 最近一次未指定 collection 的 `search`/`recall` 查询在经过 `qdrant.fanout.max_collections` 截断后实际扇出的集合数 |
 | `bhgbrain_qdrant_fanout_truncated_total` | counter | 每当未指定 collection 的查询的目标集合列表被截断到 `qdrant.fanout.max_collections` 时递增 |
-| `bhgbrain_mcp_sessions_active` | gauge | 当前常驻的 MCP HTTP 会话数 |
-| `bhgbrain_mcp_sessions_evicted_total` | counter | 会话管理器关闭的 MCP HTTP 会话总数，带 `reason` 标签（`idle` 或 `capacity`） |
 | `recall_zero_after_filter` | counter | 当 `recall` 检索后的类型/标签/`after`/`before` 防御性复查移除了存储层已声称匹配的结果时递增——这是过滤饥饿的信号，稳态下应保持为 0 |
 | `search_zero_after_filter` | counter | 当 `search` 检索后的 `after`/`before` 防御性复查移除了存储层已声称匹配的结果时递增——这是过滤饥饿的信号，稳态下应保持为 0 |
 | `search_embedding_degraded` | counter | 当搜索因嵌入提供方或向量存储不可用而从语义评分降级时递增，按 `mode`（`semantic`/`hybrid`）分类。**不**按 `namespace` 分类——无界的、由调用方控制的值永远不会成为指标标签（见下文）。 |
@@ -2651,10 +2634,9 @@ collection——要么在用作标签之前被归一化为一个较小的固定�
 每个 HTTP 响应都携带一个 `X-Request-Id` 响应头——如果请求中已带有 `X-Request-Id` 请求头，则复用它
 （以便请求经过前置代理后仍可追踪），否则重新生成一个——而服务器在处理该请求期间产生的每一行日志
 （工具调用本身，以及失败时的终端错误处理器）都包含相同的 `request_id` 字段，若可推导还会附带
-`client_id`。在 MCP 中，对应的标识符是 `session_id`（每个 Streamable HTTP 会话一个，在其生命周期内
-保持不变）和 `call_id`（该会话内每次工具调用一个，或在 stdio 上每次调用一个）。这使得运维人员可以从
-一个繁忙、并发的服务器中精确提取某一个失败请求的每一行日志——通过对客户端可见的 `request_id`/
-`session_id`（来自响应头或错误信息）执行 grep，而不是依赖一个多个并发调用都可能落入的时间窗口。
+`client_id`。在 MCP 中，每次工具调用还会额外携带一个 `call_id`。这使得运维人员可以从
+一个繁忙、并发的服务器中精确提取某一个失败请求的每一行日志——通过对客户端可见的 `request_id`
+（来自响应头或错误信息）执行 grep，而不是依赖一个多个并发调用都可能落入的时间窗口。
 
 每一行日志还携带固定的 `service`/`version` 基础字段，且任何异常都会记录在同一个 `err` 字段下
 （类型、消息、堆栈，以及——当底层 `Error` 是以 `{ cause }` 构造时——被折叠进同一条 message/stack 的
@@ -2686,6 +2668,8 @@ Authorization: Bearer <your-token>
 token 值从 `transport.http.bearer_token_env`（默认：`BHGBRAIN_TOKEN`）命名的环境变量中读取。如果环境变量未设置，所有 HTTP 请求都会被放行（会记录警告，但不强制认证——对于仅回环绑定这是可接受的）。
 
 提交的 token 会使用恒定时间比较（`crypto.timingSafeEqual`）与配置的密钥进行比对，因此不匹配时不会泄露关于首个差异字节位置的时间信息。长度与配置密钥不同的 token 会立即安全失败关闭，不会尝试恒定时间比较。
+
+未携带有效 token 的请求会收到 `401`，并在 `WWW-Authenticate` 头中携带符合 RFC 6750 的 Bearer 质询：未发送 token 时为 `Bearer realm="bhgbrain"`，token 已发送但被拒绝时为 `Bearer realm="bhgbrain", error="invalid_token"`。该质询不包含 `resource_metadata` 参数——服务器不是 OAuth 资源服务器，不提供受保护资源元数据。JSON 错误响应体保持不变。
 
 **外部绑定的安全失败关闭：** 如果 HTTP 主机为非回环地址（非 `127.0.0.1`、`localhost` 或 `::1`）且未配置 token，服务器**拒绝启动**：
 
@@ -2745,6 +2729,18 @@ cron 任务运行 `bhgbrain backup create`）不受此设置限制。开启运�
 > 校验 `config.json`，会拒绝这个未知键——在回滚到旧镜像之前，请先从
 > `security` 中删除 `"expose_admin_tools"`。已存在的 `config.json` 在常规启动时
 > 不会被重写。
+
+### Origin 与 Host 检查
+
+每个 HTTP 路由都会在认证和任何 handler 运行之前检查 `Origin` 以及（取决于是否配置了 Bearer token）`Host`，从而防止网页利用 DNS 重绑定在未配置 token 的服务器上读取、修改或删除记忆：
+
+- **`Origin`（始终在所有路由上检查）：** 没有 `Origin` 请求头的请求（所有 CLI 和代理 MCP 客户端）不受影响。当 `Origin` 存在时，它必须是回环来源（`http://localhost`、`http://127.0.0.1` 或 `http://[::1]`，任意端口），或与 `security.allowed_origins` 中的条目完全匹配（完整的 `scheme://host[:port]`，默认 `[]`）。其他任何值 —— 包括 `Origin: null`、无法解析的值或形如 `http://localhost.attacker.example` 的相似域名 —— 都会以 HTTP `403`（`{ error: { code: "FORBIDDEN", retryable: false } }`）拒绝。这同样适用于 `/mcp`、`/tool/:name`、`/resource`、`/metrics` 以及健康探针。
+- **未配置 Bearer token 时的 `Host`：** 在任何绑定地址（`127.0.0.1` 或 `0.0.0.0`）上，除 `/health/live` 和 `/health/ready` 外的所有路由都要求 `Host` 为 `localhost`、`127.0.0.1` 或 `[::1]`（任意端口），或列在 `security.allowed_hosts` 中（不含端口的主机名，默认 `[]`）。缺失或意外的 `Host` 会以 `403` 拒绝。健康探针豁免 `Host` 检查，以便编排器按 IP 地址探测，但不豁免 `Origin` 检查。
+- **配置 Bearer token 后的 `Host`：** 除非 `security.allowed_hosts` 非空，否则不检查 `Host`；一旦填写该列表，`Host` 必须是回环名称或包含在该列表中。
+
+拒绝事件会以 `warn` 级别记录（`origin_rejected` 或 `host_rejected`，包含被拒绝的值和路径），并计入 `bhgbrain_http_origin_rejected_total{reason="origin"|"host"}`。不会添加任何 `Access-Control-Allow-*`（CORS）响应头。
+
+**排查 `403 FORBIDDEN`：** 在服务器日志中查找 `origin_rejected` 或 `host_rejected` 以查看被拒绝的值。将合法的浏览器/工具来源（例如 `"https://tools.example"`）添加到 `security.allowed_origins`，或将访问开放服务器的非回环主机名（例如 `http://nas:3721` 的 `"nas"`）添加到 `security.allowed_hosts`，然后重启。
 
 ### 代理信任
 
@@ -2816,15 +2812,16 @@ BHGBrain 除了工具之外还通过 `ReadResource` 暴露 MCP 资源。
 
 ### 资源列表变更通知（list_changed）
 
-BHGBrain 声明了 `resources.listChanged` MCP 能力。当 `collections` 调用的
+通过 stdio 传输，BHGBrain 声明 `resources.listChanged` MCP 能力。当 `collections` 调用的
 `action: "create"` 或 `"delete"`，或 `category` 调用的 `action: "set"` 或
 `"delete"` 成功后，服务器会发送 `notifications/resources/list_changed` 通知，
 使已连接的客户端知道 `collection://list` / `category://list` 已发生变化，
 而不必依赖过期的缓存副本。只读操作（`list`、`get`）和失败的变更操作
 永远不会触发通知；普通的记忆写入（`remember`、`forget` 等）也不会——因为
-`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该通知仅通过
-stdio 传输发送（每个 stdio 连接对应一个长期存活的 `Server`）；它没有接入
-基于会话的 Streamable HTTP `/mcp` 连接。
+`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该能力只在真正
+送达的地方声明：无状态的 Streamable HTTP `/mcp` 传输不声明
+`resources.listChanged`（也从不发送该通知，因为其请求不会保持任何连接打开），因此
+HTTP 客户端在服务器的 `initialize` 结果中看到空的 `resources` 能力。
 
 `category://list` 与 `collection://list`（以及 `collection://{name}` 自身的
 `memories` 分页，见下文 `memory://list` 部分）同样在 `defaults.max_response_chars`
@@ -4296,6 +4293,12 @@ docker build -t bhgbrain .
 
 ---
 
+### 1.34.14 → 1.34.15（HTTP Origin 与 Host 校验）
+
+**一种场景下的破坏性变更：** 通过非回环名称访问的未认证服务器（无 `BHGBRAIN_TOKEN`）—— 例如开放容器（`BHGBRAIN_ALLOW_UNAUTHENTICATED=true`）在局域网中通过 `http://nas:3721` 访问 —— 现在会返回 `403 FORBIDDEN`，直到将该名称添加到 `config.json` 的 `security.allowed_hosts` 中。配置了 Bearer token 的服务器以及不发送 `Origin` 请求头的 CLI/代理客户端无需修改配置；`/health/live` 和 `/health/ready` 仍然豁免 `Host` 检查。参见 [Origin 与 Host 检查](#安全性)。
+
+**回滚说明：** 服务器仅在首次启动时（或 `device.id` 变更时）写入 `config.json`。由 1.34.15 首次写入的 `config.json` 包含 `security.allowed_origins` 和 `security.allowed_hosts`，早期版本的严格模式会拒绝这两个键；如果回滚到早期版本，请从 `config.json` 中删除这两个键。
+
 ### 1.3 → 1.4（弹性与可观测性）
 
 **无需手动迁移。** 所有新功能均使用向后兼容的默认值。
@@ -4425,15 +4428,15 @@ bhgbrain backup create
 - 审计/请求日志中的 `client_id` 同样源自受信任的请求身份（`req.ip`），而非调用方提供的 `x-client-id` 头部——该头部仅作为非权威的调试提示接受，绝不用于审计追踪的信任来源。
 - `memory://list` 强制 `limit` 范围为 `1..100`；无效值返回 `INVALID_INPUT`。
 - 每一条 HTTP 失败路径——抛出或拒绝的路由处理程序、格式错误的 JSON 请求体、`GET /resource` 上格式错误的 `?uri=`——都会返回结构化的 `{error:{code,message,retryable}}` 信封。无论 `NODE_ENV` 为何，进程都绝不会泄露堆栈跟踪或 HTML 错误页面；一个终端 Express 错误中间件会兜底任何路由自身未处理的错误，未预料到的错误仍会在服务端记录日志（只是不会回显到响应体中）。
-- 响应会禁用 `X-Powered-By` 头部并设置 `X-Content-Type-Options: nosniff`。当客户端发送 `Accept-Encoding: gzip` 时响应会以 gzip 压缩，但 `text/event-stream`（`/mcp` 的 SSE 流）除外——该类型响应绝不会为压缩而被缓冲。
-- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms`（默认 65 秒 / 66 秒 / 300 秒）取代了 Node 自身的套接字超时默认值——这些默认值对于反向代理后的 keep-alive 而言过短，对慢速攻击（slow-loris）而言又过于宽松。`headers_timeout_ms` 必须大于 `keep_alive_timeout_ms`——配置校验会拒绝不满足此条件的值。`request_timeout_ms` 仅限制接收请求的时间，因此不会截断 `GET /mcp` 上长期存在的 SSE 响应。
+- 响应会禁用 `X-Powered-By` 头部并设置 `X-Content-Type-Options: nosniff`。当客户端发送 `Accept-Encoding: gzip` 时响应会以 gzip 压缩，但 `text/event-stream` 除外——该类型响应绝不会为压缩而被缓冲。
+- `transport.http.keep_alive_timeout_ms` / `headers_timeout_ms` / `request_timeout_ms`（默认 65 秒 / 66 秒 / 300 秒）取代了 Node 自身的套接字超时默认值——这些默认值对于反向代理后的 keep-alive 而言过短，对慢速攻击（slow-loris）而言又过于宽松。`headers_timeout_ms` 必须大于 `keep_alive_timeout_ms`——配置校验会拒绝不满足此条件的值。`request_timeout_ms` 仅限制接收请求和发送响应的时间，因此不会中断 `POST /mcp` 上正在进行的工具调用。
 
 ### 优雅关闭
 
 在收到 `SIGINT`/`SIGTERM`（两种传输方式）时——对于 stdio，则是客户端关闭其管道一端时——服务器会执行以下步骤：
 
 1. 立即将任何脏的 SQLite 状态刷新到磁盘。
-2. 排空存活连接：关闭每一个打开的 MCP 会话（HTTP）或 MCP `Server`/传输（stdio）。
+2. 排空存活连接：关闭正在进行的 MCP 请求的传输实例（HTTP）或 MCP `Server`/传输（stdio）。
 3. 停止已调度的清理与蒸馏（distillation）定时器。
 4. 关闭 SQLite 连接（对预写日志执行检查点，并在排空期间产生新的脏状态时再次刷新）。
 5. 以退出码 `0` 退出。

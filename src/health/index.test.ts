@@ -41,7 +41,6 @@ describe('HealthService', () => {
           keep_alive_timeout_ms: 65000,
           headers_timeout_ms: 66000,
           request_timeout_ms: 300000,
-          mcp_session: { idle_timeout_ms: 30 * 60_000, max_sessions: 1000, sweep_interval_ms: 60_000 },
         },
         stdio: { enabled: true },
       },

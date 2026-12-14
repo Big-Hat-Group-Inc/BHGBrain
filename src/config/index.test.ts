@@ -1089,15 +1089,106 @@ describe('qdrant timeout and fanout config (bound-qdrant-http-runtime)', () => {
   });
 });
 
-// bound-qdrant-http-runtime task 3.1-3.3: transport.http.mcp_session config.
-describe('transport.http.mcp_session config (bound-qdrant-http-runtime)', () => {
-  it('defaults to idle_timeout_ms=30min, max_sessions=1000, sweep_interval_ms=60s', () => {
-    const config = loadConfig('/nonexistent/config.json');
-    expect(config.transport.http.mcp_session).toEqual({
-      idle_timeout_ms: 1_800_000,
-      max_sessions: 1000,
-      sweep_interval_ms: 60_000,
+// remove-mcp-http-sessions (BIG-1268): transport.http.mcp_session left the
+// schema with the HTTP MCP session machinery. A persisted block must not stop
+// an installed file from loading (the server once wrote it at the defaults),
+// and an operator who tuned a value gets exactly one config_deprecated log.
+describe('transport.http.mcp_session deprecation (remove-mcp-http-sessions)', () => {
+  const tempDirs: string[] = [];
+  let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+    warnSpy?.mockRestore();
+    warnSpy = undefined;
+  });
+
+  function writeConfig(raw: unknown): string {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-config-'));
+    const path = join(dir, 'config.json');
+    tempDirs.push(dir);
+    writeFileSync(path, JSON.stringify(raw, null, 2), 'utf-8');
+    return path;
+  }
+
+  function loggedDeprecationEvents(): Array<Record<string, unknown>> {
+    return warnSpy!.mock.calls
+      .map((call: unknown[]) => {
+        try {
+          return JSON.parse(call[0] as string) as Record<string, unknown>;
+        } catch {
+          return null;
+        }
+      })
+      .filter((payload: Record<string, unknown> | null): payload is Record<string, unknown> =>
+        typeof payload === 'object' && payload !== null && payload.event === 'config_deprecated');
+  }
+
+  it('loads a file holding the former defaults, logging nothing', () => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const configPath = writeConfig({
+      transport: {
+        http: {
+          mcp_session: { idle_timeout_ms: 1_800_000, max_sessions: 1000, sweep_interval_ms: 60_000 },
+        },
+      },
     });
+
+    const config = loadConfig(configPath);
+
+    expect(config.transport.http.port).toBe(3721);
+    expect(loggedDeprecationEvents()).toHaveLength(0);
+  });
+
+  it('loads a file with a tuned value and logs config_deprecated once', () => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const configPath = writeConfig({
+      transport: {
+        http: {
+          mcp_session: { idle_timeout_ms: 60_000, max_sessions: 1000, sweep_interval_ms: 60_000 },
+        },
+      },
+    });
+
+    const config = loadConfig(configPath);
+
+    expect(config.transport.http.port).toBe(3721);
+    const events = loggedDeprecationEvents();
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      event: 'config_deprecated',
+      key: 'transport.http.mcp_session',
+      keys: ['idle_timeout_ms'],
+    });
+  });
+
+  it('loads a file without the block and logs nothing', () => {
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const configPath = writeConfig({ transport: { http: { port: 4000 } } });
+
+    const config = loadConfig(configPath);
+
+    expect(config.transport.http.port).toBe(4000);
+    expect(loggedDeprecationEvents()).toHaveLength(0);
+  });
+
+  // 3.2: the first-boot write serializes the parsed config, which no longer
+  // contains the block — a file this version writes can never reintroduce it.
+  it('writes no mcp_session block into a first-boot config.json', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-firstboot-'));
+    tempDirs.push(dir);
+    const configPath = join(dir, 'config.json');
+
+    const fileConfig = loadFileConfig(configPath);
+    fileConfig.data_dir = dir;
+    ensureDataDir(fileConfig);
+
+    const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { transport?: { http?: Record<string, unknown> } };
+    expect(written.transport?.http).toBeDefined();
+    expect(written.transport!.http!).not.toHaveProperty('mcp_session');
   });
 });
 
@@ -1106,6 +1197,57 @@ describe('security.rate_limit_max_buckets config (bound-qdrant-http-runtime)', (
   it('defaults to 10,000', () => {
     const config = loadConfig('/nonexistent/config.json');
     expect(config.security.rate_limit_max_buckets).toBe(10_000);
+  });
+});
+
+// validate-http-origin-and-host (BIG-1262) task 1.1: security.allowed_origins
+// and security.allowed_hosts config.
+describe('security.allowed_origins and security.allowed_hosts config (validate-http-origin-and-host)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function writeConfig(raw: unknown): string {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-config-'));
+    const path = join(dir, 'config.json');
+    tempDirs.push(dir);
+    writeFileSync(path, JSON.stringify(raw, null, 2), 'utf-8');
+    return path;
+  }
+
+  it('defaults both lists to empty when a config file omits them', () => {
+    const configPath = writeConfig({ security: { rate_limit_rpm: 50 } });
+    const config = loadConfig(configPath);
+    expect(config.security.allowed_origins).toEqual([]);
+    expect(config.security.allowed_hosts).toEqual([]);
+  });
+
+  it('loads configured origin and host lists', () => {
+    const configPath = writeConfig({
+      security: {
+        allowed_origins: ['https://tools.example', 'http://localhost:5173'],
+        allowed_hosts: ['brain.local', 'bhgbrain'],
+      },
+    });
+    const config = loadConfig(configPath);
+    expect(config.security.allowed_origins).toEqual(['https://tools.example', 'http://localhost:5173']);
+    expect(config.security.allowed_hosts).toEqual(['brain.local', 'bhgbrain']);
+  });
+
+  it('rejects non-array values for either list', () => {
+    const badOrigins = writeConfig({ security: { allowed_origins: 'https://tools.example' } });
+    expect(() => loadConfig(badOrigins)).toThrow(/allowed_origins/);
+
+    const badHosts = writeConfig({ security: { allowed_hosts: 'brain.local' } });
+    expect(() => loadConfig(badHosts)).toThrow(/allowed_hosts/);
+
+    const nonStringEntry = writeConfig({ security: { allowed_hosts: [3721] } });
+    expect(() => loadConfig(nonStringEntry)).toThrow(/allowed_hosts/);
   });
 });
 

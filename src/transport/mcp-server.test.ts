@@ -140,7 +140,56 @@ describe('buildMcpServer', () => {
     ]);
 
     await expect(client.readResource({ uri: 'memory://abc' }))
-      .rejects.toMatchObject({ message: expect.stringContaining('Memory abc not found') });
+      .rejects.toMatchObject({ code: -32602, message: expect.stringContaining('Memory abc not found') });
+
+    await client.close();
+    await server.close();
+  });
+
+  // fix-mcp-protocol-conformance-gaps task 1.2: a malformed URI surfaces as
+  // an INVALID_INPUT envelope from ResourceHandler.handle, which maps to
+  // -32602 just like NOT_FOUND.
+  it('answers a malformed resource URI with -32602 (task 1.2)', async () => {
+    const { buildMcpServer } = await import('./mcp-server.js');
+    const ctx = {} as ToolContext;
+    const handle = vi.fn(async () => ({ error: { code: 'INVALID_INPUT', message: 'Malformed resource URI: memory://', retryable: false } }));
+    const resources = { handle } as unknown as ResourceHandler;
+
+    const server = buildMcpServer(ctx, resources);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    await expect(client.readResource({ uri: 'memory://' }))
+      .rejects.toMatchObject({ code: -32602 });
+
+    await client.close();
+    await server.close();
+  });
+
+  // fix-mcp-protocol-conformance-gaps task 1.2: an INTERNAL envelope maps to
+  // the JSON-RPC internal-error code.
+  it('answers an INTERNAL resource-read envelope with -32603 (task 1.2)', async () => {
+    const { buildMcpServer } = await import('./mcp-server.js');
+    const ctx = {} as ToolContext;
+    const handle = vi.fn(async () => ({ error: { code: 'INTERNAL', message: 'storage read failed', retryable: true } }));
+    const resources = { handle } as unknown as ResourceHandler;
+
+    const server = buildMcpServer(ctx, resources);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+
+    await Promise.all([
+      server.connect(serverTransport),
+      client.connect(clientTransport),
+    ]);
+
+    await expect(client.readResource({ uri: 'memory://list' }))
+      .rejects.toMatchObject({ code: -32603 });
 
     await client.close();
     await server.close();
@@ -311,28 +360,49 @@ describe('buildMcpServer', () => {
     await server.close();
   });
 
-  it('declares resources.listChanged and prompts capabilities (task 1.2)', async () => {
+  it('declares resources.listChanged only when the transport opts in (task 2.1)', async () => {
     const { buildMcpServer } = await import('./mcp-server.js');
     const ctx = {} as ToolContext;
     const resources = { handle: vi.fn() } as unknown as ResourceHandler;
 
-    const server = buildMcpServer(ctx, resources);
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: 'test-client', version: '0.0.0' });
+    // The stdio-shaped call passes resourceListChanged: true and gets the
+    // capability it is wired to deliver.
+    const stdioServer = buildMcpServer(ctx, resources, { resourceListChanged: true });
+    const [stdioClientTransport, stdioServerTransport] = InMemoryTransport.createLinkedPair();
+    const stdioClient = new Client({ name: 'test-client', version: '0.0.0' });
 
     await Promise.all([
-      server.connect(serverTransport),
-      client.connect(clientTransport),
+      stdioServer.connect(stdioServerTransport),
+      stdioClient.connect(stdioClientTransport),
     ]);
 
-    expect(server.getClientCapabilities).toBeDefined();
-    expect(client.getServerCapabilities()).toMatchObject({
+    expect(stdioClient.getServerCapabilities()).toMatchObject({
       resources: { listChanged: true },
       prompts: {},
     });
 
-    await client.close();
-    await server.close();
+    await stdioClient.close();
+    await stdioServer.close();
+
+    // Default options (the HTTP-shaped call) declare resources without
+    // listChanged — a capability that transport never delivers
+    // (fix-mcp-protocol-conformance-gaps decision 2, eval finding F-6).
+    const httpServer = buildMcpServer(ctx, resources);
+    const [httpClientTransport, httpServerTransport] = InMemoryTransport.createLinkedPair();
+    const httpClient = new Client({ name: 'test-client', version: '0.0.0' });
+
+    await Promise.all([
+      httpServer.connect(httpServerTransport),
+      httpClient.connect(httpClientTransport),
+    ]);
+
+    const capabilities = httpClient.getServerCapabilities();
+    expect(capabilities).toBeDefined();
+    expect(capabilities!.resources).toBeDefined();
+    expect(capabilities!.resources?.listChanged).toBeUndefined();
+
+    await httpClient.close();
+    await httpServer.close();
   });
 
   it('returns the server instructions to an initializing client (add-server-instructions-and-tool-metadata tasks 2.2/2.3)', async () => {

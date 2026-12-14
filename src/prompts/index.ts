@@ -8,6 +8,8 @@
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import type { Prompt, GetPromptResult, PromptMessage } from '@modelcontextprotocol/sdk/types.js';
 import type { ResourceHandler } from '../resources/index.js';
+import { isErrorEnvelope } from '../errors/index.js';
+import { mcpErrorCodeFor } from '../transport/mcp-server.js';
 import { BOOTSTRAP_SECTIONS, TOTAL_SECTIONS, getSectionByNumber } from '../bootstrap/sections.js';
 
 export const MCP_PROMPT_DEFINITIONS: Prompt[] = [
@@ -92,6 +94,16 @@ async function buildSessionContextResult(
   const hint = args?.hint?.trim();
   const uri = hint ? `memory://inject/${encodeURIComponent(hint)}` : 'memory://inject';
   const payload = await resources.handle(uri);
+  // fix-mcp-protocol-conformance-gaps task 4.1: the inject path returns a
+  // payload or throws today — it has no error-envelope return — so this
+  // branch is unreachable against the real resource layer. It exists so the
+  // two callers of `resources.handle` treat its return value identically:
+  // an error payload must surface as a protocol error here, exactly as the
+  // resource-read handler does, never as a prompt message whose content is
+  // the JSON error envelope (eval finding F-11, retained as hardening).
+  if (isErrorEnvelope(payload)) {
+    throw new McpError(mcpErrorCodeFor(payload.error.code), payload.error.message);
+  }
 
   return {
     description: 'Session context for priming a new conversation',
