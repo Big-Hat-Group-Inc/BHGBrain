@@ -23,4 +23,4 @@
 - [x] 4.2 Update the `backup` tool reference and the backup section of `README.md` to state the rule and the CLI exception. Verify: the README text matches the tool description.
 - [x] 4.3 Mirror 4.2 in `README.de.md`, `README.es.md`, `README.fr.md` and `README.zh-CN.md`. Verify: the same passages changed in each.
 - [x] 4.4 `npm run lint` clean and `npm test` with no new failures against `main`. Verify: compare the failing-test list with `main` on the same machine, since several backup tests already fail on Windows.
-- [ ] 4.5 Bump the patch version with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
+- [x] 4.5 Bump the patch version with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
