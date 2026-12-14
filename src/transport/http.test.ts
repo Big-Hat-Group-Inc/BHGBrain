@@ -287,7 +287,10 @@ describe('createHttpServer', () => {
     // The recorded client id is derived from the authenticated principal
     // (req.ip, a loopback address here), not from the spoofable
     // `x-client-id` header value 'client-1'.
-    const [, , , recordedClientId] = handleToolMock.mock.calls[0] as [unknown, unknown, unknown, string];
+    const [, , , recordedClientId, , callOptions] = handleToolMock.mock.calls[0] as [
+      unknown, unknown, unknown, string, unknown, { caller?: string },
+    ];
+    expect(callOptions).toEqual({ caller: 'rest' });
     expect(recordedClientId).not.toBe('client-1');
     expect(recordedClientId).toMatch(/127\.0\.0\.1|::1|::ffff:127\.0\.0\.1/);
 

@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
   RememberInputSchema, RecallInputSchema, ForgetInputSchema,
   SearchInputSchema, TagInputSchema, CollectionsInputSchema,
-  CategoryInputSchema, FeedbackInputSchema,
+  CollectionsListInputSchema, CategoryInputSchema, CategoryGetInputSchema,
+  RevisionsInputSchema, RevisionsListInputSchema,
+  ReviewInputSchema, ReviewListInputSchema,
+  RelateInputSchema, RelateListInputSchema, FeedbackInputSchema,
 } from './schemas.js';
 
 describe('RememberInputSchema', () => {
@@ -207,17 +210,21 @@ describe('TagInputSchema', () => {
 });
 
 describe('CollectionsInputSchema', () => {
-  it('accepts valid actions', () => {
-    for (const action of ['list', 'create', 'delete']) {
+  it('accepts write actions and rejects the moved list action', () => {
+    for (const action of ['create', 'delete']) {
       expect(() => CollectionsInputSchema.parse({ action })).not.toThrow();
     }
+    expect(() => CollectionsInputSchema.parse({ action: 'list' })).toThrow();
   });
 });
 
 describe('CategoryInputSchema', () => {
-  it('accepts all actions', () => {
-    for (const action of ['list', 'get', 'set', 'delete']) {
+  it('accepts write actions and rejects the moved list/get actions', () => {
+    for (const action of ['set', 'delete']) {
       expect(() => CategoryInputSchema.parse({ action })).not.toThrow();
+    }
+    for (const action of ['list', 'get']) {
+      expect(() => CategoryInputSchema.parse({ action })).toThrow();
     }
   });
 
@@ -225,6 +232,68 @@ describe('CategoryInputSchema', () => {
     for (const slot of ['company-values', 'architecture', 'coding-requirements', 'custom']) {
       expect(() => CategoryInputSchema.parse({ action: 'set', slot, name: 'test', content: 'test' })).not.toThrow();
     }
+  });
+});
+
+describe('read-only tool input schemas (separate-read-and-write-tool-actions)', () => {
+  const UUID = '550e8400-e29b-41d4-a716-446655440000';
+
+  it('CollectionsListInputSchema defaults namespace and rejects extras', () => {
+    expect(CollectionsListInputSchema.parse({})).toEqual({ namespace: 'global' });
+    expect(CollectionsListInputSchema.parse({ namespace: 'team-a' })).toEqual({ namespace: 'team-a' });
+    expect(() => CollectionsListInputSchema.parse({ action: 'list' })).toThrow();
+  });
+
+  it('CategoryGetInputSchema accepts an optional name and rejects extras', () => {
+    expect(CategoryGetInputSchema.parse({})).toEqual({});
+    expect(CategoryGetInputSchema.parse({ name: 'policy' })).toEqual({ name: 'policy' });
+    expect(() => CategoryGetInputSchema.parse({ name: 'a.b' })).toThrow();
+    expect(() => CategoryGetInputSchema.parse({ name: 'policy', action: 'get' })).toThrow();
+  });
+
+  it('RevisionsInputSchema accepts only revert and requires revision', () => {
+    expect(RevisionsInputSchema.parse({ action: 'revert', id: UUID, revision: 1 }).action).toBe('revert');
+    expect(() => RevisionsInputSchema.parse({ action: 'revert', id: UUID })).toThrow();
+    expect(() => RevisionsInputSchema.parse({ action: 'list', id: UUID })).toThrow();
+  });
+
+  it('RevisionsListInputSchema requires a UUID id and rejects extras', () => {
+    expect(RevisionsListInputSchema.parse({ id: UUID })).toEqual({ id: UUID });
+    expect(() => RevisionsListInputSchema.parse({})).toThrow();
+    expect(() => RevisionsListInputSchema.parse({ id: UUID, action: 'list' })).toThrow();
+  });
+
+  it('ReviewInputSchema accepts only keep/archive/restore and drops list-only fields', () => {
+    for (const action of ['keep', 'archive', 'restore']) {
+      expect(ReviewInputSchema.parse({ action, id: UUID }).action).toBe(action);
+    }
+    expect(() => ReviewInputSchema.parse({ action: 'list' })).toThrow();
+    expect(() => ReviewInputSchema.parse({ action: 'keep', id: UUID, limit: 5 })).toThrow();
+    expect(() => ReviewInputSchema.parse({ action: 'keep', id: UUID, namespace: 'global' })).toThrow();
+  });
+
+  it('ReviewListInputSchema applies defaults and rejects extras', () => {
+    expect(ReviewListInputSchema.parse({})).toEqual({ days: 0, namespace: 'global', limit: 20 });
+    expect(ReviewListInputSchema.parse({ days: 7, limit: 1, cursor: 'c' })).toEqual({
+      days: 7, namespace: 'global', limit: 1, cursor: 'c',
+    });
+    expect(() => ReviewListInputSchema.parse({ limit: 101 })).toThrow();
+    expect(() => ReviewListInputSchema.parse({ action: 'list' })).toThrow();
+  });
+
+  it('RelateInputSchema accepts only add/remove and drops list-only fields', () => {
+    expect(RelateInputSchema.parse({ action: 'add', from_id: UUID, to_id: '550e8400-e29b-41d4-a716-446655440001', relation: 'refines' }).action).toBe('add');
+    expect(RelateInputSchema.parse({ action: 'remove', from_id: UUID, to_id: '550e8400-e29b-41d4-a716-446655440001', relation: 'refines' }).action).toBe('remove');
+    expect(() => RelateInputSchema.parse({ action: 'list', id: UUID })).toThrow();
+    expect(() => RelateInputSchema.parse({ action: 'remove', from_id: UUID, to_id: '550e8400-e29b-41d4-a716-446655440001', relation: 'refines', direction: 'from' })).toThrow();
+  });
+
+  it('RelateListInputSchema requires id, defaults direction, and rejects extras', () => {
+    expect(RelateListInputSchema.parse({ id: UUID })).toEqual({ id: UUID, direction: 'both' });
+    expect(RelateListInputSchema.parse({ id: UUID, relation: 'refines', direction: 'from' })).toEqual({
+      id: UUID, relation: 'refines', direction: 'from',
+    });
+    expect(() => RelateListInputSchema.parse({ id: UUID, action: 'list' })).toThrow();
   });
 });
 
