@@ -2475,6 +2475,17 @@ When `security.expose_admin_tools: true` is set, MCP and REST callers can also c
 }
 ```
 
+**Path confinement:** Over MCP and REST (when `security.expose_admin_tools: true`),
+`path` accepts only a regular file inside the server's backups directory
+(`<data_dir>/backups`) — either a bare file name from `backup list` or the full path
+returned by `backup create`. Paths that resolve outside that directory (including via
+`..` or a symbolic link) or that are not regular files are refused with `INVALID_INPUT`
+(`"Backup path must be inside the backups directory"`) without opening the file, and
+that refusal is identical whether or not the outside path exists. A missing file inside
+the backups directory reports `Backup file not found`. The CLI
+(`bhgbrain backup restore <path>`) is exempt: it can restore from any readable path,
+so an operator can restore a backup copied from elsewhere.
+
 **Restore process:**
 1. Acquire the cross-process restore lock (see below) and validate the file exists, its format version is supported, and both the header and body checksums match.
 2. Write the candidate database to a scratch file and validate it *before* touching the live database: open it, run `PRAGMA integrity_check`, confirm the schema is readable, and confirm its record count matches the header's `memory_count`. A candidate that fails any of these leaves the live database completely untouched.
@@ -2896,7 +2907,10 @@ callers:
   take a backup before risky work. Note that every `backup create` still runs
   retention pruning (`backup.retention.max_count`/`max_age_days`).
 - **Enabled (`true`):** `repair` and all `backup` actions (`create`, `restore`,
-  `list`) are available to MCP and REST callers.
+  `list`) are available to MCP and REST callers. Even then, `backup restore` over
+  MCP and REST is confined to regular files inside `<data_dir>/backups` (see
+  [Restoring from Backup](#restoring-from-backup)); only the CLI may restore from
+  an arbitrary path.
 
 The CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
 `bhgbrain repair --from-qdrant`) and direct `BackupService.create()` calls (such as
@@ -3813,7 +3827,12 @@ MCP and REST callers can only use `create` and `list`; `restore` is CLI-only
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `action` | `"create" \| "list" \| "restore"` (`"create" \| "list"` when admin tools are off) | **Yes** | Action to perform. |
-| `path` | `string` | Required for `restore` | Absolute path to the `.bhgb` backup file. |
+| `path` | `string` | Required for `restore` | Backup file to restore: a file name from `backup list`, or its full path. Must be inside the server's backups directory (`<data_dir>/backups`) for MCP and REST callers; the CLI (`bhgbrain backup restore <path>`) accepts any readable path. |
+
+For MCP and REST callers, `restore` accepts only a regular file inside `<data_dir>/backups`
+(a bare file name or full path); paths outside it (via `..` or a symbolic link) or
+non-regular files are refused with `INVALID_INPUT` before being opened, with the same
+message whether or not an outside path exists. The CLI is not confined.
 
 **`create` output:**
 ```json

@@ -2481,6 +2481,20 @@ außerdem `backup` mit folgendem Aufruf verwenden:
 }
 ```
 
+**Pfadbeschränkung:** Über MCP und REST (wenn `security.expose_admin_tools: true`
+gesetzt ist) akzeptiert `path` nur eine reguläre Datei innerhalb des
+Sicherungsverzeichnisses des Servers (`<data_dir>/backups`) — entweder einen bloßen
+Dateinamen aus `backup list` oder den vollständigen Pfad, den `backup create`
+zurückgegeben hat. Pfade, die außerhalb dieses Verzeichnisses liegen (einschließlich
+über `..` oder einen symbolischen Link), oder solche, die keine regulären Dateien sind,
+werden mit `INVALID_INPUT` (`"Backup path must be inside the backups directory"`)
+abgelehnt, ohne die Datei zu öffnen; diese Ablehnung ist unabhängig davon identisch,
+ob der externe Pfad existiert oder nicht. Eine fehlende Datei innerhalb des
+Sicherungsverzeichnisses meldet `Backup file not found`. Die CLI
+(`bhgbrain backup restore <path>`) ist davon ausgenommen: Sie kann aus jedem lesbaren
+Pfad wiederherstellen, sodass ein Operator eine von anderweitig kopierte Sicherung
+wiederherstellen kann.
+
 **Wiederherstellungsprozess:**
 1. Die prozessübergreifende Wiederherstellungssperre erwerben (siehe unten) und prüfen, ob die Datei vorhanden ist, ihre Formatversion unterstützt wird und sowohl Header- als auch Body-Prüfsumme übereinstimmen.
 2. Die Kandidaten-Datenbank in eine Scratch-Datei schreiben und sie *vor* jeder Berührung der Live-Datenbank validieren: öffnen, `PRAGMA integrity_check` ausführen, bestätigen, dass das Schema lesbar ist, und bestätigen, dass ihre Datensatzanzahl mit `memory_count` aus dem Header übereinstimmt. Ein Kandidat, der eine dieser Prüfungen nicht besteht, lässt die Live-Datenbank vollständig unberührt.
@@ -2927,7 +2941,10 @@ REST-Aufrufer freigegeben sind:
   Sicherung anlegen kann. Beachten Sie, dass jedes `backup create` weiterhin die
   Aufbewahrungsbereinigung ausführt (`backup.retention.max_count`/`max_age_days`).
 - **Aktiviert (`true`):** `repair` und alle `backup`-Aktionen (`create`, `restore`,
-  `list`) stehen MCP- und REST-Aufrufern zur Verfügung.
+  `list`) stehen MCP- und REST-Aufrufern zur Verfügung. Selbst dann ist `backup restore`
+  über MCP und REST auf reguläre Dateien innerhalb von `<data_dir>/backups` beschränkt
+  (siehe [Aus Sicherung wiederherstellen](#aus-sicherung-wiederherstellen)); nur die CLI
+  darf aus einem beliebigen Pfad wiederherstellen.
 
 Die CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
 `bhgbrain repair --from-qdrant`) und direkte `BackupService.create()`-Aufrufe (etwa ein
@@ -3882,7 +3899,13 @@ gesetzt ist (siehe [Freigabe von Operator-Tools](#freigabe-von-operator-tools)).
 | Parameter | Typ | Erforderlich | Beschreibung |
 |---|---|---|---|
 | `action` | `"create" \| "list" \| "restore"` (`"create" \| "list"`, wenn Operator-Tools deaktiviert sind) | **Ja** | Auszuführende Aktion. |
-| `path` | `string` | Erforderlich für `restore` | Absoluter Pfad zur `.bhgb`-Sicherungsdatei. |
+| `path` | `string` | Erforderlich für `restore` | Wiederherzustellende Sicherungsdatei: ein Dateiname aus `backup list` oder deren vollständiger Pfad. Muss für MCP- und REST-Aufrufer innerhalb des Sicherungsverzeichnisses des Servers (`<data_dir>/backups`) liegen; die CLI (`bhgbrain backup restore <path>`) akzeptiert jeden lesbaren Pfad. |
+
+Für MCP- und REST-Aufrufer akzeptiert `restore` nur eine reguläre Datei innerhalb von
+`<data_dir>/backups` (ein bloßer Dateiname oder vollständiger Pfad); Pfade außerhalb
+(über `..` oder einen symbolischen Link) oder nicht reguläre Dateien werden vor dem
+Öffnen mit `INVALID_INPUT` abgelehnt, mit derselben Meldung, unabhängig davon, ob ein
+externer Pfad existiert. Die CLI unterliegt keiner Pfadbeschränkung.
 
 **`create`-Ausgabe:**
 ```json

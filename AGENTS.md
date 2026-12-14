@@ -231,6 +231,16 @@ the README's "Embedding Model Migration" section.
   `src/tools/schemas.ts` drives both `tools/list` and tool-name recognition in
   `buildMcpServer`. `backup create` and `backup list` remain callable; the CLI and
   direct `BackupService.create()` calls are unaffected.
+- **Backup Restore Path Confinement**: Even with `security.expose_admin_tools: true`,
+  `backup restore` from any non-CLI caller (`mcp`, `rest`, or unstated) goes through
+  `BackupService.resolveRestorePath` (`src/backup/index.ts`), which resolves real paths
+  and requires a regular file inside `join(config.data_dir, 'backups')` before
+  `restore()` opens it. Outside paths (`..`, symlinks), non-regular files, and
+  unresolvable paths all get the same `INVALID_INPUT` (`"Backup path must be inside the
+  backups directory"`) without revealing whether an outside path exists; missing files
+  inside the directory still report `Backup file not found`. `caller: 'cli'` skips
+  confinement so `bhgbrain backup restore <path>` keeps accepting any readable path.
+  See `openspec/changes/confine-backup-restore-path`.
 - **Audit Logging**: All operations logged
 
 ## OpenSpec Integration

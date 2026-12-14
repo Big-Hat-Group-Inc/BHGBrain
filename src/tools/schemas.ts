@@ -498,7 +498,7 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
       type: 'object' as const,
       properties: {
         action: { type: 'string', enum: ['create', 'restore', 'list'] },
-        path: { type: 'string', description: 'Backup file path (required for restore)' },
+        path: { type: 'string', description: "Backup file to restore: a file name from `backup list`, or its full path. Must be inside the server's backups directory (required for restore)." },
       },
       required: ['action'],
       additionalProperties: false,

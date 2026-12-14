@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -7,7 +7,12 @@ import { BackupService } from './index.js';
 import type { BrainConfig } from '../config/index.js';
 import type pino from 'pino';
 import type { StorageManager } from '../storage/index.js';
-import { embeddingUnavailable } from '../errors/index.js';
+import { BrainError, embeddingUnavailable } from '../errors/index.js';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 function makeBackupFile(
   dir: string,
@@ -1014,5 +1019,198 @@ describe('BackupService backup file retention', () => {
     expect(storage.sqlite.insertBackupMeta).toHaveBeenCalledTimes(1);
 
     rmSync(tempDir, { recursive: true, force: true });
+  });
+});
+
+describe('BackupService.resolveRestorePath (confine-backup-restore-path)', () => {
+  function makeService(dataDir: string): BackupService {
+    const storage = { sqlite: {} } as unknown as StorageManager;
+    return new BackupService(createConfig(dataDir), storage);
+  }
+
+  function expectConfinementRefusal(run: () => unknown): void {
+    let thrown: unknown;
+    try {
+      run();
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(BrainError);
+    expect((thrown as BrainError).code).toBe('INVALID_INPUT');
+    expect((thrown as BrainError).message).toBe('Backup path must be inside the backups directory');
+  }
+
+  it('resolves a bare file name and a full path inside the backups directory', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const backupsDir = join(tempDir, 'backups');
+      mkdirSync(backupsDir);
+      const backupPath = join(backupsDir, '2026-12-14.bhgb');
+      writeFileSync(backupPath, 'backup-bytes');
+      const service = makeService(tempDir);
+
+      expect(service.resolveRestorePath('2026-12-14.bhgb')).toBe(backupPath);
+      expect(service.resolveRestorePath(backupPath)).toBe(backupPath);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('restores a real backup from its bare file name through resolveRestorePath + restore', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      mkdirSync(join(tempDir, 'backups'));
+      const payload = Buffer.from('db-bytes-bare-name');
+      makeBackupFile(join(tempDir, 'backups'), payload, { memory_count: 2 });
+      const storage = {
+        sqlite: {
+          beginLifecycleOperation: vi.fn(),
+          endLifecycleOperation: vi.fn(),
+          setVectorDriftState: vi.fn(),
+          countMemories: vi.fn(() => 2),
+          countUnsyncedVectors: vi.fn(() => 0),
+        },
+        activateSqliteImage: vi.fn(async () => {}),
+        detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+        reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 0, remaining: 0, boundReached: false })),
+        setBackgroundReconciliationActive: vi.fn(),
+      } as unknown as StorageManager;
+      const service = new BackupService(createConfig(tempDir), storage);
+
+      const resolved = service.resolveRestorePath('sample.bhgb');
+      const result = await service.restore(resolved);
+
+      expect(result.memory_count).toBe(2);
+      expect(storage.activateSqliteImage).toHaveBeenCalledTimes(1);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves paths when the backups directory is reached through a symbolic link', (ctx) => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const realDataDir = join(tempDir, 'real-data');
+      mkdirSync(join(realDataDir, 'backups'), { recursive: true });
+      const backupPath = join(realDataDir, 'backups', 'linked.bhgb');
+      writeFileSync(backupPath, 'backup-bytes');
+      const linkedDataDir = join(tempDir, 'linked-data');
+      try {
+        symlinkSync(realDataDir, linkedDataDir, 'dir');
+      } catch (err) {
+        ctx.skip(`Symbolic links unavailable in this environment: ${(err as Error).message}`);
+        return;
+      }
+      const service = makeService(linkedDataDir);
+
+      expect(service.resolveRestorePath('linked.bhgb')).toBe(backupPath);
+      expect(service.resolveRestorePath(join(linkedDataDir, 'backups', 'linked.bhgb'))).toBe(backupPath);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts an inside file whose name begins with two dots', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const backupsDir = join(tempDir, 'backups');
+      mkdirSync(backupsDir);
+      const dottedPath = join(backupsDir, '..archive.bhgb');
+      writeFileSync(dottedPath, 'backup-bytes');
+      const service = makeService(tempDir);
+
+      expect(service.resolveRestorePath('..archive.bhgb')).toBe(dottedPath);
+      expect(service.resolveRestorePath(dottedPath)).toBe(dottedPath);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns an inside path whose file is missing so restore reports not found', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const backupsDir = join(tempDir, 'backups');
+      mkdirSync(backupsDir);
+      const service = makeService(tempDir);
+
+      const resolved = service.resolveRestorePath('missing.bhgb');
+      expect(resolved).toBe(join(backupsDir, 'missing.bhgb'));
+      await expect(service.restore(resolved)).rejects.toThrow('Backup file not found:');
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses with the confinement message when the backups directory itself does not exist', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const service = makeService(tempDir);
+      expectConfinementRefusal(() => service.resolveRestorePath('anything.bhgb'));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses outside paths and .. traversals with the same error whether or not they exist', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      mkdirSync(join(tempDir, 'backups'));
+      const outsideExisting = join(tempDir, 'outside.bhgb');
+      writeFileSync(outsideExisting, 'secret');
+      const outsideMissing = join(tempDir, 'does-not-exist.bhgb');
+      const service = makeService(tempDir);
+
+      for (const input of [
+        outsideExisting,
+        outsideMissing,
+        '../outside.bhgb',
+        '../does-not-exist.bhgb',
+        'backups/../../outside.bhgb',
+        join(tempDir, 'backups', '..', 'outside.bhgb'),
+      ]) {
+        expectConfinementRefusal(() => service.resolveRestorePath(input));
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a symbolic link inside the backups directory that points outside', (ctx) => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const backupsDir = join(tempDir, 'backups');
+      mkdirSync(backupsDir);
+      const outsideFile = join(tempDir, 'outside.bhgb');
+      writeFileSync(outsideFile, 'secret');
+      const linkPath = join(backupsDir, 'link.bhgb');
+      try {
+        symlinkSync(outsideFile, linkPath);
+      } catch (err) {
+        ctx.skip(`Symbolic links unavailable in this environment: ${(err as Error).message}`);
+        return;
+      }
+      const service = makeService(tempDir);
+
+      expectConfinementRefusal(() => service.resolveRestorePath('link.bhgb'));
+      expectConfinementRefusal(() => service.resolveRestorePath(linkPath));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a directory inside the backups directory without reading it', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-restore-path-'));
+    try {
+      const backupsDir = join(tempDir, 'backups');
+      mkdirSync(join(backupsDir, 'nested'), { recursive: true });
+      const service = makeService(tempDir);
+      vi.mocked(readFileSync).mockClear();
+
+      expectConfinementRefusal(() => service.resolveRestorePath('nested'));
+      expectConfinementRefusal(() => service.resolveRestorePath(backupsDir));
+      expect(readFileSync).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

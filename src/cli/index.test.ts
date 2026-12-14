@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { ToolContext } from '../tools/index.js';
+import type { ErrorEnvelope, RestoreResult } from '../domain/types.js';
+import type { MetricsCollector } from '../health/metrics.js';
+import type pino from 'pino';
 
 const retentionMocks = {
   runGc: vi.fn(),
@@ -243,6 +249,9 @@ describe('CLI', () => {
 
     expect(handleTool).toHaveBeenCalledWith(context, 'category_get', {}, 'unknown', undefined, { caller: 'cli' });
     expect(handleTool).toHaveBeenCalledWith(context, 'category_get', { name: 'policy' }, 'unknown', undefined, { caller: 'cli' });
+    for (const call of vi.mocked(handleTool).mock.calls) {
+      expect(call[5]).toEqual({ caller: 'cli' });
+    }
     expect(logSpy).toHaveBeenCalledWith('[12345678] (semantic) Remember this');
     expect(logSpy).toHaveBeenCalledWith('[12345678] score: 0.900  Search result');
     expect(errorSpy).toHaveBeenCalledWith('Memory missing not found.');
@@ -406,6 +415,73 @@ describe('CLI', () => {
       }, 'unknown', undefined, { caller: 'cli' },
     );
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('restores from a file outside the backups directory through the real handleTool (confine-backup-restore-path)', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-cli-restore-'));
+    try {
+      mkdirSync(join(tempDir, 'backups'));
+      const outsidePath = join(tempDir, 'copied-backup.bhgb');
+      writeFileSync(outsidePath, 'copied-from-elsewhere');
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const { handleTool } = await import('../tools/index.js');
+      const actualTools = await vi.importActual<typeof import('../tools/index.js')>('../tools/index.js');
+      const handleToolSpy = vi.mocked(handleTool).mockImplementation(actualTools.handleTool);
+      const { BackupService: ActualBackupService } = await vi.importActual<typeof import('../backup/index.js')>('../backup/index.js');
+
+      const context = createMockContext();
+      (context.config as unknown as { data_dir: string }).data_dir = tempDir;
+      context.metrics = { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector;
+      context.logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+      const backup = new ActualBackupService(context.config, context.storage);
+      const restored: RestoreResult = {
+        memory_count: 2,
+        metadata_activated: true,
+        vector_reconciliation: { status: 'healthy', state: 'reconciled', unsynced_vectors: 0 },
+      };
+      const restoreSpy = vi.spyOn(backup, 'restore').mockResolvedValue(restored);
+      context.backup = backup;
+
+      await runProgram(['backup', 'restore', outsidePath], context);
+
+      expect(handleToolSpy).toHaveBeenCalledWith(
+        context, 'backup', { action: 'restore', path: outsidePath }, 'unknown', undefined, { caller: 'cli' },
+      );
+      expect(restoreSpy).toHaveBeenCalledWith(outsidePath);
+      expect(process.exitCode).toBeUndefined();
+      expect(logSpy).toHaveBeenCalledWith(JSON.stringify(restored, null, 2));
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reports a missing restore file as an INVALID_INPUT envelope and exits 1 without throwing', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-cli-restore-'));
+    try {
+      mkdirSync(join(tempDir, 'backups'));
+      const missingPath = join(tempDir, 'missing.bhgb');
+      const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+      const { handleTool } = await import('../tools/index.js');
+      const actualTools = await vi.importActual<typeof import('../tools/index.js')>('../tools/index.js');
+      vi.mocked(handleTool).mockImplementation(actualTools.handleTool);
+      const { BackupService: ActualBackupService } = await vi.importActual<typeof import('../backup/index.js')>('../backup/index.js');
+
+      const context = createMockContext();
+      (context.config as unknown as { data_dir: string }).data_dir = tempDir;
+      context.metrics = { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector;
+      context.logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+      context.backup = new ActualBackupService(context.config, context.storage);
+
+      await expect(runProgram(['backup', 'restore', missingPath], context)).resolves.toBeDefined();
+
+      expect(process.exitCode).toBe(1);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const printed = JSON.parse(logSpy.mock.calls[0]![0] as string) as ErrorEnvelope;
+      expect(printed.error.code).toBe('INVALID_INPUT');
+      expect(printed.error.message).toContain(`Backup file not found: ${missingPath}`);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 
   it('repair without flags shows error', async () => {

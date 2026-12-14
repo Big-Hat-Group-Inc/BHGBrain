@@ -2350,6 +2350,15 @@ bhgbrain backup restore /home/user/.bhgbrain/backups/2026-03-15T12-00-00-000Z.bh
 }
 ```
 
+**路径限制：** 通过 MCP 和 REST 调用时（当设置了 `security.expose_admin_tools: true`），
+`path` 仅接受服务器备份目录（`<data_dir>/backups`）内的常规文件——可以是
+`backup list` 中的纯文件名，也可以是 `backup create` 返回的完整路径。解析到该目录
+之外的路径（包括通过 `..` 或符号链接）或非普通文件，都会在未打开文件的情况下被拒绝
+并返回 `INVALID_INPUT`（`"Backup path must be inside the backups directory"`），
+且无论该外部路径是否存在，拒绝信息都完全相同。备份目录内不存在的文件会报告
+`Backup file not found`。CLI（`bhgbrain backup restore <path>`）不受此限制：
+它可以从任何可读路径恢复，因此运维人员可以恢复从其他地方复制来的备份。
+
 **恢复过程：**
 1. 获取跨进程恢复锁（见下文），并验证文件存在、格式版本受支持，且头部与正文的校验和均匹配。
 2. 将候选数据库写入临时文件，并在*触及活动数据库之前*对其进行验证：打开它、运行 `PRAGMA integrity_check`、确认 schema 可读，并确认其记录数量与头部的 `memory_count` 一致。任何一项检查失败的候选文件都会使活动数据库完全不受影响。
@@ -2730,7 +2739,9 @@ REST 调用方暴露会替换或重写已存储数据的运维操作：
   `backup list` 仍可调用，以便会话在高风险操作前先行备份。请注意，每次
   `backup create` 仍会执行保留清理（`backup.retention.max_count`/`max_age_days`）。
 - **开启（`true`）：** `repair` 以及所有 `backup` 操作（`create`、`restore`、
-  `list`）均可供 MCP 和 REST 调用方使用。
+  `list`）均可供 MCP 和 REST 调用方使用。即便如此，通过 MCP 和 REST 执行的
+  `backup restore` 仍仅限于 `<data_dir>/backups` 内的常规文件（参见
+  [从备份恢复](#从备份恢复)）；只有 CLI 才能从任意路径恢复。
 
 CLI（`bhgbrain backup restore <path>`、`bhgbrain repair --re-embed`、
 `bhgbrain repair --from-qdrant`）以及直接调用 `BackupService.create()`（例如外部
@@ -3598,7 +3609,11 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 | 参数 | 类型 | 是否必需 | 说明 |
 |---|---|---|---|
 | `action` | `"create" \| "list" \| "restore"`（运维工具关闭时为 `"create" \| "list"`） | **是** | 要执行的操作。 |
-| `path` | `string` | `restore` 时必需 | `.bhgb` 备份文件的绝对路径。 |
+| `path` | `string` | `restore` 时必需 | 要恢复的备份文件：`backup list` 中的文件名或其完整路径。对于 MCP 和 REST 调用方，必须位于服务器的备份目录（`<data_dir>/backups`）内；CLI（`bhgbrain backup restore <path>`）接受任何可读路径。 |
+
+对于 MCP 和 REST 调用方，`restore` 仅接受 `<data_dir>/backups` 内的常规文件
+（纯文件名或完整路径）；目录之外的路径（通过 `..` 或符号链接）或非普通文件会在打开前
+被拒绝并返回 `INVALID_INPUT`，无论外部路径是否存在，错误信息都相同。CLI 不受路径限制。
 
 **`create` 输出：**
 ```json
