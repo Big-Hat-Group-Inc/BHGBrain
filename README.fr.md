@@ -2493,6 +2493,19 @@ peuvent aussi appeler `backup` avec :
 }
 ```
 
+**Confinement du chemin :** Via MCP et REST (lorsque `security.expose_admin_tools: true`
+est défini), `path` n'accepte qu'un fichier régulier situé dans le répertoire des
+sauvegardes du serveur (`<data_dir>/backups`) — soit un simple nom de fichier issu de
+`backup list`, soit le chemin complet renvoyé par `backup create`. Les chemins qui
+résolvent en dehors de ce répertoire (y compris via `..` ou un lien symbolique) ou qui
+ne sont pas des fichiers réguliers sont refusés avec `INVALID_INPUT`
+(`"Backup path must be inside the backups directory"`) sans ouvrir le fichier, et ce
+refus est identique que le chemin externe existe ou non. Un fichier manquant dans le
+répertoire des sauvegardes signale `Backup file not found`. La CLI
+(`bhgbrain backup restore <path>`) en est exemptée : elle peut restaurer depuis n'importe
+quel chemin lisible, ce qui permet à un opérateur de restaurer une sauvegarde copiée
+depuis ailleurs.
+
 **Processus de restauration :**
 1. Acquérir le verrou de restauration inter-processus (voir ci-dessous) et valider que le fichier existe, que sa version de format est prise en charge, et que les sommes de contrôle de l'en-tête et du corps correspondent toutes deux.
 2. Écrire la base de données candidate dans un fichier temporaire et la valider *avant* de toucher la base de données active : l'ouvrir, exécuter `PRAGMA integrity_check`, confirmer que le schéma est lisible, et confirmer que son nombre d'enregistrements correspond à `memory_count` de l'en-tête. Un candidat qui échoue à l'une de ces vérifications laisse la base de données active totalement intacte.
@@ -2923,7 +2936,10 @@ qui remplacent ou réécrivent les données stockées sont exposées aux appelan
   chaque `backup create` exécute toujours l'élagage de rétention
   (`backup.retention.max_count`/`max_age_days`).
 - **Activées (`true`) :** `repair` et toutes les actions `backup` (`create`,
-  `restore`, `list`) sont disponibles pour les appelants MCP et REST.
+  `restore`, `list`) sont disponibles pour les appelants MCP et REST. Même dans ce cas,
+  `backup restore` via MCP et REST est limité aux fichiers réguliers situés dans
+  `<data_dir>/backups` (voir [Restauration depuis une sauvegarde](#restauration-depuis-une-sauvegarde)) ;
+  seule la CLI peut restaurer depuis un chemin arbitraire.
 
 La CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
 `bhgbrain repair --from-qdrant`) et les appels directs à `BackupService.create()`
@@ -3879,7 +3895,13 @@ défini (voir [Exposition des outils d'opérateur](#exposition-des-outils-dopér
 | Paramètre | Type | Obligatoire | Description |
 |---|---|---|---|
 | `action` | `"create" \| "list" \| "restore"` (`"create" \| "list"` lorsque les outils d'opérateur sont désactivés) | **Oui** | Action à effectuer. |
-| `path` | `string` | Obligatoire pour `restore` | Chemin absolu vers le fichier de sauvegarde `.bhgb`. |
+| `path` | `string` | Obligatoire pour `restore` | Fichier de sauvegarde à restaurer : un nom de fichier issu de `backup list` ou son chemin complet. Doit se trouver dans le répertoire des sauvegardes du serveur (`<data_dir>/backups`) pour les appelants MCP et REST ; la CLI (`bhgbrain backup restore <path>`) accepte tout chemin lisible. |
+
+Pour les appelants MCP et REST, `restore` n'accepte qu'un fichier régulier situé dans
+`<data_dir>/backups` (un simple nom de fichier ou un chemin complet) ; les chemins
+externes (via `..` ou un lien symbolique) ou les fichiers non réguliers sont refusés avec
+`INVALID_INPUT` avant d'être ouverts, avec le même message que le chemin externe existe
+ou non. La CLI n'est pas confinée.
 
 **Sortie `create` :**
 ```json

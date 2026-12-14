@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { handleTool, type ToolContext } from './index.js';
 import { buildMcpServer } from '../transport/mcp-server.js';
 import type { ResourceHandler } from '../resources/index.js';
@@ -9,7 +12,7 @@ import type { StorageManager } from '../storage/index.js';
 import type { EmbeddingProvider } from '../embedding/index.js';
 import type { WritePipeline } from '../pipeline/index.js';
 import type { SearchService } from '../search/index.js';
-import type { BackupService } from '../backup/index.js';
+import { BackupService } from '../backup/index.js';
 import type { HealthService } from '../health/index.js';
 import type { MetricsCollector } from '../health/metrics.js';
 import type { SearchResult, ErrorEnvelope as BrainErrorEnvelope, BackupInfo, RestoreResult } from '../domain/types.js';
@@ -2778,7 +2781,7 @@ describe('backup tool', () => {
       embedding: {} as EmbeddingProvider,
       pipeline: {} as WritePipeline,
       search: {} as SearchService,
-      backup: backup as BackupService,
+      backup: { resolveRestorePath: vi.fn((p: string) => p), ...backup } as BackupService,
       health: {} as HealthService,
       metrics: { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector,
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger,
@@ -2865,6 +2868,174 @@ describe('backup tool', () => {
     expect(result.vector_reconciliation).toEqual(degraded.vector_reconciliation);
     expect(result.metadata_activated).toBe(true);
   });
+
+  it('confines non-CLI restores through resolveRestorePath and passes its resolved path to restore', async () => {
+    const restore = vi.fn(async () => ({ memory_count: 1 }) as RestoreResult);
+    const resolveRestorePath = vi.fn(() => '/real/data/backups/inside.bhgb');
+    const { ctx } = makeCtx({ restore, resolveRestorePath });
+
+    for (const options of [{ caller: 'mcp' as const }, { caller: 'rest' as const }, undefined]) {
+      const result = await handleTool(
+        ctx, 'backup', { action: 'restore', path: 'inside.bhgb' }, 'c1', undefined, options,
+      );
+      expect(result).toEqual({ memory_count: 1 });
+    }
+
+    expect(resolveRestorePath).toHaveBeenCalledTimes(3);
+    expect(resolveRestorePath).toHaveBeenCalledWith('inside.bhgb');
+    expect(restore).toHaveBeenCalledTimes(3);
+    expect(restore).toHaveBeenCalledWith('/real/data/backups/inside.bhgb');
+  });
+
+  it('refuses an outside path as mcp, rest, and with no options without calling restore', async () => {
+    const restore = vi.fn(async () => ({}) as RestoreResult);
+    const resolveRestorePath = vi.fn((input: string) => new BackupService(
+      { data_dir: '/data' } as ToolContext['config'],
+      {} as StorageManager,
+    ).resolveRestorePath(input));
+    const { ctx } = makeCtx({ restore, resolveRestorePath });
+
+    for (const options of [{ caller: 'mcp' as const }, { caller: 'rest' as const }, undefined]) {
+      const result = await handleTool(
+        ctx, 'backup', { action: 'restore', path: '/etc/passwd' }, 'c1', undefined, options,
+      ) as BrainErrorEnvelope;
+      expect(result.error.code).toBe('INVALID_INPUT');
+      expect(result.error.message).toBe('Backup path must be inside the backups directory');
+    }
+
+    expect(resolveRestorePath).toHaveBeenCalledTimes(3);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it('returns the identical refusal envelope for an existing and a missing outside path', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-tool-restore-'));
+    try {
+      mkdirSync(join(tempDir, 'backups'));
+      const existingOutside = join(tempDir, 'exists.bhgb');
+      writeFileSync(existingOutside, 'not a backup');
+      const missingOutside = join(tempDir, 'missing.bhgb');
+      const restore = vi.fn(async () => ({}) as RestoreResult);
+      const backup = new BackupService({ data_dir: tempDir } as ToolContext['config'], {} as StorageManager);
+      vi.spyOn(backup, 'restore').mockImplementation(restore);
+      const { ctx } = makeCtx({});
+      ctx.backup = backup;
+
+      const existingResult = await handleTool(
+        ctx, 'backup', { action: 'restore', path: existingOutside }, 'c1', undefined, { caller: 'rest' },
+      );
+      const missingResult = await handleTool(
+        ctx, 'backup', { action: 'restore', path: missingOutside }, 'c1', undefined, { caller: 'rest' },
+      );
+
+      expect(existingResult).toEqual({
+        error: {
+          code: 'INVALID_INPUT',
+          message: 'Backup path must be inside the backups directory',
+          retryable: false,
+        },
+      });
+      expect(missingResult).toEqual(existingResult);
+      expect(restore).not.toHaveBeenCalled();
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('restores paths returned by create and list over MCP and REST when data_dir is relative', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-tool-restore-'));
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      mkdirSync(join('data', 'backups'), { recursive: true });
+      const exportPath = join(tempDir, '.brain-export-relative.sqlite');
+      const payload = Buffer.from('sqlite-image');
+      let storedPath = '';
+      const storage = {
+        sqlite: {
+          exportDataToFile: vi.fn(() => {
+            writeFileSync(exportPath, payload);
+            return { path: exportPath, sizeBytes: payload.length };
+          }),
+          countMemories: vi.fn(() => 1),
+          insertBackupMeta: vi.fn((p: string) => { storedPath = p; }),
+          flushIfDirty: vi.fn(),
+          listBackups: vi.fn(() => [{
+            path: storedPath, size_bytes: payload.length, memory_count: 1, created_at: '2026-12-14T00:00:00.000Z',
+          }]),
+          beginLifecycleOperation: vi.fn(),
+          endLifecycleOperation: vi.fn(),
+          setVectorDriftState: vi.fn(),
+          countUnsyncedVectors: vi.fn(() => 0),
+        },
+        activateSqliteImage: vi.fn(async () => {}),
+        detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+        setBackgroundReconciliationActive: vi.fn(),
+      } as unknown as StorageManager;
+      const backup = new BackupService(
+        { data_dir: 'data', embedding: { model: 'test-model', dimensions: 3 } } as ToolContext['config'],
+        storage,
+      );
+      const { ctx } = makeCtx({});
+      ctx.backup = backup;
+
+      const created = await handleTool(
+        ctx, 'backup', { action: 'create' }, 'c1', undefined, { caller: 'rest' },
+      ) as BackupInfo;
+      const listed = await handleTool(
+        ctx, 'backup', { action: 'list' }, 'c1', undefined, { caller: 'mcp' },
+      ) as { backups: BackupInfo[] };
+
+      expect(created.path).toBe(join('data', 'backups', basename(created.path)));
+      expect(listed.backups[0].path).toBe(created.path);
+
+      for (const [path, caller] of [[created.path, 'rest'], [listed.backups[0].path, 'mcp']] as const) {
+        const result = await handleTool(
+          ctx, 'backup', { action: 'restore', path }, 'c1', undefined, { caller },
+        );
+        expect(result).toEqual({
+          memory_count: 1,
+          metadata_activated: true,
+          vector_reconciliation: { status: 'healthy', state: 'reconciled', unsynced_vectors: 0 },
+        });
+      }
+      expect(storage.activateSqliteImage).toHaveBeenCalledTimes(2);
+    } finally {
+      process.chdir(originalCwd);
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('passes an outside path through unchanged for caller: cli without calling resolveRestorePath', async () => {
+    const restore = vi.fn(async () => ({ memory_count: 1 }) as RestoreResult);
+    const resolveRestorePath = vi.fn(() => {
+      throw new Error('resolveRestorePath must not run for the CLI');
+    });
+    const { ctx } = makeCtx({ restore, resolveRestorePath });
+
+    const result = await handleTool(
+      ctx, 'backup', { action: 'restore', path: '/outside/copied.bhgb' }, 'c1', undefined, { caller: 'cli' },
+    );
+
+    expect(result).toEqual({ memory_count: 1 });
+    expect(resolveRestorePath).not.toHaveBeenCalled();
+    expect(restore).toHaveBeenCalledWith('/outside/copied.bhgb');
+  });
+
+  it('refuses tool input that tries to claim the CLI caller or widen path access', async () => {
+    const restore = vi.fn(async () => ({}) as RestoreResult);
+    const resolveRestorePath = vi.fn((p: string) => p);
+    const { ctx } = makeCtx({ restore, resolveRestorePath });
+
+    for (const extra of [{ caller: 'cli' }, { allow_external_path: true }]) {
+      const result = await handleTool(
+        ctx, 'backup', { action: 'restore', path: '/outside/copied.bhgb', ...extra }, 'c1', undefined, { caller: 'rest' },
+      ) as BrainErrorEnvelope;
+      expect(result.error.code).toBe('INVALID_INPUT');
+    }
+
+    expect(resolveRestorePath).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+  });
 });
 
 describe('operator action exposure (separate-read-and-write-tool-actions)', () => {
@@ -2881,6 +3052,7 @@ describe('operator action exposure (separate-read-and-write-tool-actions)', () =
       create: vi.fn(async () => info),
       list: vi.fn(() => [info]),
       restore: vi.fn(async () => restored),
+      resolveRestorePath: vi.fn((p: string) => p),
     };
     const reembedMismatchedVectors = vi.fn(async () => ({
       updated: 1, failed: 0, remaining: 0, boundReached: false, converged: true,
@@ -2979,6 +3151,7 @@ describe('operator action exposure (separate-read-and-write-tool-actions)', () =
         expect(repaired.updated).toBe(1);
         expect(reembedMismatchedVectors).toHaveBeenCalledTimes(1);
         expect(restoredResult).toEqual(restored);
+        expect(backup.resolveRestorePath).not.toHaveBeenCalled();
         expect(backup.restore).toHaveBeenCalledWith('/data/backups/2026-12-14.bhgb');
       });
     });
@@ -2998,6 +3171,7 @@ describe('operator action exposure (separate-read-and-write-tool-actions)', () =
       expect(repaired.updated).toBe(1);
       expect(reembedMismatchedVectors).toHaveBeenCalledTimes(1);
       expect(restoredResult).toEqual(restored);
+      expect(backup.resolveRestorePath).toHaveBeenCalledWith('/data/backups/2026-12-14.bhgb');
       expect(backup.restore).toHaveBeenCalledWith('/data/backups/2026-12-14.bhgb');
     });
   }
