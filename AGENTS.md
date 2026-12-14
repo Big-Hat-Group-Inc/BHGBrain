@@ -225,6 +225,15 @@ the README's "Embedding Model Migration" section.
   `src/tools/schemas.ts` drives both `tools/list` and tool-name recognition in
   `buildMcpServer`. `backup create` and `backup list` remain callable; the CLI and
   direct `BackupService.create()` calls are unaffected.
+- **Origin / Host validation**: `createOriginHostMiddleware`
+  (`src/transport/middleware.ts`, registered directly after request context)
+  refuses a present non-loopback `Origin` not listed in
+  `security.allowed_origins` with `403 FORBIDDEN` on every route. When no bearer
+  token is configured, it also requires a loopback `Host` (or one in
+  `security.allowed_hosts`) on any bind address, except on `/health/live` and
+  `/health/ready`; with a token, `Host` is checked only when
+  `security.allowed_hosts` is non-empty. Refusals log `origin_rejected` /
+  `host_rejected` and increment `bhgbrain_http_origin_rejected_total{reason}`.
 - **Audit Logging**: All operations logged
 
 ## OpenSpec Integration

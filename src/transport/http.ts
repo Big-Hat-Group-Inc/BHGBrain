@@ -8,6 +8,7 @@ import { handleTool } from '../tools/index.js';
 import { ResourceHandler } from '../resources/index.js';
 import {
   createAuthMiddleware,
+  createOriginHostMiddleware,
   createRateLimitMiddleware,
   createSizeLimitMiddleware,
   createRequestContextMiddleware,
@@ -203,6 +204,11 @@ export function createHttpServer(
   // `X-Request-Id` header and every log line this request produces, however
   // early it fails, can be correlated back to it.
   app.use(createRequestContextMiddleware(logger));
+
+  // validate-http-origin-and-host (BIG-1262) task 2.5: directly after request
+  // context (so a 403 still carries X-Request-Id and a correlated log line),
+  // ahead of compression, body parsing, /health/live, and auth.
+  app.use(createOriginHostMiddleware(config, logger, ctx.metrics));
 
   // Response hygiene (harden-http-server-lifecycle task 5.1): don't
   // advertise the framework, and tell browsers/proxies not to MIME-sniff
