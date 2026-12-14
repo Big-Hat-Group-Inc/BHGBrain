@@ -8,7 +8,7 @@ import type { CleanupScheduler, DistillationScheduler } from './backup/scheduler
 import type { BackupService } from './backup/index.js';
 import { createLogger, toLogError } from './health/logger.js';
 import { createHttpServer, applyHttpServerTimeouts, listenAsync } from './transport/http.js';
-import { buildMcpServer } from './transport/mcp-server.js';
+import { buildStdioMcpServer } from './transport/mcp-stdio.js';
 import { buildToolContext } from './context.js';
 import type pino from 'pino';
 
@@ -178,17 +178,10 @@ async function main() {
   const backupService = ctx.backup;
 
   if (isStdio || !config.transport.http.enabled) {
-    // MCP stdio transport
-    const server = buildMcpServer(ctx, resources);
-    // Task 5.2: stdio serves exactly one client through one long-lived
-    // `Server`, so the notifier hook can point straight at it.
-    // Fire-and-forget — a notification failure never fails the tool call
-    // that triggered it, since the underlying mutation already succeeded.
-    ctx.notifyResourceListChanged = () => {
-      server.sendResourceListChanged().catch((err: unknown) => {
-        logger.debug({ event: 'resource_list_changed_notify_failed', err: toLogError(err) });
-      });
-    };
+    // MCP stdio transport — construction lives in buildStdioMcpServer so
+    // the list-changed wiring is testable (fix-mcp-protocol-conformance-gaps
+    // task 2.2).
+    const server = buildStdioMcpServer(ctx, resources, logger);
 
     // Graceful teardown on both a signal and the client dropping the pipe
     // (MCP stdio clients typically end the child by closing stdin rather

@@ -22,6 +22,13 @@ function constantTimeEquals(a: string, b: string): boolean {
 
 // -- Bearer auth middleware --
 
+// fix-mcp-protocol-conformance-gaps decision 4 (eval finding F-4): a 401
+// answers RFC 6750's Bearer challenge. No `resource_metadata` parameter —
+// this server is not an OAuth resource server and must not advertise
+// metadata it does not serve.
+const BEARER_CHALLENGE = 'Bearer realm="bhgbrain"';
+const BEARER_CHALLENGE_INVALID_TOKEN = 'Bearer realm="bhgbrain", error="invalid_token"';
+
 export function createAuthMiddleware(config: BrainConfig, logger: pino.Logger) {
   const tokenEnv = config.transport.http.bearer_token_env;
   const expectedToken = process.env[tokenEnv];
@@ -61,6 +68,7 @@ export function createAuthMiddleware(config: BrainConfig, logger: pino.Logger) {
 
     const authHeader = req.headers.authorization;
     if (!authHeader) {
+      res.setHeader('WWW-Authenticate', BEARER_CHALLENGE);
       res.status(401).json({
         error: { code: 'AUTH_REQUIRED', message: 'Missing Authorization header', retryable: false },
       });
@@ -70,6 +78,8 @@ export function createAuthMiddleware(config: BrainConfig, logger: pino.Logger) {
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
     if (!match || !constantTimeEquals(match[1], expectedToken)) {
       logger.warn({ event: 'auth_failed', token_preview: match?.[1] ? redactToken(match[1]) : 'none' });
+      // A token was sent and rejected — the challenge says so per RFC 6750.
+      res.setHeader('WWW-Authenticate', BEARER_CHALLENGE_INVALID_TOKEN);
       res.status(401).json({
         error: { code: 'AUTH_REQUIRED', message: 'Invalid bearer token', retryable: false },
       });

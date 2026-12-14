@@ -2830,6 +2830,8 @@ The token value is read from the environment variable named in `transport.http.b
 
 The supplied token is compared against the configured secret using a constant-time comparison (`crypto.timingSafeEqual`), so a mismatch does not leak timing information about which byte differs. Tokens of a different length than the configured secret fail closed immediately without attempting the constant-time comparison.
 
+A request without a valid token receives `401` with an RFC 6750 Bearer challenge in the `WWW-Authenticate` header: `Bearer realm="bhgbrain"` when no token was sent, and `Bearer realm="bhgbrain", error="invalid_token"` when a token was sent and rejected. The challenge carries no `resource_metadata` parameter — the server is not an OAuth resource server and does not serve protected-resource metadata. The JSON error body is unchanged.
+
 **Fail-closed for external bindings:** If the HTTP host is non-loopback (not `127.0.0.1`, `localhost`, or `::1`) and no token is configured, the server **refuses to start**:
 
 ```
@@ -2937,16 +2939,18 @@ use, applied consistently across every list-shaped resource.
 
 ### Resource List Change Notifications
 
-BHGBrain declares the `resources.listChanged` MCP capability. After a `collections`
-call with `action: "create"` or `"delete"`, or a `category` call with `action: "set"`
-or `"delete"`, succeeds, the server sends a `notifications/resources/list_changed`
-notification so a connected client knows `collection://list` / `category://list`
-changed instead of relying on a stale cached copy. Read actions (`list`, `get`) and
-failed mutations never trigger a notification; plain memory writes (`remember`,
-`forget`, etc.) don't either — `memory://list` churns too often per call for the
-notification to be useful there. This notification is sent over the stdio transport
-only (one long-lived `Server` per stdio connection); it is not wired to the
-per-session Streamable HTTP `/mcp` connections.
+Over the stdio transport, BHGBrain declares the `resources.listChanged` MCP capability.
+After a `collections` call with `action: "create"` or `"delete"`, or a `category` call
+with `action: "set"` or `"delete"`, succeeds, the server sends a
+`notifications/resources/list_changed` notification so a connected client knows
+`collection://list` / `category://list` changed instead of relying on a stale cached
+copy. Read actions (`list`, `get`) and failed mutations never trigger a notification;
+plain memory writes (`remember`, `forget`, etc.) don't either — `memory://list` churns
+too often per call for the notification to be useful there. The capability is declared
+only where it is delivered: the per-session Streamable HTTP `/mcp` transport does not
+declare `resources.listChanged` (and never sends the notification, since it is not
+wired to those connections), so an HTTP client sees an empty `resources` capability in
+the server's `initialize` result.
 
 ### `memory://list` - Paginated Memory Listing
 
