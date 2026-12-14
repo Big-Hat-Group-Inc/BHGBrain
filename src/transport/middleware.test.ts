@@ -180,6 +180,61 @@ describe('transport middleware hardening', () => {
     expect(timingSafeEqualSpy).not.toHaveBeenCalled();
   });
 
+  // fix-mcp-protocol-conformance-gaps task 3.1 (eval finding F-4): both 401
+  // paths answer with RFC 6750's Bearer challenge, and neither advertises a
+  // `resource_metadata` parameter — this server is not an OAuth resource
+  // server and must not point clients at metadata it does not serve.
+  it('challenges a missing Authorization header with a bare Bearer challenge', () => {
+    process.env.BHGBRAIN_TOKEN = 'secret-token';
+
+    const logger = { warn: vi.fn() } as unknown as pino.Logger;
+    const config = {
+      transport: { http: { bearer_token_env: 'BHGBRAIN_TOKEN' } },
+    } as unknown as BrainConfig;
+    const middleware = createAuthMiddleware(config, logger);
+
+    const req = { path: '/tool/remember', headers: {} } as unknown as Request;
+    const res = createResponseDouble() as unknown as Response;
+    const next = vi.fn() as unknown as NextFunction;
+
+    middleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(401);
+    expect(res.setHeader).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer realm="bhgbrain"');
+    const challenge = (res.setHeader as ReturnType<typeof vi.fn>).mock.calls
+      .find(call => call[0] === 'WWW-Authenticate')?.[1] as string;
+    expect(challenge.startsWith('Bearer')).toBe(true);
+    expect(challenge).not.toContain('error=');
+    expect(challenge).not.toContain('resource_metadata');
+  });
+
+  it('marks the challenge with error="invalid_token" when a token was sent and rejected', () => {
+    process.env.BHGBRAIN_TOKEN = 'a-valid-secret-token';
+
+    const logger = { warn: vi.fn() } as unknown as pino.Logger;
+    const config = {
+      transport: { http: { bearer_token_env: 'BHGBRAIN_TOKEN' } },
+    } as unknown as BrainConfig;
+    const middleware = createAuthMiddleware(config, logger);
+
+    const req = {
+      path: '/tool/remember',
+      headers: { authorization: 'Bearer wrong-token' },
+    } as unknown as Request;
+    const res = createResponseDouble() as unknown as Response;
+    const next = vi.fn() as unknown as NextFunction;
+
+    middleware(req, res, next);
+
+    expect(next).not.toHaveBeenCalled();
+    expect(res.status).toHaveBeenCalledWith(401);
+    const challenge = (res.setHeader as ReturnType<typeof vi.fn>).mock.calls
+      .find(call => call[0] === 'WWW-Authenticate')?.[1] as string;
+    expect(challenge).toBe('Bearer realm="bhgbrain", error="invalid_token"');
+    expect(challenge).not.toContain('resource_metadata');
+  });
+
   it('rate limits by trusted identity rather than x-client-id header', () => {
     const metrics = { setGauge: vi.fn(), incCounter: vi.fn() } as unknown as MetricsCollector;
     const logger = { warn: vi.fn() } as unknown as pino.Logger;

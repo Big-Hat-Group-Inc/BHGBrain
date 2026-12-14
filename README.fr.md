@@ -2889,6 +2889,8 @@ La valeur du token est lue depuis la variable d'environnement nommée dans `tran
 
 Le token fourni est comparé au secret configuré à l'aide d'une comparaison en temps constant (`crypto.timingSafeEqual`), de sorte qu'une non-correspondance ne divulgue pas d'information temporelle sur l'octet qui diffère. Les tokens dont la longueur diffère de celle du secret configuré échouent immédiatement en mode fermé, sans tenter la comparaison en temps constant.
 
+Une requête sans token valide reçoit `401` avec un défi Bearer RFC 6750 dans l'en-tête `WWW-Authenticate` : `Bearer realm="bhgbrain"` lorsqu'aucun token n'a été envoyé, et `Bearer realm="bhgbrain", error="invalid_token"` lorsqu'un token a été envoyé et rejeté. Le défi ne comporte aucun paramètre `resource_metadata` — le serveur n'est pas un serveur de ressources OAuth et ne sert pas de métadonnées de ressource protégée. Le corps d'erreur JSON est inchangé.
+
 **Sécurité fermée pour les liaisons externes :** Si l'hôte HTTP est non-loopback (ni `127.0.0.1`, ni `localhost`, ni `::1`) et qu'aucun token n'est configuré, le serveur **refuse de démarrer** :
 
 ```
@@ -3002,7 +3004,7 @@ BHGBrain expose des ressources MCP (lisibles via `ReadResource`) en plus des out
 
 ### Notifications de changement de liste de ressources (list_changed)
 
-BHGBrain déclare la capacité MCP `resources.listChanged`. Après le succès d'un
+Via le transport stdio, BHGBrain déclare la capacité MCP `resources.listChanged`. Après le succès d'un
 appel `collections` avec `action: "create"` ou `"delete"`, ou d'un appel `category`
 avec `action: "set"` ou `"delete"`, le serveur envoie une notification
 `notifications/resources/list_changed` afin qu'un client connecté sache que
@@ -3010,10 +3012,11 @@ avec `action: "set"` ou `"delete"`, le serveur envoie une notification
 en cache obsolète. Les actions de lecture (`list`, `get`) et les mutations
 échouées ne déclenchent jamais de notification ; les écritures de souvenirs
 simples (`remember`, `forget`, etc.) non plus — `memory://list` change trop souvent
-par appel pour que la notification y soit utile. Cette notification n'est envoyée
-que via le transport stdio (un `Server` unique à durée de vie longue par connexion
-stdio) ; elle n'est pas connectée aux connexions par session du transport
-Streamable HTTP `/mcp`.
+par appel pour que la notification y soit utile. La capacité n'est déclarée que là
+où elle est livrée : le transport par session Streamable HTTP `/mcp` ne déclare pas
+`resources.listChanged` (et n'envoie jamais la notification, car il n'est pas
+connecté à ces connexions), donc un client HTTP voit une capacité `resources` vide
+dans le résultat `initialize` du serveur.
 
 `category://list` et `collection://list` (ainsi que la propre page `memories` de
 `collection://{name}`, documentée plus bas sous `memory://list`) sont également

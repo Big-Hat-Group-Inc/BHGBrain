@@ -893,6 +893,19 @@ describe('createHttpServer /mcp routes', () => {
     expect(Array.isArray(listRes.body.result.tools)).toBe(true);
   });
 
+  // fix-mcp-protocol-conformance-gaps task 2.4 (eval finding F-6): HTTP
+  // sessions are never wired to deliver notifications/resources/list_changed,
+  // so the initialize result must not declare it — only stdio does.
+  it('does not declare resources.listChanged in the initialize result over HTTP (2.4)', async () => {
+    const { app } = await buildApp(createConfig(false, true));
+
+    const initRes = await initializeSession(app);
+    expect(initRes.status).toBe(200);
+    const resourcesCapability = initRes.body.result.capabilities.resources;
+    expect(resourcesCapability).toBeDefined();
+    expect(resourcesCapability.listChanged).toBeUndefined();
+  });
+
   it('rejects an unknown session id with 404 and a sessionless non-initialize POST with 400 (3.3)', async () => {
     const { app } = await buildApp(createConfig(false, true));
 
@@ -944,6 +957,20 @@ describe('createHttpServer /mcp routes', () => {
       .set('Accept', MCP_ACCEPT)
       .send(initializeBody());
     expect(unauthenticated.status).toBe(401);
+    // fix-mcp-protocol-conformance-gaps task 3.2 (eval finding F-4): the 401
+    // carries RFC 6750's Bearer challenge, with error="invalid_token" when a
+    // token was sent and rejected. No resource_metadata — not an OAuth
+    // resource server.
+    expect(unauthenticated.headers['www-authenticate']).toBe('Bearer realm="bhgbrain"');
+
+    const invalidToken = await request(authApp)
+      .post('/mcp')
+      .set('Content-Type', 'application/json')
+      .set('Accept', MCP_ACCEPT)
+      .set('Authorization', 'Bearer wrong-token')
+      .send(initializeBody());
+    expect(invalidToken.status).toBe(401);
+    expect(invalidToken.headers['www-authenticate']).toBe('Bearer realm="bhgbrain", error="invalid_token"');
 
     const { app: limitedApp } = await buildApp(
       createConfig(false, true, { rateLimitRpm: 1 }),

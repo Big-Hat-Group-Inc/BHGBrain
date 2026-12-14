@@ -2675,6 +2675,8 @@ token 值从 `transport.http.bearer_token_env`（默认：`BHGBRAIN_TOKEN`）命
 
 提交的 token 会使用恒定时间比较（`crypto.timingSafeEqual`）与配置的密钥进行比对，因此不匹配时不会泄露关于首个差异字节位置的时间信息。长度与配置密钥不同的 token 会立即安全失败关闭，不会尝试恒定时间比较。
 
+未携带有效 token 的请求会收到 `401`，并在 `WWW-Authenticate` 头中携带符合 RFC 6750 的 Bearer 质询：未发送 token 时为 `Bearer realm="bhgbrain"`，token 已发送但被拒绝时为 `Bearer realm="bhgbrain", error="invalid_token"`。该质询不包含 `resource_metadata` 参数——服务器不是 OAuth 资源服务器，不提供受保护资源元数据。JSON 错误响应体保持不变。
+
 **外部绑定的安全失败关闭：** 如果 HTTP 主机为非回环地址（非 `127.0.0.1`、`localhost` 或 `::1`）且未配置 token，服务器**拒绝启动**：
 
 ```
@@ -2788,15 +2790,16 @@ BHGBrain 除了工具之外还通过 `ReadResource` 暴露 MCP 资源。
 
 ### 资源列表变更通知（list_changed）
 
-BHGBrain 声明了 `resources.listChanged` MCP 能力。当 `collections` 调用的
+通过 stdio 传输，BHGBrain 声明 `resources.listChanged` MCP 能力。当 `collections` 调用的
 `action: "create"` 或 `"delete"`，或 `category` 调用的 `action: "set"` 或
 `"delete"` 成功后，服务器会发送 `notifications/resources/list_changed` 通知，
 使已连接的客户端知道 `collection://list` / `category://list` 已发生变化，
 而不必依赖过期的缓存副本。只读操作（`list`、`get`）和失败的变更操作
 永远不会触发通知；普通的记忆写入（`remember`、`forget` 等）也不会——因为
-`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该通知仅通过
-stdio 传输发送（每个 stdio 连接对应一个长期存活的 `Server`）；它没有接入
-基于会话的 Streamable HTTP `/mcp` 连接。
+`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该能力只在真正
+送达的地方声明：基于会话的 Streamable HTTP `/mcp` 传输不声明
+`resources.listChanged`（也从不发送该通知，因为它未接入这些连接），因此
+HTTP 客户端在服务器的 `initialize` 结果中看到空的 `resources` 能力。
 
 `category://list` 与 `collection://list`（以及 `collection://{name}` 自身的
 `memories` 分页，见下文 `memory://list` 部分）同样在 `defaults.max_response_chars`

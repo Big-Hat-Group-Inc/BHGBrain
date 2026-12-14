@@ -2867,6 +2867,8 @@ Der Token-Wert wird aus der in `transport.http.bearer_token_env` genannten Umgeb
 
 Das übermittelte Token wird mit einem zeitkonstanten Vergleich (`crypto.timingSafeEqual`) gegen das konfigurierte Geheimnis geprüft, sodass eine Abweichung keine Zeitinformationen darüber preisgibt, welches Byte abweicht. Tokens mit einer anderen Länge als das konfigurierte Geheimnis schlagen sofort fehl (fail-closed), ohne den zeitkonstanten Vergleich zu versuchen.
 
+Eine Anfrage ohne gültiges Token erhält `401` mit einer Bearer-Challenge nach RFC 6750 im `WWW-Authenticate`-Header: `Bearer realm="bhgbrain"`, wenn kein Token gesendet wurde, und `Bearer realm="bhgbrain", error="invalid_token"`, wenn ein Token gesendet und zurückgewiesen wurde. Die Challenge enthält keinen `resource_metadata`-Parameter — der Server ist kein OAuth-Resource-Server und stellt keine geschützten Ressourcen-Metadaten bereit. Der JSON-Fehlerbody bleibt unverändert.
+
 **Fail-Closed für externe Bindungen:** Wenn der HTTP-Host nicht Loopback ist (nicht `127.0.0.1`, `localhost` oder `::1`) und kein Token konfiguriert ist, **verweigert der Server den Start**:
 
 ```
@@ -2980,7 +2982,7 @@ BHGBrain stellt zusätzlich zu Tools MCP-Ressourcen (lesbar über `ReadResource`
 
 ### Ressourcenlisten-Änderungsbenachrichtigungen (list_changed)
 
-BHGBrain deklariert die MCP-Fähigkeit `resources.listChanged`. Nachdem ein
+Über den stdio-Transport deklariert BHGBrain die MCP-Fähigkeit `resources.listChanged`. Nachdem ein
 `collections`-Aufruf mit `action: "create"` oder `"delete"` bzw. ein
 `category`-Aufruf mit `action: "set"` oder `"delete"` erfolgreich war, sendet der
 Server eine `notifications/resources/list_changed`-Benachrichtigung, damit ein
@@ -2989,9 +2991,11 @@ haben, statt sich auf eine veraltete zwischengespeicherte Kopie zu verlassen.
 Lesende Aktionen (`list`, `get`) und fehlgeschlagene Mutationen lösen niemals eine
 Benachrichtigung aus; auch einfache Speicherschreibvorgänge (`remember`, `forget`
 usw.) tun dies nicht — `memory://list` ändert sich dafür bei jedem Aufruf zu häufig.
-Diese Benachrichtigung wird nur über den stdio-Transport gesendet (ein
-langlebiger `Server` pro stdio-Verbindung); sie ist nicht mit den
-sitzungsbasierten Streamable-HTTP-`/mcp`-Verbindungen verdrahtet.
+Die Fähigkeit wird nur dort deklariert, wo sie auch zugestellt wird: Der
+sitzungsbasierte Streamable-HTTP-`/mcp`-Transport deklariert `resources.listChanged`
+nicht (und sendet die Benachrichtigung niemals, da sie nicht mit diesen Verbindungen
+verdrahtet ist); ein HTTP-Client sieht daher im `initialize`-Ergebnis des Servers eine
+leere `resources`-Fähigkeit.
 
 `category://list` und `collection://list` (sowie die eigene `memories`-Seite von
 `collection://{name}`, dokumentiert weiter unten unter `memory://list`) werden
