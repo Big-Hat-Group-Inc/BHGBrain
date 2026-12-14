@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, createReadStream } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, realpathSync, unlinkSync, createReadStream } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { BrainConfig } from '../config/index.js';
 import type { StorageManager } from '../storage/index.js';
 import { atomicWriteStreamAsync, writeChunk } from '../storage/sqlite.js';
@@ -271,6 +271,63 @@ export class BackupService {
     }
 
     return { pruned, missingFlagged, failed };
+  }
+
+  /**
+   * Confines a non-CLI restore path to a regular file inside the backups
+   * directory (confine-backup-restore-path, design.md decisions 1, 2 and 5).
+   * Bare file names resolve inside the backups directory; inputs with
+   * directory segments resolve from the working directory so a relative
+   * `data_dir` round-trips the path returned by `create()` and `list()`.
+   * Both sides are resolved through symlinks before comparing with
+   * `path.relative`, testing the first path segment so a file named
+   * `..archive.bhgb` inside the directory is still accepted. A missing file
+   * inside the directory resolves via its parent so `restore()` reports
+   * "not found" only after confinement has passed; every outside,
+   * unresolvable, or non-regular-file path gets one identical refusal.
+   */
+  resolveRestorePath(input: string): string {
+    const refusalMessage = 'Backup path must be inside the backups directory';
+    const candidate = dirname(input) === '.'
+      ? resolve(this.backupDir, input)
+      : resolve(input);
+
+    let backupsRoot: string;
+    try {
+      backupsRoot = realpathSync(this.backupDir);
+    } catch {
+      throw invalidInput(refusalMessage);
+    }
+
+    let resolvedCandidate: string;
+    try {
+      resolvedCandidate = realpathSync(candidate);
+    } catch {
+      try {
+        resolvedCandidate = join(realpathSync(dirname(candidate)), basename(candidate));
+      } catch {
+        throw invalidInput(refusalMessage);
+      }
+    }
+
+    const rel = relative(backupsRoot, resolvedCandidate);
+    if (rel === '' || isAbsolute(rel) || rel.split(sep)[0] === '..') {
+      throw invalidInput(refusalMessage);
+    }
+
+    try {
+      if (!lstatSync(resolvedCandidate).isFile()) {
+        throw invalidInput(refusalMessage);
+      }
+    } catch (err) {
+      if (err instanceof BrainError) throw err;
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return resolvedCandidate;
+      }
+      throw invalidInput(refusalMessage);
+    }
+
+    return resolvedCandidate;
   }
 
   async restore(backupPath: string): Promise<RestoreResult> {

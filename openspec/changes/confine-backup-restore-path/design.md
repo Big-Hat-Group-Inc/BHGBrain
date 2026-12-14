@@ -28,7 +28,7 @@ The tool input schema is strict, so a caller cannot add fields to it.
 ## Decisions
 
 1. **Resolve, then compare with `path.relative`.**
-   - A helper on `BackupService`, `resolveRestorePath(input)`, joins a bare file name onto the backups directory, resolves the real path of the result and of the backups directory, and computes `path.relative(backupsDir, candidate)`.
+   - A helper on `BackupService`, `resolveRestorePath(input)`, joins a bare file name onto the backups directory (inputs with directory segments resolve from the working directory, so a relative `data_dir` round-trips the path `create()`/`list()` returned), resolves the real path of the result and of the backups directory, and computes `path.relative(backupsDir, candidate)`.
    - The candidate is outside when the relative path is empty, is absolute, or has `..` as its first path segment. The test is on the segment, not on the string prefix, so a file named `..archive.bhgb` inside the directory is still accepted.
    - Real paths are used on both sides so a link inside the directory that points outside is refused, and a backups directory that is itself a link still works.
    - `realpathSync` throws for a missing file. The helper then resolves the real path of the parent directory and re-attaches the file name, so a missing file inside the directory reports "not found" and anything outside reports the confinement message.

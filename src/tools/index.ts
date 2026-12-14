@@ -249,7 +249,7 @@ async function dispatch(
     case 'collections_list': return handleCollectionsList(ctx, args, logCtx);
     case 'category': return handleCategory(ctx, args);
     case 'category_get': return handleCategoryGet(ctx, args);
-    case 'backup': return handleBackup(ctx, args, options);
+    case 'backup': return handleBackup(ctx, args, caller, options);
     case 'bootstrap': return handleBootstrap(ctx, args, logCtx);
     case 'import': return handleImport(ctx, args, logCtx, options);
     case 'revisions': return handleRevisions(ctx, args, clientId, logCtx);
@@ -1314,7 +1314,12 @@ async function handleCategoryGet(ctx: ToolContext, args: unknown): Promise<unkno
   }))};
 }
 
-async function handleBackup(ctx: ToolContext, args: unknown, options?: ToolCallOptions): Promise<unknown> {
+async function handleBackup(
+  ctx: ToolContext,
+  args: unknown,
+  caller: NonNullable<ToolCallOptions['caller']>,
+  options?: ToolCallOptions,
+): Promise<unknown> {
   const input = parseInput(BackupInputSchema, args);
 
   switch (input.action) {
@@ -1324,11 +1329,13 @@ async function handleBackup(ctx: ToolContext, args: unknown, options?: ToolCallO
     case 'list':
       return { backups: ctx.backup.list() };
 
-    case 'restore':
+    case 'restore': {
       if (!input.path) throw invalidInput('path is required for restore');
+      const backupPath = caller === 'cli' ? input.path : ctx.backup.resolveRestorePath(input.path);
       // Deliberately no AbortSignal: once restore activation begins, the
       // restore must run to completion rather than leave a half-swapped store.
-      return ctx.backup.restore(input.path);
+      return ctx.backup.restore(backupPath);
+    }
   }
 }
 

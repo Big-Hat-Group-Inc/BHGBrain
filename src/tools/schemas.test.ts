@@ -128,6 +128,13 @@ describe('MCP_TOOL_DEFINITIONS (task 2.1)', () => {
     }
   });
 
+  it('describes the backups-directory confinement rule on the backup restore path property (confine-backup-restore-path)', () => {
+    const backup = MCP_TOOL_DEFINITIONS.find(t => t.name === 'backup')!;
+    const pathDescription = backup.inputSchema.properties.path?.description ?? '';
+    expect(pathDescription).toContain('backup list');
+    expect(pathDescription).toContain("inside the server's backups directory");
+  });
+
   it('each narrowed write tool names the read-only tool that now holds its read', () => {
     const counterparts: Record<string, string> = {
       collections: 'collections_list',
@@ -388,17 +395,17 @@ const TOOL_ACTION_CLASSIFICATION: Record<string, Record<string, ActionClassifica
   backup: {
     create: {
       class: 'reversible',
-      refs: ['src/tools/index.ts:1295-1296', 'src/backup/index.ts:93-177', 'src/backup/index.ts:212-269'],
+      refs: ['src/tools/index.ts:1299-1300', 'src/backup/index.ts:93-177', 'src/backup/index.ts:212-269'],
       reason: 'Writes a new SQLite snapshot file; retention pruning removes only redundant backup copies, never live memories.',
     },
     restore: {
       class: 'destructive',
-      refs: ['src/tools/index.ts:1301-1303', 'src/backup/index.ts:271-402'],
+      refs: ['src/tools/index.ts:1305-1310', 'src/backup/index.ts:281-321', 'src/backup/index.ts:323-454'],
       reason: 'Replaces both stores with an older snapshot, discarding all writes since that backup with no server-tool undo.',
     },
     list: {
       class: 'read',
-      refs: ['src/tools/index.ts:1298-1299', 'src/backup/index.ts:188-199'],
+      refs: ['src/tools/index.ts:1302-1303', 'src/backup/index.ts:188-199'],
       reason: 'Reads backup metadata rows; read-only.',
     },
   },
