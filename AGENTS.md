@@ -219,6 +219,15 @@ the README's "Embedding Model Migration" section.
   derivable client IP fails closed (HTTP 400) rather than sharing a fallback bucket.
 - **Input Validation**: Size limits, sanitization
 - **Network Binding**: Loopback-only by default
+- **Origin / Host validation**: `createOriginHostMiddleware`
+  (`src/transport/middleware.ts`, registered directly after request context)
+  refuses a present non-loopback `Origin` not listed in
+  `security.allowed_origins` with `403 FORBIDDEN` on every route. When no bearer
+  token is configured, it also requires a loopback `Host` (or one in
+  `security.allowed_hosts`) on any bind address, except on `/health/live` and
+  `/health/ready`; with a token, `Host` is checked only when
+  `security.allowed_hosts` is non-empty. Refusals log `origin_rejected` /
+  `host_rejected` and increment `bhgbrain_http_origin_rejected_total{reason}`.
 - **Audit Logging**: All operations logged
 
 ## OpenSpec Integration

@@ -647,6 +647,13 @@ Le fichier est créé automatiquement au premier démarrage avec toutes les vale
     "require_loopback_http": true,
     // Autoriser explicitement l'accès HTTP externe non authentifié (journalise un avertissement très visible)
     "allow_unauthenticated_http": false,
+    // Origines complètes supplémentaires (scheme://host[:port]) acceptées dans l'en-tête Origin
+    // en plus des origines loopback sur toutes les routes (voir Vérification d'Origin et de Host).
+    "allowed_origins": [],
+    // Noms d'hôte supplémentaires (sans port) acceptés dans l'en-tête Host. Toujours exigé
+    // avec les noms loopback lorsqu'aucun token Bearer n'est défini ; avec un token, exigé
+    // uniquement si cette liste n'est pas vide (voir Vérification d'Origin et de Host).
+    "allowed_hosts": [],
     // Masquer les valeurs de token dans les journaux structurés
     "log_redaction": true,
     // Nombre maximum de requêtes par minute par IP client pour le transport HTTP
@@ -2763,6 +2770,7 @@ dans les journaux.
 | `bhgbrain_rate_limit_buckets` | jauge | Compartiments de suivi de la limitation de débit actifs |
 | `bhgbrain_rate_limited_total` | compteur | Total des requêtes avec limitation de débit |
 | `bhgbrain_rate_limit_capacity_rejected_total` | compteur | Total des requêtes rejetées avec 429 car la table des compartiments de limitation de débit était à sa capacité `security.rate_limit_max_buckets` pour une identité client réellement nouvelle |
+| `bhgbrain_http_origin_rejected_total` | compteur | Total des requêtes HTTP refusées avec 403 `FORBIDDEN` par la vérification Origin/Host, étiquetées `reason` (`origin` ou `host`) |
 | `bhgbrain_qdrant_fanout_width` | jauge | Nombre de collections auxquelles la dernière requête `search`/`recall` sans collection s'est propagée, après une éventuelle troncature par `qdrant.fanout.max_collections` |
 | `bhgbrain_qdrant_fanout_truncated_total` | compteur | Incrémenté chaque fois que la liste de collections cibles d'une requête sans collection est tronquée à `qdrant.fanout.max_collections` |
 | `recall_zero_after_filter` | compteur | Incrémenté lorsque la revérification défensive de type/tags/`after`/`before` après récupération de `recall` supprime un résultat que le magasin avait déjà déclaré correspondant — un signal de famine de filtrage qui devrait rester à 0 en régime stable |
@@ -2846,6 +2854,8 @@ La valeur du token est lue depuis la variable d'environnement nommée dans `tran
 
 Le token fourni est comparé au secret configuré à l'aide d'une comparaison en temps constant (`crypto.timingSafeEqual`), de sorte qu'une non-correspondance ne divulgue pas d'information temporelle sur l'octet qui diffère. Les tokens dont la longueur diffère de celle du secret configuré échouent immédiatement en mode fermé, sans tenter la comparaison en temps constant.
 
+Une requête sans token valide reçoit `401` avec un défi Bearer RFC 6750 dans l'en-tête `WWW-Authenticate` : `Bearer realm="bhgbrain"` lorsqu'aucun token n'a été envoyé, et `Bearer realm="bhgbrain", error="invalid_token"` lorsqu'un token a été envoyé et rejeté. Le défi ne comporte aucun paramètre `resource_metadata` — le serveur n'est pas un serveur de ressources OAuth et ne sert pas de métadonnées de ressource protégée. Le corps d'erreur JSON est inchangé.
+
 **Sécurité fermée pour les liaisons externes :** Si l'hôte HTTP est non-loopback (ni `127.0.0.1`, ni `localhost`, ni `::1`) et qu'aucun token n'est configuré, le serveur **refuse de démarrer** :
 
 ```
@@ -2876,6 +2886,18 @@ Pour lier à une adresse non-loopback (ex. pour des clients distants sur un rés
 ```
 
 Assurez-vous que `BHGBRAIN_TOKEN` est défini dans cette configuration.
+
+### Vérification d'Origin et de Host
+
+Chaque route HTTP vérifie `Origin` et (selon qu'un token Bearer est configuré) `Host` avant l'authentification ou l'exécution d'un handler, afin qu'une page web ne puisse pas utiliser le DNS rebinding pour lire, modifier ou supprimer des souvenirs sur un serveur fonctionnant sans token :
+
+- **`Origin` (toujours vérifié, sur toutes les routes) :** une requête sans en-tête `Origin` (tous les clients MCP CLI et agents) n'est pas affectée. Lorsque `Origin` est présent, il doit s'agir d'une origine loopback (`http://localhost`, `http://127.0.0.1` ou `http://[::1]`, sur n'importe quel port) ou correspondre exactement à une entrée de `security.allowed_origins` (valeurs complètes `scheme://host[:port]`, `[]` par défaut). Tout le reste — y compris `Origin: null`, une valeur non analysable ou un nom trompeur comme `http://localhost.attacker.example` — est refusé avec HTTP `403` (`{ error: { code: "FORBIDDEN", retryable: false } }`). Cela vaut pour `/mcp`, `/tool/:name`, `/resource`, `/metrics` comme pour les sondes de santé.
+- **`Host` sans token Bearer configuré :** sur toute adresse d'écoute (`127.0.0.1` ou `0.0.0.0`), chaque route sauf `/health/live` et `/health/ready` exige que `Host` soit `localhost`, `127.0.0.1` ou `[::1]` (n'importe quel port) ou figure dans `security.allowed_hosts` (noms d'hôte sans port, `[]` par défaut). Un `Host` absent ou inattendu est refusé avec `403`. Les sondes de santé sont exemptées de la vérification de `Host` afin que les orchestrateurs puissent sonder par adresse IP, mais pas de la vérification d'`Origin`.
+- **`Host` avec token Bearer configuré :** `Host` n'est pas vérifié tant que `security.allowed_hosts` est vide ; si vous la remplissez, `Host` doit être un nom loopback ou figurer dans cette liste.
+
+Les refus sont journalisés en `warn` (`origin_rejected` ou `host_rejected`, avec la valeur refusée et le chemin) et comptés dans `bhgbrain_http_origin_rejected_total{reason="origin"|"host"}`. Aucun en-tête `Access-Control-Allow-*` (CORS) n'est ajouté.
+
+**Dépannage de `403 FORBIDDEN` :** consultez le journal du serveur pour `origin_rejected` ou `host_rejected` afin de voir la valeur refusée. Ajoutez une origine légitime de navigateur/outil (ex. `"https://tools.example"`) à `security.allowed_origins`, ou un nom d'hôte non loopback par lequel un serveur ouvert est joint (ex. `"nas"` pour `http://nas:3721`) à `security.allowed_hosts`, puis redémarrez.
 
 ### Confiance envers le proxy
 
@@ -2947,7 +2969,7 @@ BHGBrain expose des ressources MCP (lisibles via `ReadResource`) en plus des out
 
 ### Notifications de changement de liste de ressources (list_changed)
 
-BHGBrain déclare la capacité MCP `resources.listChanged`. Après le succès d'un
+Via le transport stdio, BHGBrain déclare la capacité MCP `resources.listChanged`. Après le succès d'un
 appel `collections` avec `action: "create"` ou `"delete"`, ou d'un appel `category`
 avec `action: "set"` ou `"delete"`, le serveur envoie une notification
 `notifications/resources/list_changed` afin qu'un client connecté sache que
@@ -2955,10 +2977,11 @@ avec `action: "set"` ou `"delete"`, le serveur envoie une notification
 en cache obsolète. Les actions de lecture (`list`, `get`) et les mutations
 échouées ne déclenchent jamais de notification ; les écritures de souvenirs
 simples (`remember`, `forget`, etc.) non plus — `memory://list` change trop souvent
-par appel pour que la notification y soit utile. Cette notification n'est envoyée
-que via le transport stdio (un `Server` unique à durée de vie longue par connexion
-stdio) ; elle n'est pas connectée aux requêtes `/mcp` sans état du transport
-Streamable HTTP, qui ne maintiennent aucune connexion ouverte.
+par appel pour que la notification y soit utile. La capacité n'est déclarée que là
+où elle est livrée : le transport Streamable HTTP `/mcp` sans état ne déclare pas
+`resources.listChanged` (et n'envoie jamais la notification, car ses requêtes ne
+maintiennent aucune connexion ouverte), donc un client HTTP voit une capacité `resources` vide
+dans le résultat `initialize` du serveur.
 
 `category://list` et `collection://list` (ainsi que la propre page `memories` de
 `collection://{name}`, documentée plus bas sous `memory://list`) sont également
@@ -4355,6 +4378,12 @@ Pour exécuter un serveur partagé unique sur une VM Linux Azure que vos apparei
 ---
 
 ## Mise à jour
+
+### 1.34.14 → 1.34.15 (Validation HTTP d'Origin et de Host)
+
+**Rupture dans un cas :** un serveur non authentifié (sans `BHGBRAIN_TOKEN`) joint par un nom non loopback — par exemple un conteneur ouvert (`BHGBRAIN_ALLOW_UNAUTHENTICATED=true`) joint sur un réseau local comme `http://nas:3721` — répond désormais `403 FORBIDDEN` jusqu'à ce que ce nom soit ajouté à `security.allowed_hosts` dans `config.json`. Les serveurs avec token Bearer et les clients CLI/agent qui n'envoient pas d'en-tête `Origin` n'ont besoin d'aucun changement de configuration ; `/health/live` et `/health/ready` restent exemptés de la vérification de `Host`. Voir [Vérification d'Origin et de Host](#sécurité).
+
+**Note de retour arrière :** le serveur n'écrit `config.json` qu'au premier démarrage (ou lorsque `device.id` change). Un `config.json` écrit pour la première fois par 1.34.15 contient `security.allowed_origins` et `security.allowed_hosts`, que le schéma strict des versions antérieures refuse ; si vous revenez à une version antérieure, supprimez ces deux clés de `config.json`.
 
 ### 1.3 → 1.4 (Résilience et observabilité)
 

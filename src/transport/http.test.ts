@@ -18,6 +18,10 @@ describe('createHttpServer', () => {
     overrides?: {
       trustProxy?: false | number | string[];
       rateLimitRpm?: number;
+      host?: string;
+      requireLoopback?: boolean;
+      allowedOrigins?: string[];
+      allowedHosts?: string[];
     },
   ): BrainConfig {
     return {
@@ -35,7 +39,7 @@ describe('createHttpServer', () => {
       transport: {
         http: {
           enabled: true,
-          host: '127.0.0.1',
+          host: overrides?.host ?? '127.0.0.1',
           port: 3721,
           bearer_token_env: 'BHGBRAIN_TOKEN',
           keep_alive_timeout_ms: 65000,
@@ -79,8 +83,10 @@ describe('createHttpServer', () => {
       },
       search: { hybrid_weights: { semantic: 0.7, fulltext: 0.3 } },
       security: {
-        require_loopback_http: true,
+        require_loopback_http: overrides?.requireLoopback ?? true,
         allow_unauthenticated_http: !authRequired,
+        ...(overrides?.allowedOrigins !== undefined ? { allowed_origins: overrides.allowedOrigins } : {}),
+        ...(overrides?.allowedHosts !== undefined ? { allowed_hosts: overrides.allowedHosts } : {}),
         log_redaction: true,
         rate_limit_rpm: overrides?.rateLimitRpm ?? 100,
         rate_limit_max_buckets: 10_000,
@@ -116,8 +122,17 @@ describe('createHttpServer', () => {
       recordHistogram: (name: string, value: number) => void;
     }>;
     resources?: { handle: (uri: string) => Promise<unknown> };
+    authToken?: string | null;
   }) {
-    process.env.BHGBRAIN_TOKEN = 'secret-token';
+    if (overrides && 'authToken' in overrides) {
+      if (overrides.authToken === null) {
+        delete process.env.BHGBRAIN_TOKEN;
+      } else {
+        process.env.BHGBRAIN_TOKEN = overrides.authToken;
+      }
+    } else {
+      process.env.BHGBRAIN_TOKEN = 'secret-token';
+    }
     handleToolMock.mockClear();
 
     const { createHttpServer } = await import('./http.js');
@@ -550,6 +565,199 @@ describe('createHttpServer', () => {
     });
   });
 
+  // validate-http-origin-and-host (BIG-1262) tasks 2.5 and 3.1-3.3.
+  describe('Origin and Host validation (validate-http-origin-and-host)', () => {
+    const MCP_ACCEPT = 'application/json, text/event-stream';
+
+    function initializeBody() {
+      return {
+        jsonrpc: '2.0' as const,
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-06-18',
+          capabilities: {},
+          clientInfo: { name: 'test-client', version: '0.0.0' },
+        },
+      };
+    }
+
+    it('refuses a foreign Origin with 403 before auth (no 401, no auth_failed log) and still stamps X-Request-Id (task 2.5)', async () => {
+      const { app, logger } = await buildApp(createConfig(false, true));
+      handleToolMock.mockClear();
+
+      const res = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://attacker.example:3721')
+        .send({ query: 'anything' });
+
+      expect(res.status).toBe(403);
+      expect(res.headers['x-request-id']).toBeTruthy();
+      expect(res.body).toEqual({
+        error: { code: 'FORBIDDEN', message: expect.stringContaining('security.allowed_origins'), retryable: false },
+      });
+      expect(handleToolMock).not.toHaveBeenCalled();
+      const events = logger.warn.mock.calls.map(call => (call[0] as { event?: string }).event);
+      expect(events).toContain('origin_rejected');
+      expect(events).not.toContain('auth_failed');
+    });
+
+    it('refuses a foreign Origin on /mcp, /tool/recall, /resource and /health/live with no token, running no handler (task 3.1)', async () => {
+      const checkLiveness = vi.fn(() => ({ status: 'ok' as const, uptime_seconds: 1 }));
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app, mcp } = await buildApp(createConfig(false, false), {
+        authToken: null,
+        health: { check: vi.fn(), checkLiveness },
+        resources: { handle: resourcesHandle },
+      });
+      handleToolMock.mockClear();
+      const handlePost = vi.spyOn(mcp, 'handlePost');
+
+      const mcpRes = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Origin', 'http://attacker.example:3721')
+        .send(initializeBody());
+      expect(mcpRes.status).toBe(403);
+      expect(mcpRes.body.error.code).toBe('FORBIDDEN');
+      expect(handlePost).not.toHaveBeenCalled();
+
+      const toolRes = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://attacker.example:3721')
+        .send({ query: 'anything' });
+      expect(toolRes.status).toBe(403);
+      expect(toolRes.body.error.code).toBe('FORBIDDEN');
+      expect(handleToolMock).not.toHaveBeenCalled();
+
+      const resourceRes = await request(app)
+        .get('/resource')
+        .query({ uri: 'memory://list' })
+        .set('Origin', 'http://attacker.example:3721');
+      expect(resourceRes.status).toBe(403);
+      expect(resourceRes.body.error.code).toBe('FORBIDDEN');
+      expect(resourcesHandle).not.toHaveBeenCalled();
+
+      const liveRes = await request(app)
+        .get('/health/live')
+        .set('Origin', 'http://attacker.example:3721');
+      expect(liveRes.status).toBe(403);
+      expect(liveRes.body.error.code).toBe('FORBIDDEN');
+      expect(checkLiveness).not.toHaveBeenCalled();
+    });
+
+    it.each(['http://localhost.attacker.example', 'http://127.0.0.1.attacker.example', 'null'])(
+      'refuses Origin %s with 403',
+      async (origin) => {
+        const { app } = await buildApp(createConfig(false, false), { authToken: null });
+        const res = await request(app).get('/health/live').set('Origin', origin);
+        expect(res.status).toBe(403);
+        expect(res.body.error.code).toBe('FORBIDDEN');
+      },
+    );
+
+    it.each([
+      { bindHost: '127.0.0.1', requireLoopback: true },
+      { bindHost: '0.0.0.0', requireLoopback: false },
+    ])('refuses a rebinding GET /resource with Host: attacker.example:3721 and no Origin on $bindHost bind with no token (task 3.2)', async ({ bindHost, requireLoopback }) => {
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app } = await buildApp(
+        createConfig(false, false, { host: bindHost, requireLoopback }),
+        { authToken: null, resources: { handle: resourcesHandle } },
+      );
+
+      const res = await request(app)
+        .get('/resource?uri=memory://list')
+        .set('Host', 'attacker.example:3721');
+
+      expect(res.status).toBe(403);
+      expect(res.body.error.code).toBe('FORBIDDEN');
+      expect(resourcesHandle).not.toHaveBeenCalled();
+    });
+
+    it('exempts /health/live and /health/ready from the Host rule with no token (task 2.3)', async () => {
+      const { app } = await buildApp(createConfig(false, false), { authToken: null });
+
+      const live = await request(app).get('/health/live').set('Host', '10.0.0.12:3721');
+      expect(live.status).toBe(200);
+      expect(live.body.status).toBe('ok');
+
+      const ready = await request(app).get('/health/ready').set('Host', '10.0.0.12:3721');
+      expect(ready.status).toBe(200);
+      expect(ready.body.ready).toBe(true);
+    });
+
+    it('serves an authenticated request with an arbitrary Host when allowed_hosts is empty (task 3.3)', async () => {
+      const resourcesHandle = vi.fn(async (uri: string) => ({ uri }));
+      const { app } = await buildApp(
+        createConfig(false, true, { allowedHosts: [] }),
+        { resources: { handle: resourcesHandle } },
+      );
+
+      const res = await request(app)
+        .get('/resource?uri=memory://list')
+        .set('Host', 'arbitrary-proxy-name.example:3721')
+        .set('Authorization', 'Bearer secret-token');
+
+      expect(res.status).toBe(200);
+      expect(resourcesHandle).toHaveBeenCalledWith('memory://list');
+    });
+
+    it('enforces Host on /mcp when a token and a non-empty allowed_hosts list are set', async () => {
+      const { app } = await buildApp(createConfig(false, true, { allowedHosts: ['bhgbrain'] }));
+
+      const refused = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Host', 'other.example')
+        .set('Authorization', 'Bearer secret-token')
+        .send(initializeBody());
+      expect(refused.status).toBe(403);
+      expect(refused.body.error.code).toBe('FORBIDDEN');
+
+      const allowed = await request(app)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Host', 'bhgbrain:3721')
+        .set('Authorization', 'Bearer secret-token')
+        .send(initializeBody());
+      expect(allowed.status).toBe(200);
+    });
+
+    it('serves allow-listed origins and loopback origins without config changes for CLI clients', async () => {
+      handleToolMock.mockResolvedValue({ ok: true });
+      const { app } = await buildApp(
+        createConfig(false, false, { allowedOrigins: ['https://tools.example'] }),
+        { authToken: null },
+      );
+
+      const cli = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .send({ query: 'hello' });
+      expect(cli.status).toBe(200);
+
+      const loopback = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'http://localhost:5173')
+        .send({ query: 'hello' });
+      expect(loopback.status).toBe(200);
+
+      const listed = await request(app)
+        .post('/tool/recall')
+        .set('Content-Type', 'application/json')
+        .set('Origin', 'https://tools.example')
+        .send({ query: 'hello' });
+      expect(listed.status).toBe(200);
+    });
+  });
+
   // harden-http-server-lifecycle task 6.3: header hygiene.
   describe('security headers (task 6.3)', () => {
     it('sends no X-Powered-By and sends X-Content-Type-Options: nosniff', async () => {
@@ -677,6 +885,19 @@ describe('createHttpServer /mcp routes', () => {
       expect(initRes.body.result.serverInfo.name).toBe('bhgbrain');
     });
 
+    // fix-mcp-protocol-conformance-gaps task 2.4 (eval finding F-6): HTTP
+    // requests are never wired to deliver notifications/resources/list_changed,
+    // so the initialize result must not declare it — only stdio does.
+    it('does not declare resources.listChanged in the initialize result over HTTP (2.4)', async () => {
+      const { app } = await buildApp(createConfig(false, true));
+
+      const initRes = await initializeSession(app);
+      expect(initRes.status).toBe(200);
+      const resourcesCapability = initRes.body.result.capabilities.resources;
+      expect(resourcesCapability).toBeDefined();
+      expect(resourcesCapability.listChanged).toBeUndefined();
+    });
+
     it('serves tools/list with no earlier initialize (1.1/2.1)', async () => {
       const { app } = await buildApp(createConfig(false, true));
 
@@ -735,6 +956,20 @@ describe('createHttpServer /mcp routes', () => {
         .set('Accept', MCP_ACCEPT)
         .send(initializeBody());
       expect(unauthenticated.status).toBe(401);
+      // fix-mcp-protocol-conformance-gaps task 3.2 (eval finding F-4): the 401
+      // carries RFC 6750's Bearer challenge, with error="invalid_token" when a
+      // token was sent and rejected. No resource_metadata — not an OAuth
+      // resource server.
+      expect(unauthenticated.headers['www-authenticate']).toBe('Bearer realm="bhgbrain"');
+
+      const invalidToken = await request(authApp)
+        .post('/mcp')
+        .set('Content-Type', 'application/json')
+        .set('Accept', MCP_ACCEPT)
+        .set('Authorization', 'Bearer wrong-token')
+        .send(initializeBody());
+      expect(invalidToken.status).toBe(401);
+      expect(invalidToken.headers['www-authenticate']).toBe('Bearer realm="bhgbrain", error="invalid_token"');
 
       const { app: limitedApp } = await buildApp(
         createConfig(false, true, { rateLimitRpm: 1 }),

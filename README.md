@@ -647,6 +647,13 @@ The file is created automatically on first run with all defaults applied. Edit i
     "require_loopback_http": true,
     // Explicitly allow unauthenticated external HTTP (logs a high-visibility warning)
     "allow_unauthenticated_http": false,
+    // Extra full origins (scheme://host[:port]) accepted in the Origin header
+    // alongside loopback origins on every route (see Origin and Host Checks).
+    "allowed_origins": [],
+    // Extra host names (no port) accepted in the Host header. Always enforced
+    // alongside loopback names when no bearer token is set; enforced when a
+    // token is set only if this list is non-empty (see Origin and Host Checks).
+    "allowed_hosts": [],
     // Redact token values in structured logs
     "log_redaction": true,
     // Max requests per minute per client IP for HTTP transport
@@ -2725,6 +2732,7 @@ build not have it at all" is never ambiguous either from a probe or from a log.
 | `bhgbrain_rate_limit_buckets` | gauge | Active rate limit tracking buckets |
 | `bhgbrain_rate_limited_total` | counter | Total rate-limited requests |
 | `bhgbrain_rate_limit_capacity_rejected_total` | counter | Total requests rejected with 429 because the rate-limit bucket map was at `security.rate_limit_max_buckets` capacity for a genuinely new client identity |
+| `bhgbrain_http_origin_rejected_total` | counter | Total HTTP requests refused with 403 `FORBIDDEN` by the Origin/Host check, labeled `reason` (`origin` or `host`) |
 | `bhgbrain_qdrant_fanout_width` | gauge | Number of collections the most recent collectionless `search`/`recall` query fanned out to, after any `qdrant.fanout.max_collections` truncation |
 | `bhgbrain_qdrant_fanout_truncated_total` | counter | Incremented whenever a collectionless query's target-collection list was truncated to `qdrant.fanout.max_collections` |
 | `recall_zero_after_filter` | counter | Incremented when `recall`'s defensive post-retrieval type/tags/`after`/`before` re-check removes a result the store already claimed matched - a filter-starvation signal that should stay at 0 in steady state |
@@ -2802,6 +2810,8 @@ The token value is read from the environment variable named in `transport.http.b
 
 The supplied token is compared against the configured secret using a constant-time comparison (`crypto.timingSafeEqual`), so a mismatch does not leak timing information about which byte differs. Tokens of a different length than the configured secret fail closed immediately without attempting the constant-time comparison.
 
+A request without a valid token receives `401` with an RFC 6750 Bearer challenge in the `WWW-Authenticate` header: `Bearer realm="bhgbrain"` when no token was sent, and `Bearer realm="bhgbrain", error="invalid_token"` when a token was sent and rejected. The challenge carries no `resource_metadata` parameter — the server is not an OAuth resource server and does not serve protected-resource metadata. The JSON error body is unchanged.
+
 **Fail-closed for external bindings:** If the HTTP host is non-loopback (not `127.0.0.1`, `localhost`, or `::1`) and no token is configured, the server **refuses to start**:
 
 ```
@@ -2832,6 +2842,18 @@ To bind to a non-loopback address (e.g., for remote clients on a LAN):
 ```
 
 Make sure `BHGBRAIN_TOKEN` is set in this configuration.
+
+### Origin and Host Checks
+
+Every HTTP route checks `Origin` and (depending on whether a bearer token is configured) `Host` before authentication or any handler runs, so a web page cannot use DNS rebinding to read, change, or delete memories on a server that runs without a token:
+
+- **`Origin` (always checked, on every route):** a request with no `Origin` header (every CLI and agent MCP client) is unaffected. When `Origin` is present, it must be a loopback origin (`http://localhost`, `http://127.0.0.1`, or `http://[::1]`, on any port) or an exact match in `security.allowed_origins` (full `scheme://host[:port]` values, default `[]`). Anything else — including `Origin: null`, an unparseable value, or a lookalike such as `http://localhost.attacker.example` — is refused with HTTP `403` (`{ error: { code: "FORBIDDEN", retryable: false } }`). This holds on `/mcp`, `/tool/:name`, `/resource`, `/metrics`, and the health probes alike.
+- **`Host` when no bearer token is configured:** on any bind address (`127.0.0.1` or `0.0.0.0`), every route except `/health/live` and `/health/ready` requires `Host` to be `localhost`, `127.0.0.1`, or `[::1]` (any port) or listed in `security.allowed_hosts` (host names without a port, default `[]`). A missing or unexpected `Host` is refused with `403`. The health probes are exempt from the `Host` check so orchestrators can probe by IP address, but not from the `Origin` check.
+- **`Host` when a bearer token is configured:** `Host` is not checked unless `security.allowed_hosts` is non-empty; if you populate it, `Host` must be a loopback name or in that list.
+
+Refusals are logged at `warn` (`origin_rejected` or `host_rejected`, with the refused value and path) and counted in `bhgbrain_http_origin_rejected_total{reason="origin"|"host"}`. No `Access-Control-Allow-*` (CORS) headers are added.
+
+**Troubleshooting `403 FORBIDDEN`:** check the server log for `origin_rejected` or `host_rejected` to see the refused value. Add a legitimate browser/tool origin (e.g. `"https://tools.example"`) to `security.allowed_origins`, or a non-loopback host name an open server is reached by (e.g. `"nas"` for `http://nas:3721`) to `security.allowed_hosts`, then restart.
 
 ### Proxy Trust
 
@@ -2909,16 +2931,18 @@ use, applied consistently across every list-shaped resource.
 
 ### Resource List Change Notifications
 
-BHGBrain declares the `resources.listChanged` MCP capability. After a `collections`
-call with `action: "create"` or `"delete"`, or a `category` call with `action: "set"`
-or `"delete"`, succeeds, the server sends a `notifications/resources/list_changed`
-notification so a connected client knows `collection://list` / `category://list`
-changed instead of relying on a stale cached copy. Read actions (`list`, `get`) and
-failed mutations never trigger a notification; plain memory writes (`remember`,
-`forget`, etc.) don't either — `memory://list` churns too often per call for the
-notification to be useful there. This notification is sent over the stdio transport
-only (one long-lived `Server` per stdio connection); it is not wired to the
-stateless Streamable HTTP `/mcp` requests, which hold no connection open.
+Over the stdio transport, BHGBrain declares the `resources.listChanged` MCP capability.
+After a `collections` call with `action: "create"` or `"delete"`, or a `category` call
+with `action: "set"` or `"delete"`, succeeds, the server sends a
+`notifications/resources/list_changed` notification so a connected client knows
+`collection://list` / `category://list` changed instead of relying on a stale cached
+copy. Read actions (`list`, `get`) and failed mutations never trigger a notification;
+plain memory writes (`remember`, `forget`, etc.) don't either — `memory://list` churns
+too often per call for the notification to be useful there. The capability is declared
+only where it is delivered: the stateless Streamable HTTP `/mcp` transport does not
+declare `resources.listChanged` (and never sends the notification, since its requests
+hold no connection open), so an HTTP client sees an empty `resources` capability in
+the server's `initialize` result.
 
 ### `memory://list` - Paginated Memory Listing
 
@@ -4340,6 +4364,12 @@ To run one shared server on an Azure Linux VM that your devices reach privately 
 ---
 
 ## Upgrading
+
+### 1.34.14 → 1.34.15 (HTTP Origin and Host Validation)
+
+**Breaking for one case:** an unauthenticated server (no `BHGBRAIN_TOKEN`) reached by a non-loopback name — for example an open container (`BHGBRAIN_ALLOW_UNAUTHENTICATED=true`) reached over a LAN as `http://nas:3721` — now answers `403 FORBIDDEN` until that name is added to `security.allowed_hosts` in `config.json`. Servers with a bearer token and CLI/agent clients that send no `Origin` header need no configuration change; `/health/live` and `/health/ready` remain exempt from the `Host` check. See [Origin and Host Checks](#origin-and-host-checks).
+
+**Rollback note:** the server only writes `config.json` on first boot (or when `device.id` changes). A `config.json` first written by 1.34.15 contains `security.allowed_origins` and `security.allowed_hosts`, which earlier versions' strict schema rejects; if you roll back to an earlier version, remove those two keys from `config.json`.
 
 ### 1.3 → 1.4 (Resilience & Observability)
 

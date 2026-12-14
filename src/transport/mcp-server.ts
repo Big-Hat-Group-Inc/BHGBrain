@@ -46,14 +46,21 @@ export const MCP_SERVER_VERSION = PACKAGE_VERSION;
  * code that best conveys the same failure over `ReadResourceRequestSchema`
  * (task 2.3) — mirrors the REST `ERROR_STATUS` mapping in
  * src/errors/index.ts, just targeting the MCP SDK's own error enum instead
- * of an HTTP status.
+ * of an HTTP status. Exported so the `session-context` prompt handler maps
+ * resource-layer failures identically (fix-mcp-protocol-conformance-gaps
+ * task 4.1).
+ *
+ * `NOT_FOUND` maps to `InvalidParams`: the 2026-07-28 resources rule
+ * requires a read of a resource that does not exist to be answered with
+ * `-32602` and forbids the legacy `-32002` — `-32600` (Invalid Request)
+ * matched neither revision (fix-mcp-protocol-conformance-gaps task 1.1,
+ * eval finding F-5).
  */
-function mcpErrorCodeFor(code: DomainErrorCode): number {
+export function mcpErrorCodeFor(code: DomainErrorCode): number {
   switch (code) {
     case 'INVALID_INPUT':
-      return ErrorCode.InvalidParams;
     case 'NOT_FOUND':
-      return ErrorCode.InvalidRequest;
+      return ErrorCode.InvalidParams;
     case 'AUTH_REQUIRED':
     case 'RATE_LIMITED':
     case 'CONFLICT':
@@ -100,6 +107,16 @@ export interface BuildMcpServerOptions {
   logger?: pino.Logger;
   /** Trusted client identity (HTTP: the derived socket/forwarded IP; stdio: unknown — a single local client). Defaults to 'unknown'. */
   clientId?: string;
+  /**
+   * Declare the `resources.listChanged` capability. Only the stdio
+   * transport passes `true`: it is the one transport wired to deliver
+   * `notifications/resources/list_changed` after a collection/category
+   * mutation (see `buildStdioMcpServer`). HTTP requests never see the
+   * notification, so they declare `resources: {}` — a promised-but-undelivered
+   * capability is worse than none (fix-mcp-protocol-conformance-gaps
+   * decision 2, eval finding F-6). Defaults to `false`.
+   */
+  resourceListChanged?: boolean;
 }
 
 /**
@@ -115,7 +132,13 @@ export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, opt
 
   const server = new Server(
     { name: 'bhgbrain', version: MCP_SERVER_VERSION },
-    { capabilities: { tools: {}, resources: { listChanged: true }, prompts: {} } },
+    {
+      capabilities: {
+        tools: {},
+        resources: options?.resourceListChanged ? { listChanged: true } : {},
+        prompts: {},
+      },
+    },
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => ({

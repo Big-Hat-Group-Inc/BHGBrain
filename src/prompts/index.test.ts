@@ -70,6 +70,29 @@ describe('handleGetPrompt: session-context', () => {
     const text = result.messages[0]!.content as { type: 'text'; text: string };
     expect(text.text).toContain('hinted block');
   });
+
+  // fix-mcp-protocol-conformance-gaps task 4.1: the real memory://inject
+  // path does not return error envelopes today — it returns a payload or
+  // throws — so these doubles guard the handler contract, not a reachable
+  // failure: a resource-layer envelope must surface as a protocol error,
+  // exactly as the resource-read handler treats it, never as prompt content
+  // holding the JSON error envelope.
+  it('rejects a NOT_FOUND error envelope like a resource read does (-32602)', async () => {
+    const handle = vi.fn(async () => ({ error: { code: 'NOT_FOUND', message: 'Memory x not found', retryable: false } }));
+
+    const error: unknown = await handleGetPrompt(mockResources(handle), 'session-context', undefined)
+      .catch((err: unknown) => err);
+    expect(error).toMatchObject({ code: -32602 });
+    expect((error as { message: string }).message).toContain('Memory x not found');
+  });
+
+  it('rejects an INTERNAL error envelope with -32603', async () => {
+    const handle = vi.fn(async () => ({ error: { code: 'INTERNAL', message: 'storage read failed', retryable: true } }));
+
+    await expect(
+      handleGetPrompt(mockResources(handle), 'session-context', undefined),
+    ).rejects.toMatchObject({ code: -32603 });
+  });
 });
 
 describe('handleGetPrompt: unknown prompt', () => {

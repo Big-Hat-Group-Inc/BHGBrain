@@ -599,6 +599,12 @@ BHGBrain 从以下位置加载配置文件：
     "require_loopback_http": true,
     // 显式允许未认证的外部 HTTP（启动时记录高可见性警告）
     "allow_unauthenticated_http": false,
+    // 除回环来源外，在 Origin 请求头中额外接受的完整来源（scheme://host[:port]），
+    // 适用于所有路由（参见 Origin 与 Host 检查）。
+    "allowed_origins": [],
+    // 在 Host 请求头中额外接受的主机名（不含端口）。未配置 Bearer token 时始终与
+    // 回环名称一起强制检查；配置 token 后仅在此列表非空时检查（参见 Origin 与 Host 检查）。
+    "allowed_hosts": [],
     // 在结构化日志中脱敏 token 值
     "log_redaction": true,
     // HTTP 传输下每个客户端 IP 每分钟的最大请求数
@@ -2572,6 +2578,7 @@ GET /metrics
 | `bhgbrain_rate_limit_buckets` | gauge | 活跃的速率限制追踪桶 |
 | `bhgbrain_rate_limited_total` | counter | 被速率限制的请求总数 |
 | `bhgbrain_rate_limit_capacity_rejected_total` | counter | 因速率限制桶映射对某个全新客户端身份已达到 `security.rate_limit_max_buckets` 容量上限而以 429 拒绝的请求总数 |
+| `bhgbrain_http_origin_rejected_total` | counter | 被 Origin/Host 检查以 403 `FORBIDDEN` 拒绝的 HTTP 请求总数，标签 `reason`（`origin` 或 `host`） |
 | `bhgbrain_qdrant_fanout_width` | gauge | 最近一次未指定 collection 的 `search`/`recall` 查询在经过 `qdrant.fanout.max_collections` 截断后实际扇出的集合数 |
 | `bhgbrain_qdrant_fanout_truncated_total` | counter | 每当未指定 collection 的查询的目标集合列表被截断到 `qdrant.fanout.max_collections` 时递增 |
 | `recall_zero_after_filter` | counter | 当 `recall` 检索后的类型/标签/`after`/`before` 防御性复查移除了存储层已声称匹配的结果时递增——这是过滤饥饿的信号，稳态下应保持为 0 |
@@ -2643,6 +2650,8 @@ token 值从 `transport.http.bearer_token_env`（默认：`BHGBRAIN_TOKEN`）命
 
 提交的 token 会使用恒定时间比较（`crypto.timingSafeEqual`）与配置的密钥进行比对，因此不匹配时不会泄露关于首个差异字节位置的时间信息。长度与配置密钥不同的 token 会立即安全失败关闭，不会尝试恒定时间比较。
 
+未携带有效 token 的请求会收到 `401`，并在 `WWW-Authenticate` 头中携带符合 RFC 6750 的 Bearer 质询：未发送 token 时为 `Bearer realm="bhgbrain"`，token 已发送但被拒绝时为 `Bearer realm="bhgbrain", error="invalid_token"`。该质询不包含 `resource_metadata` 参数——服务器不是 OAuth 资源服务器，不提供受保护资源元数据。JSON 错误响应体保持不变。
+
 **外部绑定的安全失败关闭：** 如果 HTTP 主机为非回环地址（非 `127.0.0.1`、`localhost` 或 `::1`）且未配置 token，服务器**拒绝启动**：
 
 ```
@@ -2673,6 +2682,18 @@ SECURITY: HTTP binding to "0.0.0.0" is externally reachable but no bearer token 
 ```
 
 确保在此配置中设置了 `BHGBRAIN_TOKEN`。
+
+### Origin 与 Host 检查
+
+每个 HTTP 路由都会在认证和任何 handler 运行之前检查 `Origin` 以及（取决于是否配置了 Bearer token）`Host`，从而防止网页利用 DNS 重绑定在未配置 token 的服务器上读取、修改或删除记忆：
+
+- **`Origin`（始终在所有路由上检查）：** 没有 `Origin` 请求头的请求（所有 CLI 和代理 MCP 客户端）不受影响。当 `Origin` 存在时，它必须是回环来源（`http://localhost`、`http://127.0.0.1` 或 `http://[::1]`，任意端口），或与 `security.allowed_origins` 中的条目完全匹配（完整的 `scheme://host[:port]`，默认 `[]`）。其他任何值 —— 包括 `Origin: null`、无法解析的值或形如 `http://localhost.attacker.example` 的相似域名 —— 都会以 HTTP `403`（`{ error: { code: "FORBIDDEN", retryable: false } }`）拒绝。这同样适用于 `/mcp`、`/tool/:name`、`/resource`、`/metrics` 以及健康探针。
+- **未配置 Bearer token 时的 `Host`：** 在任何绑定地址（`127.0.0.1` 或 `0.0.0.0`）上，除 `/health/live` 和 `/health/ready` 外的所有路由都要求 `Host` 为 `localhost`、`127.0.0.1` 或 `[::1]`（任意端口），或列在 `security.allowed_hosts` 中（不含端口的主机名，默认 `[]`）。缺失或意外的 `Host` 会以 `403` 拒绝。健康探针豁免 `Host` 检查，以便编排器按 IP 地址探测，但不豁免 `Origin` 检查。
+- **配置 Bearer token 后的 `Host`：** 除非 `security.allowed_hosts` 非空，否则不检查 `Host`；一旦填写该列表，`Host` 必须是回环名称或包含在该列表中。
+
+拒绝事件会以 `warn` 级别记录（`origin_rejected` 或 `host_rejected`，包含被拒绝的值和路径），并计入 `bhgbrain_http_origin_rejected_total{reason="origin"|"host"}`。不会添加任何 `Access-Control-Allow-*`（CORS）响应头。
+
+**排查 `403 FORBIDDEN`：** 在服务器日志中查找 `origin_rejected` 或 `host_rejected` 以查看被拒绝的值。将合法的浏览器/工具来源（例如 `"https://tools.example"`）添加到 `security.allowed_origins`，或将访问开放服务器的非回环主机名（例如 `http://nas:3721` 的 `"nas"`）添加到 `security.allowed_hosts`，然后重启。
 
 ### 代理信任
 
@@ -2744,15 +2765,16 @@ BHGBrain 除了工具之外还通过 `ReadResource` 暴露 MCP 资源。
 
 ### 资源列表变更通知（list_changed）
 
-BHGBrain 声明了 `resources.listChanged` MCP 能力。当 `collections` 调用的
+通过 stdio 传输，BHGBrain 声明 `resources.listChanged` MCP 能力。当 `collections` 调用的
 `action: "create"` 或 `"delete"`，或 `category` 调用的 `action: "set"` 或
 `"delete"` 成功后，服务器会发送 `notifications/resources/list_changed` 通知，
 使已连接的客户端知道 `collection://list` / `category://list` 已发生变化，
 而不必依赖过期的缓存副本。只读操作（`list`、`get`）和失败的变更操作
 永远不会触发通知；普通的记忆写入（`remember`、`forget` 等）也不会——因为
-`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该通知仅通过
-stdio 传输发送（每个 stdio 连接对应一个长期存活的 `Server`）；它没有接入
-无状态的 Streamable HTTP `/mcp` 请求，这些请求不会保持任何连接打开。
+`memory://list` 每次调用变动过于频繁，通知在那里没有意义。该能力只在真正
+送达的地方声明：无状态的 Streamable HTTP `/mcp` 传输不声明
+`resources.listChanged`（也从不发送该通知，因为其请求不会保持任何连接打开），因此
+HTTP 客户端在服务器的 `initialize` 结果中看到空的 `resources` 能力。
 
 `category://list` 与 `collection://list`（以及 `collection://{name}` 自身的
 `memories` 分页，见下文 `memory://list` 部分）同样在 `defaults.max_response_chars`
@@ -4056,6 +4078,12 @@ docker build -t bhgbrain .
 ---
 
 ## 升级
+
+### 1.34.14 → 1.34.15（HTTP Origin 与 Host 校验）
+
+**一种场景下的破坏性变更：** 通过非回环名称访问的未认证服务器（无 `BHGBRAIN_TOKEN`）—— 例如开放容器（`BHGBRAIN_ALLOW_UNAUTHENTICATED=true`）在局域网中通过 `http://nas:3721` 访问 —— 现在会返回 `403 FORBIDDEN`，直到将该名称添加到 `config.json` 的 `security.allowed_hosts` 中。配置了 Bearer token 的服务器以及不发送 `Origin` 请求头的 CLI/代理客户端无需修改配置；`/health/live` 和 `/health/ready` 仍然豁免 `Host` 检查。参见 [Origin 与 Host 检查](#安全性)。
+
+**回滚说明：** 服务器仅在首次启动时（或 `device.id` 变更时）写入 `config.json`。由 1.34.15 首次写入的 `config.json` 包含 `security.allowed_origins` 和 `security.allowed_hosts`，早期版本的严格模式会拒绝这两个键；如果回滚到早期版本，请从 `config.json` 中删除这两个键。
 
 ### 1.3 → 1.4（弹性与可观测性）
 

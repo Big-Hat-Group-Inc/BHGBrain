@@ -69,6 +69,7 @@ export type ErrorCode =
   | 'NOT_FOUND'
   | 'CONFLICT'
   | 'AUTH_REQUIRED'
+  | 'FORBIDDEN'
   | 'RATE_LIMITED'
   | 'EMBEDDING_UNAVAILABLE'
   | 'INTERNAL';

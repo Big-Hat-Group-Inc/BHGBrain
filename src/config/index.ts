@@ -461,6 +461,21 @@ const ConfigSchema = z.object({
   security: z.object({
     require_loopback_http: z.boolean().default(true),
     allow_unauthenticated_http: z.boolean().default(false),
+    // validate-http-origin-and-host (BIG-1262): exact-match list of full
+    // origins (`scheme://host[:port]`, e.g. "https://tools.example") accepted
+    // in `Origin` on every route in addition to loopback origins
+    // (`http://localhost`, `http://127.0.0.1`, `http://[::1]`, any port).
+    // Enforced by `createOriginHostMiddleware` (src/transport/middleware.ts);
+    // a present `Origin` matching neither is refused with 403 FORBIDDEN.
+    allowed_origins: z.array(z.string().min(1)).default([]),
+    // validate-http-origin-and-host (BIG-1262): exact-match list of host names
+    // without a port (e.g. "brain.local") accepted in `Host` alongside
+    // loopback names (`localhost`, `127.0.0.1`, `[::1]`, any port). When no
+    // bearer token is configured, `Host` is always checked against loopback
+    // names plus this list (except on `/health/live` and `/health/ready`);
+    // when a token is configured, `Host` is checked only when this list is
+    // non-empty. Enforced by `createOriginHostMiddleware`.
+    allowed_hosts: z.array(z.string().min(1)).default([]),
     log_redaction: z.boolean().default(true),
     rate_limit_rpm: z.number().int().positive().default(100),
     // bound-qdrant-http-runtime task 2.4: hard capacity on the rate limiter's
