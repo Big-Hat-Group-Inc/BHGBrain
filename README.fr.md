@@ -849,7 +849,7 @@ Le serveur écoute par défaut sur `http://127.0.0.1:3721`. Points de terminaiso
 | `GET /health/live` | Non | Liveness : succinct, sans E/S de dépendance — interrogeable à n'importe quelle fréquence |
 | `GET /health/ready` | Non | Readiness : vérification SQLite/Qdrant mise en cache ; 503 si une dépendance requise est dégradée |
 | `GET /health` | Oui | Instantané diagnostique complet (embedding, rétention, planificateurs, disjoncteurs, etc.) |
-| `POST /mcp` | Oui | MCP Streamable HTTP : requêtes JSON-RPC, servies sans état — aucun id de session n'est émis ni exigé |
+| `POST /mcp` | Oui | MCP Streamable HTTP sur MCP SDK v2 : sert `2026-07-28` (sans handshake) et les clients de l'ère `2025` sans état — aucun id de session n'est émis ni exigé |
 | `GET /mcp` | Oui | `405` — le transport sans état n'offre aucun flux d'événements autonome |
 | `DELETE /mcp` | Oui | `405` — il n'y a aucune session à terminer |
 | `POST /tool/:name` | Oui | Couche de confort REST : invoquer directement un outil MCP nommé |
@@ -864,6 +864,21 @@ mise à jour) est servie et l'en-tête est ignoré —, donc un client inactif, 
 redémarrage du serveur ou un client sans `initialize` préalable n'a jamais besoin de
 se réinitialiser. `GET /mcp` et `DELETE /mcp` répondent `405`. Voir
 [Santé et métriques](#santé-et-métriques) pour le détail complet sans état.
+
+**Révisions du protocole (`2026-07-28` et ère `2025`) :** BHGBrain s'exécute sur MCP
+SDK v2 (`@modelcontextprotocol/server` et `@modelcontextprotocol/node`). Un client
+`2026-07-28` envoie `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: <method>` et —
+pour `tools/call`, `resources/read` et `prompts/get` — `Mcp-Name: <name>` à chaque
+requête, sans handshake `initialize` préalable ; une requête dont les en-têtes
+contredisent son corps JSON-RPC (ou qui nomme une version non prise en charge) est
+refusée avec `400` avant qu'aucun outil ne s'exécute. Les clients de l'ère `2025`
+(par exemple Kimi CLI aujourd'hui) qui ouvrent avec `initialize` (comme `2025-11-25`)
+continuent de fonctionner sans état avec des réponses JSON simples. stdio (`--stdio`)
+et HTTP servent tous deux les deux ères, et chaque requête MCP journalise `mcp_request`
+avec son `era` (`modern` ou `legacy`). Les appels d'outils longs (`import`, `repair`,
+`consolidate list`, `backup create`) s'arrêtent à leur prochain point sûr si le client
+se déconnecte ou annule, et `import` et `repair` diffusent `notifications/progress`
+lorsque la requête porte un `_meta.progressToken`.
 
 Exemples de vérification de santé :
 
@@ -2747,6 +2762,40 @@ doit passer à `tool_call`/`tool_error` (par appel, avec `request_id`) et
 journalise exactement un événement `config_deprecated` au démarrage si une valeur
 différait de son ancienne valeur par défaut.
 
+**MCP SDK v2 et révision `2026-07-28` :** les deux transports s'exécutent désormais sur
+`@modelcontextprotocol/server` et `@modelcontextprotocol/node` (remplaçant
+`@modelcontextprotocol/sdk`). Sur HTTP, `createMcpHandler` traite les requêtes
+`2026-07-28` sans handshake : `server/discover` annonce `2026-07-28`, les capacités et
+les instructions du serveur, et chaque requête porte sa propre version de protocole et
+ses capacités client. Le SDK valide `MCP-Protocol-Version`, `Mcp-Method` et `Mcp-Name`
+par rapport au corps de la requête et répond `400` en cas de divergence ou de version
+non prise en charge. Les POST de l'ère `2025` sans enveloppe moderne sont routés par
+`isLegacyRequest` vers un transport sans état par requête avec `enableJsonResponse: true`,
+de sorte que les anciens clients reçoivent exactement les mêmes réponses JSON qu'avant.
+Sur stdio, `serveStdio` épingle une instance par connexion pour l'ère qui ouvre la
+connexion (`server/discover` ou enveloppe moderne contre `initialize`). `tools/list`,
+`prompts/list`, `resources/list`, `resources/templates/list` et `server/discover`
+portent `cacheScope: "public"`, `ttlMs: 300000` sur les réponses `2026-07-28` ; les
+résultats contenant du contenu de mémoire restent en `cacheScope: "private"`, `ttlMs: 0`.
+Chaque requête MCP journalise `mcp_request` (`method`, `era`, `protocol_version`) et
+incrémente `bhgbrain_mcp_requests_total{era}` afin que les opérateurs puissent suivre
+le passage des clients de l'ère `2025`.
+
+**Annulation et progression :** lorsqu'un client se déconnecte (socket HTTP fermé ou
+pipe stdio terminé) ou envoie `notifications/cancelled`, les appels en cours à `import`,
+`repair` (`from-qdrant` comme `re-embed`), `consolidate list` et `backup create`
+s'arrêtent à leur prochain point sûr — entre les lots ou les pages, jamais au milieu
+d'une écriture double. Le travail déjà validé reste lisible et interrogeable, et un
+`repair` ultérieur termine une exécution `re-embed` ou `from-qdrant` interrompue.
+`backup restore` n'est pas interrompu une fois l'activation commencée. Un appel arrêté
+journalise `tool_cancelled` avec `tool`, `duration_ms` et `units_completed`, et enregistre
+`status="cancelled"` dans `bhgbrain_tool_calls_total`. `POST /tool/:name` lie le même
+signal d'annulation à l'événement `close` de la réponse HTTP ; la CLI ne passe aucun
+signal. Lorsqu'une requête `tools/call` porte `_meta.progressToken`, `import` et `repair`
+émettent `notifications/progress` après chaque lot ou page (avec `total` pour `import`
+et `re-embed` ; sans `total` pour `from-qdrant`, dont le total n'est pas connu à l'avance).
+Sans jeton, aucune notification n'est envoyée.
+
 ### Métriques
 
 ```bash
@@ -2766,7 +2815,8 @@ dans les journaux.
 
 | Métrique | Type | Description |
 |---|---|---|
-| `bhgbrain_tool_calls_total` | compteur | Décompte monotone des achèvements d'outil, étiqueté `tool` (issu de l'ensemble fixe de dispatch — un nom non reconnu est signalé comme `invalid_tool`, sans jamais allouer sa propre série) et `status` (`ok`/`error`). Contrairement à l'histogramme de latence ci-dessous, ce compteur ne réinitialise jamais sa fenêtre, si bien que `error / total` calculé à partir de lui seul reste significatif indéfiniment, pas seulement sur les 1 000 derniers appels. |
+| `bhgbrain_tool_calls_total` | compteur | Décompte monotone des achèvements d'outil, étiqueté `tool` (issu de l'ensemble fixe de dispatch — un nom non reconnu est signalé comme `invalid_tool`, sans jamais allouer sa propre série) et `status` (`ok`/`error`/`cancelled`). Contrairement à l'histogramme de latence ci-dessous, ce compteur ne réinitialise jamais sa fenêtre, si bien que `error / total` calculé à partir de lui seul reste significatif indéfiniment, pas seulement sur les 1 000 derniers appels. |
+| `bhgbrain_mcp_requests_total` | compteur | Décompte monotone des requêtes MCP traitées sur `/mcp` et stdio, étiqueté `era` (`modern` pour les requêtes `2026-07-28`, `legacy` pour les requêtes de l'ère `2025`). |
 | `bhgbrain_tool_handler_ms_avg` | histogramme | Latence moyenne du gestionnaire d'outil en millisecondes, étiquetée `tool` et `status`. Enregistrée à chaque appel, y compris les échecs. |
 | `bhgbrain_tool_handler_ms_p50` | histogramme | 50e centile de la latence du gestionnaire d'outil, étiquetée `tool` et `status` |
 | `bhgbrain_tool_handler_ms_p95` | histogramme | 95e centile de la latence du gestionnaire d'outil, étiquetée `tool` et `status` |
@@ -3445,8 +3495,9 @@ peuvent être annulés ou réappliqués via les outils du serveur sont
 `destructiveHint: false` (`tag`, `feedback`, `relate`, `repair`).
 
 **Instructions du serveur :** sur les deux transports (stdio et Streamable HTTP `/mcp`),
-le serveur renvoie une chaîne `instructions` dans le résultat `initialize` de MCP
-(1 272 caractères, budget ≤ 1 500). Elle indique au modèle ce que BHGBrain stocke,
+le serveur renvoie une chaîne `instructions` dans le résultat `server/discover` de MCP
+pour les clients `2026-07-28` et dans le résultat `initialize` de MCP pour les clients de
+l'ère `2025` (1 272 caractères, budget ≤ 1 500). Elle indique au modèle ce que BHGBrain stocke,
 d'appeler `recall` avant de répondre à des questions dépendant de sessions passées,
 de préférer `search` pour la correspondance par mots-clés/plein texte, un mode précis
 ou des souvenirs archivés, de stocker les faits et décisions durables avec `remember`
@@ -4589,6 +4640,40 @@ Pour exécuter un serveur partagé unique sur une VM Linux Azure que vos apparei
 ---
 
 ## Mise à jour
+
+### 1.35 → 1.36 (MCP 2026-07-28 et SDK v2)
+
+**Changement de dépendance (aucune migration de configuration ni de données) :**
+BHGBrain sert désormais la révision MCP **`2026-07-28`** sur **MCP TypeScript SDK v2**,
+remplaçant `@modelcontextprotocol/sdk` par **`@modelcontextprotocol/server`** et
+**`@modelcontextprotocol/node`** à l'exécution (et **`@modelcontextprotocol/client`**
+pour les tests). La configuration existante et les mémoires stockées ne nécessitent
+aucune modification.
+
+- **Les deux ères du protocole sur un même point de terminaison :** les clients
+  `2026-07-28` se connectent sans handshake (`server/discover`, en-têtes
+  `MCP-Protocol-Version`, `Mcp-Method` et `Mcp-Name` validés par rapport au corps à
+  chaque requête, `400` en cas de divergence ou de version non prise en charge). Les
+  clients de l'ère `2025` (comme `2025-11-25`) continuent de fonctionner sans état sur
+  HTTP (réponses `application/json`, pas de `Mcp-Session-Id`, `405` sur `GET`/`DELETE`)
+  et stdio.
+- **Annulation et progression :** `import`, `repair` (`from-qdrant` et `re-embed`),
+  `consolidate list` et `backup create` s'arrêtent au prochain point sûr en cas de
+  déconnexion ou d'annulation du client, en journalisant `tool_cancelled` avec
+  `units_completed`. `import` et `repair` envoient `notifications/progress` lorsque
+  l'appelant fournit `_meta.progressToken`.
+- **Observabilité et cache :** nouvel événement de journal `mcp_request` et compteur
+  `bhgbrain_mcp_requests_total{era}` (`modern`/`legacy`), `status="cancelled"` sur
+  `bhgbrain_tool_calls_total`, et `cacheScope: "public"`, `ttlMs: 300000` sur les
+  résultats de listes/découverte `2026-07-28` (`resources/read` reste `private`, `0`).
+- **Note client (`Client` SDK v2) :** un `Client` v2 utilise par défaut
+  `versionNegotiation.mode: 'legacy'` ; passez
+  `{ versionNegotiation: { mode: 'auto' } }` (ou `{ mode: { pin: '2026-07-28' } }`)
+  pour négocier `2026-07-28`. Claude Code négocie `2026-07-28` (`modern`) ; Kimi CLI se
+  connecte actuellement en `2025-11-25` (`legacy`), servi sur le même point de terminaison.
+
+**Rollback :** redéployez l'image/le paquet précédent ; aucune donnée ni configuration
+n'est migrée dans un sens ou dans l'autre.
 
 ### 1.34 → 1.35 (Actions d'opérateur et séparation des outils en lecture seule)
 

@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { handleTool, type ToolContext } from './index.js';
 import { buildMcpServer } from '../transport/mcp-server.js';
 import type { ResourceHandler } from '../resources/index.js';

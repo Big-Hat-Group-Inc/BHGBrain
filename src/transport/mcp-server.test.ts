@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import type { ToolContext } from '../tools/index.js';
 import type { ResourceHandler } from '../resources/index.js';
 
@@ -48,7 +47,7 @@ describe('buildMcpServer', () => {
     // stdio-shaped call) and a per-call child logger (undefined here since
     // this bare `ctx` carries no `logger` to build one from) are threaded
     // through to handleTool alongside the original 3 arguments.
-    expect(handleToolMock).toHaveBeenCalledWith(ctx, 'remember', { content: 'hello' }, 'unknown', undefined, { caller: 'mcp' });
+    expect(handleToolMock).toHaveBeenCalledWith(ctx, 'remember', { content: 'hello' }, 'unknown', undefined, { caller: 'mcp', signal: expect.any(AbortSignal), onProgress: undefined });
     expect(JSON.stringify(result.structuredContent)).toContain('mem-1');
 
     await client.close();
@@ -85,8 +84,8 @@ describe('buildMcpServer', () => {
     await client.callTool({ name: 'recall', arguments: { query: 'a' } });
     await client.callTool({ name: 'recall', arguments: { query: 'b' } });
 
-    expect(handleToolMock).toHaveBeenNthCalledWith(1, ctx, 'recall', { query: 'a' }, '10.0.0.5', childLoggers[0], { caller: 'mcp' });
-    expect(handleToolMock).toHaveBeenNthCalledWith(2, ctx, 'recall', { query: 'b' }, '10.0.0.5', childLoggers[1], { caller: 'mcp' });
+    expect(handleToolMock).toHaveBeenNthCalledWith(1, ctx, 'recall', { query: 'a' }, '10.0.0.5', childLoggers[0], { caller: 'mcp', signal: expect.any(AbortSignal), onProgress: undefined });
+    expect(handleToolMock).toHaveBeenNthCalledWith(2, ctx, 'recall', { query: 'b' }, '10.0.0.5', childLoggers[1], { caller: 'mcp', signal: expect.any(AbortSignal), onProgress: undefined });
     expect(childLoggers).toHaveLength(2);
     expect(childLoggers[0]).not.toBe(childLoggers[1]);
     const bindingsA = (childLoggers[0] as { bindings: Record<string, unknown> }).bindings;

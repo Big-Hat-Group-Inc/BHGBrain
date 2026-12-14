@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { ProtocolError, ProtocolErrorCode } from "@modelcontextprotocol/server";
 import { MCP_PROMPT_DEFINITIONS, handleGetPrompt } from './index.js';
 import { TOTAL_SECTIONS, BOOTSTRAP_SECTIONS } from '../bootstrap/sections.js';
 import type { ResourceHandler } from '../resources/index.js';
@@ -42,13 +42,13 @@ describe('handleGetPrompt: bootstrap-interview', () => {
   it('rejects an out-of-range section as InvalidParams', async () => {
     await expect(
       handleGetPrompt(mockResources(vi.fn()), 'bootstrap-interview', { section: String(TOTAL_SECTIONS + 1) }),
-    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    ).rejects.toMatchObject({ code: ProtocolErrorCode.InvalidParams });
   });
 
   it('rejects a non-integer section as InvalidParams', async () => {
     await expect(
       handleGetPrompt(mockResources(vi.fn()), 'bootstrap-interview', { section: 'not-a-number' }),
-    ).rejects.toBeInstanceOf(McpError);
+    ).rejects.toBeInstanceOf(ProtocolError);
   });
 });
 
@@ -99,6 +99,6 @@ describe('handleGetPrompt: unknown prompt', () => {
   it('rejects an unknown prompt name as InvalidParams', async () => {
     await expect(
       handleGetPrompt(mockResources(vi.fn()), 'does-not-exist', undefined),
-    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+    ).rejects.toMatchObject({ code: ProtocolErrorCode.InvalidParams });
   });
 });

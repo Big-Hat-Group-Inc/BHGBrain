@@ -844,7 +844,7 @@ The server listens at `http://127.0.0.1:3721` by default. Available HTTP endpoin
 | `GET /health/live` | No | Liveness: terse, no dependency I/O — safe to poll at any rate |
 | `GET /health/ready` | No | Readiness: cached SQLite/Qdrant check; 503 when a required dependency is degraded |
 | `GET /health` | Yes | Full diagnostic snapshot (embedding, retention, schedulers, circuit breakers, etc.) |
-| `POST /mcp` | Yes | MCP Streamable HTTP: JSON-RPC requests, served statelessly — no session id is issued or required |
+| `POST /mcp` | Yes | MCP Streamable HTTP on MCP SDK v2: serves `2026-07-28` (no handshake) and `2025`-era clients statelessly — no session id is issued or required |
 | `GET /mcp` | Yes | `405` — the stateless transport offers no standalone event stream |
 | `DELETE /mcp` | Yes | `405` — there is no session to terminate |
 | `POST /tool/:name` | Yes | REST convenience: invoke a named MCP tool directly |
@@ -859,6 +859,20 @@ from before the upgrade) is served with the header ignored — so an idle client
 a server restart, or a never-initialized client never needs to re-`initialize`.
 `GET /mcp` and `DELETE /mcp` answer `405`. See
 [Health & Metrics](#health--metrics) for the full sessionless details.
+
+**Protocol revisions (`2026-07-28` and `2025`-era):** BHGBrain runs on MCP SDK v2
+(`@modelcontextprotocol/server` and `@modelcontextprotocol/node`). A `2026-07-28`
+client sends `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: <method>`, and — for
+`tools/call`, `resources/read`, and `prompts/get` — `Mcp-Name: <name>` on every
+request, with no prior `initialize` handshake; a request whose headers contradict
+its JSON-RPC body (or names an unsupported version) is refused with `400` before
+any tool runs. `2025`-era clients (for example Kimi CLI today) that open with
+`initialize` (such as `2025-11-25`) keep working statelessly with plain JSON
+replies. Both stdio (`--stdio`) and HTTP serve both eras, and every MCP request
+logs `mcp_request` with its `era` (`modern` or `legacy`). Long-running tool calls
+(`import`, `repair`, `consolidate list`, `backup create`) stop at their next safe
+point if the client disconnects or cancels, and `import` and `repair` stream
+`notifications/progress` when the request carries a `_meta.progressToken`.
 
 Health check examples:
 
@@ -2710,6 +2724,41 @@ are gone, along with their metrics (`bhgbrain_mcp_sessions_active`,
 contains the block loads (it is ignored), and the server logs one
 `config_deprecated` event at startup if any value differed from its old default.
 
+**MCP SDK v2 and revision `2026-07-28`:** both transports now run on
+`@modelcontextprotocol/server` and `@modelcontextprotocol/node` (replacing
+`@modelcontextprotocol/sdk`). On HTTP, `2026-07-28` requests are handled by
+`createMcpHandler` with no handshake: `server/discover` advertises
+`2026-07-28`, the server's capabilities, and its instructions, and every request
+carries its own protocol version and client capabilities. The SDK validates
+`MCP-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` against the request body and
+answers `400` on any mismatch or unsupported version. Claim-less `2025`-era
+POSTs are routed by `isLegacyRequest` to a per-request stateless transport with
+`enableJsonResponse: true`, so older clients receive the exact same JSON replies
+as before. On stdio, `serveStdio` pins one instance per connection for whichever
+era opens the connection (`server/discover` or modern envelope vs. `initialize`).
+`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`, and
+`server/discover` carry `cacheScope: "public"`, `ttlMs: 300000` on `2026-07-28`
+responses; results containing memory content stay `cacheScope: "private"`,
+`ttlMs: 0`. Each MCP request logs `mcp_request` (`method`, `era`, `protocol_version`)
+and increments `bhgbrain_mcp_requests_total{era}` so operators can track when
+`2025`-era clients have moved over.
+
+**Cancellation and progress:** when a client disconnects (HTTP socket closed or
+stdio pipe ended) or sends `notifications/cancelled`, in-flight `import`,
+`repair` (both `from-qdrant` and `re-embed`), `consolidate list`, and
+`backup create` calls stop at their next safe point — between batches or pages,
+never halfway through a dual-store write. Work already committed stays readable
+and searchable, and a later `repair` finishes a stopped `re-embed` or
+`from-qdrant` run. `backup restore` is not interrupted once activation has
+started. A stopped call logs `tool_cancelled` with `tool`, `duration_ms`, and
+`units_completed`, and records `status="cancelled"` in `bhgbrain_tool_calls_total`.
+`POST /tool/:name` ties the same abort signal to the HTTP response's `close`
+event; the CLI passes no signal. When a `tools/call` request carries
+`_meta.progressToken`, `import` and `repair` emit `notifications/progress` after
+each batch or page (with `total` for `import` and `re-embed`; without `total` for
+`from-qdrant`, whose total is not known in advance). No token means no
+notifications.
+
 ### Metrics
 
 ```bash
@@ -2728,7 +2777,8 @@ build not have it at all" is never ambiguous either from a probe or from a log.
 
 | Metric | Type | Description |
 |---|---|---|
-| `bhgbrain_tool_calls_total` | counter | Monotonic count of tool completions, labeled `tool` (from the fixed dispatch set — an unrecognized name is reported as `invalid_tool`, never allocating its own series) and `status` (`ok`/`error`). Unlike the rolling latency histogram below, this never resets its window, so `error / total` from this counter alone stays meaningful indefinitely, not just across the most recent 1,000 calls. |
+| `bhgbrain_tool_calls_total` | counter | Monotonic count of tool completions, labeled `tool` (from the fixed dispatch set — an unrecognized name is reported as `invalid_tool`, never allocating its own series) and `status` (`ok`/`error`/`cancelled`). Unlike the rolling latency histogram below, this never resets its window, so `error / total` from this counter alone stays meaningful indefinitely, not just across the most recent 1,000 calls. |
+| `bhgbrain_mcp_requests_total` | counter | Monotonic count of MCP requests handled on `/mcp` and stdio, labeled `era` (`modern` for `2026-07-28` requests, `legacy` for `2025`-era requests). |
 | `bhgbrain_tool_handler_ms_avg` | histogram | Average tool handler latency in milliseconds, labeled `tool` and `status`. Recorded on every call, including failures. |
 | `bhgbrain_tool_handler_ms_p50` | histogram | 50th percentile tool handler latency, labeled `tool` and `status` |
 | `bhgbrain_tool_handler_ms_p95` | histogram | 95th percentile tool handler latency, labeled `tool` and `status` |
@@ -3380,7 +3430,8 @@ through the server's tools are `destructiveHint: false` (`tag`, `feedback`, `rel
 `repair`).
 
 **Server instructions:** on both transports (stdio and Streamable HTTP `/mcp`), the
-server returns an `instructions` string in the MCP `initialize` result (1,272 chars,
+server returns an `instructions` string in the MCP `server/discover` result for
+`2026-07-28` clients and in the MCP `initialize` result for `2025`-era clients (1,272 chars,
 budgeted at ≤ 1,500). It tells the model what BHGBrain stores, to call `recall` before
 answering questions that depend on earlier sessions, to prefer `search` for keyword/
 fulltext matching, a specific mode, or archived memories, to `remember` durable facts
@@ -4573,6 +4624,38 @@ To run one shared server on an Azure Linux VM that your devices reach privately 
 ---
 
 ## Upgrading
+
+### 1.35 → 1.36 (MCP 2026-07-28 & SDK v2)
+
+**Dependency change (no config or data migration):** BHGBrain now serves MCP
+revision **`2026-07-28`** on **MCP TypeScript SDK v2**, replacing
+`@modelcontextprotocol/sdk` with **`@modelcontextprotocol/server`** and
+**`@modelcontextprotocol/node`** at runtime (and **`@modelcontextprotocol/client`**
+for tests). Existing configuration and stored memories need no changes.
+
+- **Both protocol eras on one endpoint:** `2026-07-28` clients connect with no
+  handshake (`server/discover`, per-request `MCP-Protocol-Version`, `Mcp-Method`,
+  and `Mcp-Name` headers validated against the body, `400` on mismatch or
+  unsupported version). `2025`-era clients (such as `2025-11-25`) keep working
+  statelessly on both HTTP (`application/json` replies, no `Mcp-Session-Id`,
+  `405` on `GET`/`DELETE`) and stdio.
+- **Cancellation and progress:** `import`, `repair` (`from-qdrant` and
+  `re-embed`), `consolidate list`, and `backup create` stop at the next safe
+  point on client disconnect or cancellation, logging `tool_cancelled` with
+  `units_completed`. `import` and `repair` send `notifications/progress` when the
+  caller supplies `_meta.progressToken`.
+- **Observability and caching:** new `mcp_request` log event and
+  `bhgbrain_mcp_requests_total{era}` counter (`modern`/`legacy`), `status="cancelled"`
+  on `bhgbrain_tool_calls_total`, and `cacheScope: "public"`, `ttlMs: 300000` on
+  `2026-07-28` list/discovery results (`resources/read` stays `private`, `0`).
+- **Client note (SDK v2 `Client`):** a v2 `Client` defaults to `versionNegotiation.mode: 'legacy'`;
+  pass `{ versionNegotiation: { mode: 'auto' } }` (or `{ mode: { pin: '2026-07-28' } }`)
+  to negotiate `2026-07-28`. Claude Code negotiates `2026-07-28` (`modern`);
+  Kimi CLI currently connects as `2025-11-25` (`legacy`), which is served on the
+  same endpoint.
+
+**Rollback:** redeploy the previous image/package; no data or configuration is
+migrated in either direction.
 
 ### 1.34 → 1.35 (Operator Actions & Read-Only Tool Split)
 

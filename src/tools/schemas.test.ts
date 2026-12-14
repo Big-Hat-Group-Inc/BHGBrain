@@ -4,9 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { MCP_TOOL_DEFINITIONS, MCP_TOOL_NAMES, getToolsForConfig } from './schemas.js';
 import { handleTool, type ToolContext } from './index.js';
 import { buildMcpServer } from '../transport/mcp-server.js';
@@ -1287,7 +1285,7 @@ describe('MCP SDK client output-schema conformance (add-server-instructions-and-
       await client.listTools();
 
       const missingId = randomUUID();
-      const result = await client.callTool({ name: 'forget', arguments: { id: missingId } }, CallToolResultSchema);
+      const result = await client.callTool({ name: 'forget', arguments: { id: missingId } });
       expect(result.isError).toBe(true);
       expect(result.structuredContent).toBeUndefined();
       const blocks: unknown[] = Array.isArray(result.content) ? result.content : [];

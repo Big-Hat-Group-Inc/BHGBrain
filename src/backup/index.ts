@@ -90,7 +90,7 @@ export class BackupService {
     this.backupDir = join(config.data_dir!, 'backups');
   }
 
-  async create(): Promise<BackupInfo> {
+  async create(options?: { signal?: AbortSignal }): Promise<BackupInfo> {
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `${timestamp}.bhgb`;
     const backupPath = join(this.backupDir, filename);
@@ -133,6 +133,11 @@ export class BackupService {
 
       // Pass 2: stream header + body straight into the durably-committed
       // artifact — never assembled as one whole-database `Buffer`.
+      // adopt-mcp-sdk-v2 task 5.5: the read/export phase above is disposable;
+      // stop here if the caller cancelled rather than starting the write
+      // phase. Once `atomicWriteStreamAsync` begins, the backup runs to
+      // completion so a partial artifact is never left behind.
+      options?.signal?.throwIfAborted();
       await atomicWriteStreamAsync(backupPath, async (dest) => {
         await writeChunk(dest, headerLen);
         await writeChunk(dest, headerBuf);

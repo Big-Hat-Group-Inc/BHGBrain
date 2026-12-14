@@ -773,7 +773,7 @@ node dist/index.js
 | `GET /health/live` | 否 | 存活检查（liveness）：极简，不涉及任何依赖 I/O —— 可任意频率轮询 |
 | `GET /health/ready` | 否 | 就绪检查（readiness）：带缓存的 SQLite/Qdrant 检查；必需依赖降级时返回 503 |
 | `GET /health` | 是 | 完整诊断快照（embedding、retention、调度器、断路器等） |
-| `POST /mcp` | 是 | MCP Streamable HTTP：JSON-RPC 请求，以无状态方式提供服务 —— 不颁发也不要求会话 ID |
+| `POST /mcp` | 是 | 基于 MCP SDK v2 的 MCP Streamable HTTP：以无状态方式同时服务 `2026-07-28`（无需握手）和 `2025` 时代客户端 —— 不颁发也不要求会话 ID |
 | `GET /mcp` | 是 | `405` —— 无状态传输不提供独立的事件流 |
 | `DELETE /mcp` | 是 | `405` —— 没有可终止的会话 |
 | `POST /tool/:name` | 是 | REST 便捷层：直接调用指定 MCP 工具 |
@@ -785,6 +785,19 @@ node dist/index.js
 `Mcp-Session-Id` —— 携带该 ID 的请求（升级前遗留）会被正常处理并忽略该头 —— 因此空闲的
 客户端、服务器重启或未曾 `initialize` 的客户端都不需要重新初始化。`GET /mcp` 和
 `DELETE /mcp` 返回 `405`。完整细节见[健康状态与指标](#健康状态与指标)。
+
+**协议版本（`2026-07-28` 与 `2025` 时代）：** BHGBrain 运行在 MCP SDK v2
+（`@modelcontextprotocol/server` 和 `@modelcontextprotocol/node`）之上。`2026-07-28`
+客户端在每个请求上携带 `MCP-Protocol-Version: 2026-07-28`、`Mcp-Method: <method>`，并且
+对于 `tools/call`、`resources/read` 和 `prompts/get` 还携带 `Mcp-Name: <name>`，无需事先
+进行 `initialize` 握手；如果请求头与 JSON-RPC 请求体相矛盾（或指定了不支持的版本），
+服务器会在任何工具运行之前返回 `400` 拒绝。以 `initialize`（例如 `2025-11-25`）开启连接的
+`2025` 时代客户端（例如当前的 Kimi CLI）仍可继续以无状态方式工作，并获得纯 JSON 响应。
+stdio（`--stdio`）和 HTTP 均同时服务两个时代，每个 MCP 请求都会记录带有 `era`
+（`modern` 或 `legacy`）的 `mcp_request` 日志。长时间运行的工具调用（`import`、`repair`、
+`consolidate list`、`backup create`）会在客户端断开连接或取消时于下一个安全点停止，
+而当请求携带 `_meta.progressToken` 时，`import` 和 `repair` 会流式发送
+`notifications/progress`。
 
 健康检查示例：
 
@@ -2555,6 +2568,34 @@ MCP 服务器和一个无状态的 SDK 传输实例，并被独立应答。服�
 不存在；仍包含该块的 `config.json` 可以加载（该块会被忽略），如果某个值与旧默认值不同，
 服务器会在启动时恰好记录一次 `config_deprecated` 事件。
 
+**MCP SDK v2 与 `2026-07-28` 版本：** 两种传输方式现均运行在
+`@modelcontextprotocol/server` 和 `@modelcontextprotocol/node` 之上（取代了
+`@modelcontextprotocol/sdk`）。在 HTTP 上，`2026-07-28` 请求由 `createMcpHandler`
+无需握手地处理：`server/discover` 会公布 `2026-07-28`、服务器能力和服务器说明，
+每个请求都携带自己的协议版本和客户端能力。SDK 会校验 `MCP-Protocol-Version`、
+`Mcp-Method` 和 `Mcp-Name` 是否与请求体一致，如有不符或版本不受支持则返回 `400`。
+不带现代声明的 `2025` 时代 POST 请求由 `isLegacyRequest` 路由到按请求创建的无状态传输
+（`enableJsonResponse: true`），因此旧客户端收到的 JSON 响应与之前完全一致。在 stdio 上，
+`serveStdio` 会为每个连接固定一个实例，服务于打开该连接的时代（`server/discover` 或
+现代声明对应 `initialize`）。在 `2026-07-28` 响应中，`tools/list`、`prompts/list`、
+`resources/list`、`resources/templates/list` 和 `server/discover` 带有
+`cacheScope: "public"`、`ttlMs: 300000`；包含记忆内容的结果保持
+`cacheScope: "private"`、`ttlMs: 0`。每个 MCP 请求都会记录 `mcp_request`
+（`method`、`era`、`protocol_version`）并递增 `bhgbrain_mcp_requests_total{era}`，
+以便运维人员了解 `2025` 时代客户端何时已经迁移。
+
+**取消与进度：** 当客户端断开连接（HTTP socket 关闭或 stdio 管道结束）或发送
+`notifications/cancelled` 时，正在执行的 `import`、`repair`（`from-qdrant` 和
+`re-embed`）、`consolidate list` 和 `backup create` 调用会在下一个安全点停止 ——
+即在批次或分页之间，绝不在双存储写入中途停止。已提交的工作仍可读取和搜索，之后再次运行
+`repair` 会完成被停止的 `re-embed` 或 `from-qdrant` 任务。`backup restore` 一旦开始激活
+就不会被中断。被停止的调用会记录 `tool_cancelled`，包含 `tool`、`duration_ms` 和
+`units_completed`，并在 `bhgbrain_tool_calls_total` 中记录 `status="cancelled"`。
+`POST /tool/:name` 将相同的取消信号绑定到 HTTP 响应的 `close` 事件；CLI 不传递信号。
+当 `tools/call` 请求携带 `_meta.progressToken` 时，`import` 和 `repair` 会在每个批次或
+分页后发送 `notifications/progress`（`import` 和 `re-embed` 携带 `total`；
+`from-qdrant` 无法预先得知总数，因此不携带 `total`）。没有 token 就不发送任何通知。
+
 ### 指标
 
 ```bash
@@ -2572,7 +2613,8 @@ GET /metrics
 
 | 指标 | 类型 | 说明 |
 |---|---|---|
-| `bhgbrain_tool_calls_total` | counter | 工具调用完成的单调计数，带有 `tool`（取自固定的调度集合——无法识别的名称会被报告为 `invalid_tool`，永远不会分配自己的序列）和 `status`（`ok`/`error`）标签。与下面的滚动延迟直方图不同，该计数器永不重置窗口，因此仅凭它计算的 `error / total` 能一直保持有意义，而不仅限于最近 1,000 次调用。 |
+| `bhgbrain_tool_calls_total` | counter | 工具调用完成的单调计数，带有 `tool`（取自固定的调度集合——无法识别的名称会被报告为 `invalid_tool`，永远不会分配自己的序列）和 `status`（`ok`/`error`/`cancelled`）标签。与下面的滚动延迟直方图不同，该计数器永不重置窗口，因此仅凭它计算的 `error / total` 能一直保持有意义，而不仅限于最近 1,000 次调用。 |
+| `bhgbrain_mcp_requests_total` | counter | 在 `/mcp` 和 stdio 上处理的 MCP 请求的单调计数，带有 `era` 标签（`2026-07-28` 请求为 `modern`，`2025` 时代请求为 `legacy`）。 |
 | `bhgbrain_tool_handler_ms_avg` | histogram | 工具处理程序的平均延迟（毫秒），带有 `tool` 和 `status` 标签。每次调用都会记录，包括失败的调用。 |
 | `bhgbrain_tool_handler_ms_p50` | histogram | 工具处理程序延迟的第 50 百分位，带有 `tool` 和 `status` 标签 |
 | `bhgbrain_tool_handler_ms_p95` | histogram | 工具处理程序延迟的第 95 百分位，带有 `tool` 和 `status` 标签 |
@@ -3189,7 +3231,8 @@ HTTP 4xx 永久拒绝请求时，它为 `retryable: false`——重试同一调�
 `destructiveHint: false`（`tag`、`feedback`、`relate`、`repair`）。
 
 **服务器说明（Server instructions）：** 在两种传输方式（stdio 和 Streamable HTTP `/mcp`）下，
-服务器都会在 MCP `initialize` 结果中返回 `instructions` 字符串（1,272 字符，预算上限 ≤ 1,500）。
+服务器会在面向 `2026-07-28` 客户端的 MCP `server/discover` 结果中，以及面向 `2025` 时代客户端的
+MCP `initialize` 结果中返回 `instructions` 字符串（1,272 字符，预算上限 ≤ 1,500）。
 它向模型说明 BHGBrain 存储的内容、在回答依赖早期会话的问题前先调用 `recall`、在需要关键词/
 全文匹配、特定搜索模式或已归档记忆时优先使用 `search`、用 `remember` 记录持久的事实与决策
 （而非闲聊或机密）、纠正性的 `remember` 可能会替换早期记忆，以及破坏性操作必须经用户要求才执行。
@@ -4264,6 +4307,34 @@ docker build -t bhgbrain .
 ---
 
 ## 升级
+
+### 1.35 → 1.36（MCP 2026-07-28 与 SDK v2）
+
+**依赖变更（无需迁移配置或数据）：** BHGBrain 现已在 **MCP TypeScript SDK v2** 上提供
+**`2026-07-28`** 版 MCP，运行时以 **`@modelcontextprotocol/server`** 和
+**`@modelcontextprotocol/node`** 取代 `@modelcontextprotocol/sdk`（测试使用
+**`@modelcontextprotocol/client`**）。现有配置和已存储的记忆均无需更改。
+
+- **同一端点支持两个协议时代：** `2026-07-28` 客户端无需握手即可连接
+  （`server/discover`，逐请求校验 `MCP-Protocol-Version`、`Mcp-Method` 和 `Mcp-Name`
+  请求头与请求体是否一致，不一致或版本不受支持时返回 `400`）。`2025` 时代客户端
+  （如 `2025-11-25`）在 HTTP（`application/json` 响应、无 `Mcp-Session-Id`、
+  `GET`/`DELETE` 返回 `405`）和 stdio 上均可继续以无状态方式工作。
+- **取消与进度：** `import`、`repair`（`from-qdrant` 和 `re-embed`）、
+  `consolidate list` 和 `backup create` 会在客户端断开连接或取消时于下一个安全点停止，
+  并记录包含 `units_completed` 的 `tool_cancelled`。当调用方提供 `_meta.progressToken`
+  时，`import` 和 `repair` 会发送 `notifications/progress`。
+- **可观测性与缓存：** 新增 `mcp_request` 日志事件和 `bhgbrain_mcp_requests_total{era}`
+  计数器（`modern`/`legacy`），`bhgbrain_tool_calls_total` 新增 `status="cancelled"`，
+  并在 `2026-07-28` 的列表/发现结果上提供 `cacheScope: "public"`、`ttlMs: 300000`
+  （`resources/read` 保持 `private`、`0`）。
+- **客户端说明（SDK v2 `Client`）：** v2 `Client` 默认使用
+  `versionNegotiation.mode: 'legacy'`；请传入
+  `{ versionNegotiation: { mode: 'auto' } }`（或 `{ mode: { pin: '2026-07-28' } }`）
+  以协商 `2026-07-28`。Claude Code 会协商为 `2026-07-28`（`modern`）；Kimi CLI 目前以
+  `2025-11-25`（`legacy`）连接，同一端点同样可以正常服务。
+
+**回滚：** 重新部署之前的镜像/软件包即可；两个方向都不会迁移任何数据或配置。
 
 ### 1.34 → 1.35（运维操作与只读工具拆分）
 

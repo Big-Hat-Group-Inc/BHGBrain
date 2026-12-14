@@ -25,15 +25,17 @@ See proposal.md for why. This design assumes `remove-mcp-http-sessions` has land
 - `McpError` is `ProtocolError`. `ErrorCode` is `ProtocolErrorCode`.
 - A codemod exists: `npx @modelcontextprotocol/codemod@latest v1-to-v2 .`
 
-**Not confirmed from the documentation.** The spike in tasks section 1 answers these before any production code is written:
+**Confirmed by the spike (tasks section 1, 2026-12-14).** Tested with `@modelcontextprotocol/server` 2.5.0, `@modelcontextprotocol/node` 2.1.2 and `@modelcontextprotocol/client` 2.5.0, both by reading the installed SDK source and by running `buildMcpServer`'s handlers behind `createMcpHandler`/`toNodeHandler` against a v2 `Client`, a real v1 `Client` (1.32.2) and hand-built HTTP requests:
 
-1. Whether a low-level `Server` handler receives the `ctx` second argument. The upgrade guide says so. The low-level page shows only the request.
-2. Whether the Express request is reachable from the `createMcpHandler` factory, so the per-request logger can be passed in.
-3. How to learn that the stdio connection closed under `serveStdio`, to replace the `server.onclose` shutdown hook.
-4. Whether results returned by low-level handlers get the required `resultType` added by the SDK.
-5. The `Server` constructor option for `instructions` in v2.
-6. The shape of `ServerOptions.cacheHints`, and whether the low-level server takes it.
-7. Whether the factory context exposes the protocol era. The SDK's `legacy-routing` example reads `ctx.era`.
+1. **Low-level `Server` handler `ctx`: yes.** `Protocol.setRequestHandler(method, handler)` passes `(request, ctx: ServerContext)` (`@modelcontextprotocol/server/dist/mcp-D9M_zza4.d.mts:2350`). `ctx.mcpReq.signal` (`:1979`), `ctx.mcpReq._meta?.progressToken` and `ctx.mcpReq.notify(...)` (`:2000`) are all present and worked at runtime (progress notifications arrived on the v2 client before the result).
+2. **Express request in the factory: not directly.** `McpRequestContext` (`createMcpHandler-lAOIDVWM.d.mts:206-224`) exposes `{ era, authInfo?, requestInfo?: Request }`, where `requestInfo` is the web-standard `Request` built by `toWebRequest` (`@modelcontextprotocol/node/dist/index.mjs:383-422`), not the Express `Request`; a server-generated `X-Request-Id` lives on `res`, not `req.headers`. Per Decision 3's fallback, an `AsyncLocalStorage` scope in the Express route carries `{ logger, clientId, signal }` into the factory. `toNodeHandler` (`@modelcontextprotocol/node/dist/index.mjs:299-309`) aborts `request.signal` on `res` `'close'` before completion, which aborts `ctx.mcpReq.signal` on both the modern leg (`PerRequestHTTPServerTransport`, `mcp-CmoAeoeF.mjs:159-163`) and the legacy leg (`index.mjs:871`).
+3. **stdio close under `serveStdio`: no handle callback.** `StdioServerHandle` exposes only `close()`, and `serveStdio` overwrites `transport.onclose` (`@modelcontextprotocol/server/dist/stdio.mjs:568-574`). Per Decision 4's fallback, shutdown listens for `'end'`/`'close'` on `process.stdin` (the same events `StdioServerTransport.start()` subscribes to at `stdio.mjs:73-77`).
+4. **`resultType`: added by the SDK.** The 2026-era codec's `stampResultType` (`@modelcontextprotocol/server/dist/src-DVkcFPAa.mjs:3775-3780`) stamps `resultType: "complete"` on every result that omits it (verified on the wire for `server/discover`, `tools/list` and `tools/call`); the 2025-era codec never emits it.
+5. **`instructions`:** `ServerOptions.instructions?: string` (`mcp-D9M_zza4.d.mts:3029`), unchanged from v1.
+6. **`cacheHints`:** `ServerOptions.cacheHints?: Partial<Record<CacheableResultMethod, CacheHint>>` (`mcp-D9M_zza4.d.mts:3057`) is supported on the low-level `Server`, where `CacheableResultMethod` is `'tools/list' | 'prompts/list' | 'resources/list' | 'resources/templates/list' | 'resources/read' | 'server/discover'` and `CacheHint` is `{ ttlMs?: number; cacheScope?: 'public' | 'private' }`. Verified on the wire (`ttlMs: 300000, cacheScope: 'public'` on `server/discover`). Note: the v2 `Client` prefetches and caches `tools/list` per `ttlMs`.
+7. **Factory era: yes.** `McpRequestContext.era: 'legacy' | 'modern'` (`createMcpHandler-lAOIDVWM.d.mts:216`) is passed by both `createMcpHandler` (`index.mjs:857,1167`) and `serveStdio` (`stdio.mjs:401`). Verified at runtime for both eras.
+
+**Additional spike finding — legacy HTTP response framing.** `createMcpHandler`'s built-in `legacy: 'stateless'` fallback (`createLegacyStatelessFallback`, `index.mjs:852-920`) constructs `WebStandardStreamableHTTPServerTransport` *without* `enableJsonResponse: true`, so legacy POSTs answer with `text/event-stream` frames rather than the `application/json` bodies `remove-mcp-http-sessions` shipped (`enableJsonResponse: true`). Task 3.5 requires the legacy tests to pass without editing their assertions (`res.body.result`). Decision 2 is therefore refined to the SDK's documented hand-wired composition (`createMcpHandler-lAOIDVWM.d.mts:412-428`): `isLegacyRequest(request, parsedBody)` routes claim-less 2025-era POSTs to a per-request `WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })` (byte-identical legacy behavior, including disconnect abort and `405` on GET/DELETE), and everything else to `createMcpHandler(factory, { legacy: 'reject', responseMode: 'auto' })`, which owns all modern serving and validation-ladder rejections. A real v1 `Client` and hand-built `2025-11-25` requests both verified against this composition.
 
 ## Goals / Non-Goals
 
@@ -57,11 +59,11 @@ See proposal.md for why. This design assumes `remove-mcp-http-sessions` has land
    - Imports move to `@modelcontextprotocol/server`, and the seven handlers register by method string. The codemod does the mechanical part.
    - Alternative considered: rewrite on `McpServer.registerTool`. Rejected for this change. It would move 16 tool schemas to a schema library at the same time as the SDK changes.
 
-2. **HTTP: `createMcpHandler` with the default `legacy: 'stateless'` and `responseMode: 'auto'`.**
-   - One handler is created at startup with a factory that calls `buildMcpServer`. It is mounted with `toNodeHandler` at `app.all('/mcp', ...)`, after the existing middleware, replacing the per-request v1 transport.
-   - Legacy clients see what they saw after `remove-mcp-http-sessions`: no session id, `405` on `GET` and `DELETE`.
-   - `'auto'` lets a request that asked for progress get an event-stream response. The compression filter already declines `text/event-stream`.
-   - Alternative considered: `legacy: 'reject'`. Rejected for now. Whether the clients in use speak `2026-07-28` is not known.
+2. **HTTP: `createMcpHandler` with `responseMode: 'auto'`, composed with a stateless JSON legacy leg via `isLegacyRequest`.**
+   - One handler is created at startup: `isLegacyRequest(request, parsedBody)` sends 2025-era POSTs to a fresh `WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })` per request, and everything else to `createMcpHandler(factory, { legacy: 'reject', responseMode: 'auto' })`. The composed `{ fetch, close }` is mounted with `toNodeHandler` at `app.all('/mcp', ...)`, after the existing middleware, replacing the per-request v1 transport.
+   - Why not the built-in `legacy: 'stateless'` fallback: the spike found it omits `enableJsonResponse: true`, switching legacy POST replies from `application/json` to SSE and breaking `remove-mcp-http-sessions`'s unchanged response contract (Task 3.5). The hand-wired legacy leg keeps the exact post-`remove-mcp-http-sessions` wire shape: `application/json`, no session id, `405` on `GET` and `DELETE`, and transport close on disconnect/shutdown.
+   - `'auto'` lets a modern request that asked for progress get an event-stream response. The compression filter already declines `text/event-stream`.
+   - `legacy: 'reject'` here applies only after `isLegacyRequest` has already routed 2025-era traffic to the legacy leg; it is not a modern-only endpoint. Switching off the legacy leg entirely remains a future decision based on `mcp_request` era counts.
 
 3. **Per-request log context.**
    - If the spike shows the Express request is reachable from the factory, pass `requestLogger(req, logger)` and the client id as today.

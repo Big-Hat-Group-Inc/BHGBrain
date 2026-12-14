@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { ToolContext, ToolLogContext } from './index.js';
+import type { ToolContext, ToolLogContext, ToolCallOptions } from './index.js';
 import type { WriteResult } from '../domain/types.js';
 import { ProfileParser, type ParsedMemory } from '../pipeline/parser.js';
 import { invalidInput } from '../errors/index.js';
@@ -45,6 +45,7 @@ interface ImportSummary {
 
 export async function handleImport(
   ctx: ToolContext, args: unknown, logCtx?: ToolLogContext,
+  options?: Pick<ToolCallOptions, 'signal' | 'onProgress'>,
 ): Promise<ImportSummary> {
   const input = parseImportInput(args);
   if (logCtx) logCtx.namespace = input.namespace;
@@ -85,7 +86,7 @@ export async function handleImport(
     return buildDryRunSummary(input, parsed);
   }
 
-  return processMemories(ctx, input, parsed);
+  return processMemories(ctx, input, parsed, logCtx, options);
 }
 
 /**
@@ -155,9 +156,12 @@ async function processMemories(
   ctx: ToolContext,
   input: ImportInput,
   parsed: { memories: ParsedMemory[]; sectionsProcessed?: number[]; sectionsIgnored?: number[] },
+  logCtx?: ToolLogContext,
+  options?: Pick<ToolCallOptions, 'signal' | 'onProgress'>,
 ): Promise<ImportSummary> {
   let memoriesCreated = 0;
   let duplicatesSkipped = 0;
+  let processed = 0;
   const collectionsSet = new Set<string>();
   const failures: ImportChunkFailure[] = [];
 
@@ -165,6 +169,9 @@ async function processMemories(
   const memories = parsed.memories;
 
   for (let batchStart = 0; batchStart < memories.length; batchStart += batchSize) {
+    // Safe point (adopt-mcp-sdk-v2): every chunk of the previous batch has
+    // finished its atomic dual-store write. Never abort mid-chunk.
+    options?.signal?.throwIfAborted();
     const batch = memories.slice(batchStart, batchStart + batchSize);
 
     // Batch-embed the whole chunk group in one provider round trip (task
@@ -222,7 +229,10 @@ async function processMemories(
           err,
         });
       }
+      processed++;
+      if (logCtx) logCtx.completedUnits = processed;
     }
+    options?.onProgress?.({ completed: processed, total: memories.length });
   }
 
   ctx.metrics.setGauge('bhgbrain_memory_count', ctx.storage.sqlite.countMemories());

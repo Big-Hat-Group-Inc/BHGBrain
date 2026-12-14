@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import request from 'supertest';
 import express from 'express';
 import type { Server as HttpServer } from 'node:http';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/server';
 import type { BrainConfig } from '../config/index.js';
 
 const handleToolMock = vi.fn();
@@ -299,7 +299,7 @@ describe('createHttpServer', () => {
     const [, , , recordedClientId, , callOptions] = handleToolMock.mock.calls[0] as [
       unknown, unknown, unknown, string, unknown, { caller?: string },
     ];
-    expect(callOptions).toEqual({ caller: 'rest' });
+    expect(callOptions).toEqual({ caller: 'rest', signal: expect.any(AbortSignal) });
     expect(recordedClientId).not.toBe('client-1');
     expect(recordedClientId).toMatch(/127\.0\.0\.1|::1|::ffff:127\.0\.0\.1/);
 
@@ -615,7 +615,7 @@ describe('createHttpServer', () => {
         resources: { handle: resourcesHandle },
       });
       handleToolMock.mockClear();
-      const handlePost = vi.spyOn(mcp, 'handlePost');
+      const handlePost = vi.spyOn(mcp, 'handleRequest');
 
       const mcpRes = await request(app)
         .post('/mcp')
@@ -1031,7 +1031,7 @@ describe('createHttpServer /mcp routes', () => {
       const { app, mcp } = await buildApp(createConfig(false, true));
       const { listenAsync } = await import('./http.js');
       const server = await listenAsync(app, 0, '127.0.0.1');
-      const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
+      const closeSpy = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, 'close');
       try {
         const address = server.address();
         const port = typeof address === 'object' && address ? address.port : 0;
@@ -1070,7 +1070,7 @@ describe('createHttpServer /mcp routes', () => {
       const { app, mcp } = await buildApp(createConfig(false, true));
       const { listenAsync } = await import('./http.js');
       const server = await listenAsync(app, 0, '127.0.0.1');
-      const closeSpy = vi.spyOn(StreamableHTTPServerTransport.prototype, 'close');
+      const closeSpy = vi.spyOn(WebStandardStreamableHTTPServerTransport.prototype, 'close');
       try {
         const address = server.address();
         const port = typeof address === 'object' && address ? address.port : 0;

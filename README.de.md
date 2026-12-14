@@ -842,7 +842,7 @@ Der Server hört standardmäßig auf `http://127.0.0.1:3721`. Verfügbare HTTP-E
 | `GET /health/live` | Nein | Liveness: knapp, keine Abhängigkeits-I/O — beliebig oft abfragbar |
 | `GET /health/ready` | Nein | Readiness: gecachte SQLite/Qdrant-Prüfung; 503 bei degradierter Pflichtabhängigkeit |
 | `GET /health` | Ja | Vollständiger Diagnose-Snapshot (Embedding, Retention, Scheduler, Circuit Breaker usw.) |
-| `POST /mcp` | Ja | MCP Streamable HTTP: JSON-RPC-Anfragen, zustandslos bedient — es wird keine Sitzungs-ID ausgestellt oder verlangt |
+| `POST /mcp` | Ja | MCP Streamable HTTP auf MCP SDK v2: bedient `2026-07-28` (ohne Handshake) und `2025`-Ära-Clients zustandslos — es wird keine Sitzungs-ID ausgestellt oder verlangt |
 | `GET /mcp` | Ja | `405` — der zustandslose Transport bietet keinen eigenständigen Event-Stream |
 | `DELETE /mcp` | Ja | `405` — es gibt keine Sitzung, die beendet werden könnte |
 | `POST /tool/:name` | Ja | REST-Komfortschicht: benanntes MCP-Tool direkt aufrufen |
@@ -858,6 +858,20 @@ Header ignoriert. Ein inaktiver Client, ein Server-Neustart oder ein Client ohne
 vorheriges `initialize` muss sich nie neu initialisieren. `GET /mcp` und
 `DELETE /mcp` antworten mit `405`. Details siehe
 [Health & Metrics](#health--metrics).
+
+**Protokollversionen (`2026-07-28` und `2025`-Ära):** BHGBrain läuft auf MCP SDK v2
+(`@modelcontextprotocol/server` und `@modelcontextprotocol/node`). Ein `2026-07-28`-Client
+sendet bei jeder Anfrage `MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: <method>` und —
+bei `tools/call`, `resources/read` und `prompts/get` — `Mcp-Name: <name>`, ohne vorheriges
+`initialize`-Handshake. Eine Anfrage, deren Header dem JSON-RPC-Body widersprechen (oder
+eine nicht unterstützte Version nennen), wird mit `400` abgelehnt, bevor ein Tool läuft.
+`2025`-Ära-Clients (z. B. derzeit Kimi CLI), die mit `initialize` (etwa `2025-11-25`)
+beginnen, funktionieren weiterhin zustandslos mit einfachen JSON-Antworten. Sowohl stdio
+(`--stdio`) als auch HTTP bedienen beide Ären, und jede MCP-Anfrage protokolliert
+`mcp_request` mit ihrer `era` (`modern` oder `legacy`). Langlaufende Tool-Aufrufe
+(`import`, `repair`, `consolidate list`, `backup create`) stoppen am nächsten sicheren
+Punkt, wenn der Client die Verbindung trennt oder abbricht, und `import` und `repair`
+streamen `notifications/progress`, wenn die Anfrage ein `_meta.progressToken` trägt.
 
 Beispiele für Gesundheitsprüfungen:
 
@@ -2731,6 +2745,42 @@ Stream-Zählung entfernt, zusammen mit ihren Metriken (`bhgbrain_mcp_sessions_ac
 noch enthält, lädt (er wird ignoriert), und der Server protokolliert genau ein
 `config_deprecated`-Ereignis beim Start, wenn ein Wert vom alten Standard abwich.
 
+**MCP SDK v2 und Version `2026-07-28`:** Beide Transportwege laufen nun auf
+`@modelcontextprotocol/server` und `@modelcontextprotocol/node` (ersetzt
+`@modelcontextprotocol/sdk`). Über HTTP werden `2026-07-28`-Anfragen von
+`createMcpHandler` ohne Handshake bedient: `server/discover` wirbt für
+`2026-07-28`, die Fähigkeiten und die Anweisungen des Servers, und jede Anfrage
+trägt ihre eigene Protokollversion und Client-Fähigkeiten. Das SDK prüft
+`MCP-Protocol-Version`, `Mcp-Method` und `Mcp-Name` gegen den Anfrage-Body und
+antwortet bei jeder Abweichung oder nicht unterstützten Version mit `400`.
+Anspruchslose `2025`-Ära-POSTs werden von `isLegacyRequest` an einen zustandslosen
+Transport pro Anfrage mit `enableJsonResponse: true` geroutet, sodass ältere
+Clients exakt dieselben JSON-Antworten wie zuvor erhalten. Auf stdio pinnt
+`serveStdio` pro Verbindung eine Instanz für die Ära, die die Verbindung eröffnet
+(`server/discover` bzw. moderner Umschlag gegenüber `initialize`).
+`tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` und
+`server/discover` tragen bei `2026-07-28`-Antworten `cacheScope: "public"`,
+`ttlMs: 300000`; Ergebnisse mit Speicherinhalten bleiben `cacheScope: "private"`,
+`ttlMs: 0`. Jede MCP-Anfrage protokolliert `mcp_request` (`method`, `era`,
+`protocol_version`) und erhöht `bhgbrain_mcp_requests_total{era}`, damit Betreiber
+verfolgen können, wann `2025`-Ära-Clients umgestiegen sind.
+
+**Abbruch und Fortschritt:** Wenn ein Client die Verbindung trennt (HTTP-Socket
+geschlossen oder stdio-Pipe beendet) oder `notifications/cancelled` sendet, stoppen
+laufende Aufrufe von `import`, `repair` (sowohl `from-qdrant` als auch `re-embed`),
+`consolidate list` und `backup create` am nächsten sicheren Punkt — zwischen Batches
+oder Seiten, nie mitten in einem Dual-Store-Schreibvorgang. Bereits festgeschriebene
+Arbeit bleibt lesbar und durchsuchbar, und ein späteres `repair` beendet einen
+gestoppten `re-embed`- oder `from-qdrant`-Lauf. `backup restore` wird nach Beginn der
+Aktivierung nicht unterbrochen. Ein gestoppter Aufruf protokolliert `tool_cancelled`
+mit `tool`, `duration_ms` und `units_completed` und erfasst `status="cancelled"` in
+`bhgbrain_tool_calls_total`. `POST /tool/:name` bindet dasselbe Abbruchsignal an das
+`close`-Ereignis der HTTP-Antwort; die CLI übergibt kein Signal. Trägt eine
+`tools/call`-Anfrage `_meta.progressToken`, senden `import` und `repair` nach jedem
+Batch oder jeder Seite `notifications/progress` (mit `total` für `import` und
+`re-embed`; ohne `total` für `from-qdrant`, dessen Gesamtzahl vorab unbekannt ist).
+Ohne Token gibt es keine Benachrichtigungen.
+
 ### Metriken
 
 ```bash
@@ -2750,7 +2800,8 @@ nicht" nie mehrdeutig ist — weder bei einer Abfrage noch im Log.
 
 | Metrik | Typ | Beschreibung |
 |---|---|---|
-| `bhgbrain_tool_calls_total` | Zähler | Monoton wachsende Zählung der Tool-Abschlüsse, mit den Labels `tool` (aus der festen Dispatch-Menge — ein unbekannter Name wird als `invalid_tool` gemeldet und erzeugt nie eine eigene Serie) und `status` (`ok`/`error`). Anders als das Latenz-Histogramm unten setzt sich dieser Zähler nie zurück, sodass `error / total` allein aus diesem Zähler dauerhaft aussagekräftig bleibt – nicht nur über die letzten 1.000 Aufrufe. |
+| `bhgbrain_tool_calls_total` | Zähler | Monoton wachsende Zählung der Tool-Abschlüsse, mit den Labels `tool` (aus der festen Dispatch-Menge — ein unbekannter Name wird als `invalid_tool` gemeldet und erzeugt nie eine eigene Serie) und `status` (`ok`/`error`/`cancelled`). Anders als das Latenz-Histogramm unten setzt sich dieser Zähler nie zurück, sodass `error / total` allein aus diesem Zähler dauerhaft aussagekräftig bleibt – nicht nur über die letzten 1.000 Aufrufe. |
+| `bhgbrain_mcp_requests_total` | Zähler | Monotone Zählung der auf `/mcp` und stdio bedienten MCP-Anfragen, mit Label `era` (`modern` für `2026-07-28`-Anfragen, `legacy` für `2025`-Ära-Anfragen). |
 | `bhgbrain_tool_handler_ms_avg` | Histogramm | Durchschnittliche Tool-Handler-Latenz in Millisekunden, mit den Labels `tool` und `status`. Wird bei jedem Aufruf erfasst, auch bei Fehlern. |
 | `bhgbrain_tool_handler_ms_p50` | Histogramm | 50. Perzentil der Tool-Handler-Latenz, mit den Labels `tool` und `status` |
 | `bhgbrain_tool_handler_ms_p95` | Histogramm | 95. Perzentil der Tool-Handler-Latenz, mit den Labels `tool` und `status` |
@@ -3440,7 +3491,8 @@ angewendet werden können, sind `destructiveHint: false` (`tag`, `feedback`, `re
 `repair`).
 
 **Server-Anweisungen:** Auf beiden Transportwegen (stdio und Streamable HTTP `/mcp`)
-gibt der Server im MCP-`initialize`-Ergebnis einen `instructions`-String zurück
+gibt der Server einen `instructions`-String im MCP-`server/discover`-Ergebnis für
+`2026-07-28`-Clients und im MCP-`initialize`-Ergebnis für `2025`-Ära-Clients zurück
 (1.272 Zeichen, Budget ≤ 1.500). Er erklärt dem Modell, was BHGBrain speichert,
 vor Antworten auf Fragen zu früheren Sitzungen `recall` aufzurufen, `search` für
 Stichwort-/Volltextsuche, einen bestimmten Modus oder archivierte Erinnerungen zu
@@ -4587,6 +4639,40 @@ Um einen gemeinsamen Server auf einer Azure-Linux-VM zu betreiben, den Ihre Ger�
 ---
 
 ## Upgrade
+
+### 1.35 → 1.36 (MCP 2026-07-28 & SDK v2)
+
+**Abhängigkeitsänderung (keine Konfigurations- oder Datenmigration):** BHGBrain bedient
+jetzt die MCP-Revision **`2026-07-28`** auf **MCP TypeScript SDK v2** und ersetzt
+`@modelcontextprotocol/sdk` durch **`@modelcontextprotocol/server`** und
+**`@modelcontextprotocol/node`** zur Laufzeit (sowie **`@modelcontextprotocol/client`**
+für Tests). Bestehende Konfigurationen und gespeicherte Erinnerungen benötigen keine
+Änderungen.
+
+- **Beide Protokollären auf einem Endpunkt:** `2026-07-28`-Clients verbinden sich ohne
+  Handshake (`server/discover`, pro Anfrage geprüfte Header `MCP-Protocol-Version`,
+  `Mcp-Method` und `Mcp-Name` gegen den Body, `400` bei Abweichung oder nicht
+  unterstützter Version). `2025`-Ära-Clients (etwa `2025-11-25`) funktionieren
+  weiterhin zustandslos auf HTTP (`application/json`-Antworten, keine `Mcp-Session-Id`,
+  `405` bei `GET`/`DELETE`) und stdio.
+- **Abbruch und Fortschritt:** `import`, `repair` (`from-qdrant` und `re-embed`),
+  `consolidate list` und `backup create` stoppen am nächsten sicheren Punkt bei
+  Verbindungstrennung oder Abbruch und protokollieren `tool_cancelled` mit
+  `units_completed`. `import` und `repair` senden `notifications/progress`, wenn der
+  Aufrufer `_meta.progressToken` mitgibt.
+- **Beobachtbarkeit und Caching:** neues Log-Ereignis `mcp_request` und Zähler
+  `bhgbrain_mcp_requests_total{era}` (`modern`/`legacy`), `status="cancelled"` bei
+  `bhgbrain_tool_calls_total`, sowie `cacheScope: "public"`, `ttlMs: 300000` auf
+  `2026-07-28`-Listen-/Discovery-Ergebnissen (`resources/read` bleibt `private`, `0`).
+- **Client-Hinweis (SDK v2 `Client`):** Ein v2-`Client` verwendet standardmäßig
+  `versionNegotiation.mode: 'legacy'`; übergeben Sie
+  `{ versionNegotiation: { mode: 'auto' } }` (oder `{ mode: { pin: '2026-07-28' } }`),
+  um `2026-07-28` auszuhandeln. Claude Code handelt `2026-07-28` (`modern`) aus;
+  Kimi CLI verbindet sich derzeit als `2025-11-25` (`legacy`), was auf demselben
+  Endpunkt bedient wird.
+
+**Rollback:** Stellen Sie das vorherige Image/Paket erneut bereit; weder Daten noch
+Konfiguration werden in irgendeine Richtung migriert.
 
 ### 1.34 → 1.35 (Operator-Aktionen & Aufteilung der Read-only-Tools)
 

@@ -828,7 +828,7 @@ export class StorageManager {
   ): Promise<{ deleted: number; remaining: number }> {
     const groups = new Map<string, { namespace: string; collection: string; ids: string[] }>();
     for (const point of surplus) {
-      const key = `${point.namespace} ${point.collection}`;
+      const key = `${point.namespace}\0${point.collection}`;
       const group = groups.get(key);
       if (group) {
         group.ids.push(point.id);
@@ -1055,6 +1055,10 @@ export class StorageManager {
       timeoutMs?: number;
       maxBatches?: number;
       logger?: { info?: (obj: Record<string, unknown>) => void; warn?: (obj: Record<string, unknown>) => void };
+      /** Checked between batches, after the previous batch's `flushIfDirty()` has committed (adopt-mcp-sdk-v2). */
+      signal?: AbortSignal;
+      /** Called after each committed batch with the cumulative count of memories processed (`updated + failed`). */
+      onProgress?: (completed: number) => void;
     },
   ): Promise<ReembedResult> {
     const includeLegacy = options?.includeLegacy ?? false;
@@ -1068,6 +1072,7 @@ export class StorageManager {
     let boundReached = false;
 
     while (true) {
+      options?.signal?.throwIfAborted();
       if (options?.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
         boundReached = true;
         break;
@@ -1103,6 +1108,7 @@ export class StorageManager {
 
       this.sqlite.flushIfDirty();
       batches++;
+      options?.onProgress?.(updated + failed);
       options?.logger?.info?.({
         event: 're_embed_batch_progress',
         batch: batches,
