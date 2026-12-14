@@ -102,7 +102,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .option('-n, --namespace <ns>', 'Namespace', 'global')
     .action(async (query, opts) => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'search', { query, mode: opts.mode, limit: parseInt(opts.limit), namespace: opts.namespace });
+      const result = await handleTool(ctx, 'search', { query, mode: opts.mode, limit: parseInt(opts.limit), namespace: opts.namespace }, 'unknown', undefined, { caller: 'cli' });
       const data = result as { results: Array<{ id: string; score: number; summary: string }> };
       if (data.results) {
         for (const r of data.results) {
@@ -135,7 +135,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('Delete a memory')
     .action(async (id) => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'forget', { id });
+      const result = await handleTool(ctx, 'forget', { id }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -147,7 +147,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('List all categories')
     .action(async () => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'category', { action: 'list' });
+      const result = await handleTool(ctx, 'category_get', {}, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -157,7 +157,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('Get category content')
     .action(async (name) => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'category', { action: 'get', name });
+      const result = await handleTool(ctx, 'category_get', { name }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -180,7 +180,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
         process.exit(1);
         return;
       }
-      const result = await handleTool(ctx, 'category', { action: 'set', name, slot: opts.slot, content });
+      const result = await handleTool(ctx, 'category', { action: 'set', name, slot: opts.slot, content }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -192,7 +192,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('Create a backup')
     .action(async () => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'backup', { action: 'create' });
+      const result = await handleTool(ctx, 'backup', { action: 'create' }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -202,7 +202,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('List backups')
     .action(async () => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'backup', { action: 'list' });
+      const result = await handleTool(ctx, 'backup', { action: 'list' }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -212,7 +212,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .description('Restore from backup')
     .action(async (path) => {
       const ctx = await createContextImpl();
-      const result = await handleTool(ctx, 'backup', { action: 'restore', path });
+      const result = await handleTool(ctx, 'backup', { action: 'restore', path }, 'unknown', undefined, { caller: 'cli' });
       printToolResult(result);
       ctx.storage.sqlite.close();
     });
@@ -437,7 +437,7 @@ export function createProgram(createContextImpl: typeof createContext = createCo
           include_legacy: Boolean(opts.includeLegacy),
           batch_size: parseInt(opts.batchSize, 10),
           dry_run: Boolean(opts.dryRun),
-        });
+        }, 'unknown', undefined, { caller: 'cli' });
         printToolResult(result);
         ctx.storage.sqlite.close();
         return;

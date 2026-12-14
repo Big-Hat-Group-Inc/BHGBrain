@@ -41,7 +41,35 @@ const WRITE_RESULT_SCHEMA = {
   required: ['id', 'summary', 'type', 'operation', 'created_at'],
 };
 
-export const MCP_TOOL_DEFINITIONS = [
+export interface McpToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint: boolean;
+}
+
+export interface McpToolInputProperty {
+  type?: string | string[];
+  enum?: string[];
+  description?: string;
+  [key: string]: unknown;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: {
+    type: 'object';
+    properties: Record<string, McpToolInputProperty>;
+    required?: string[];
+    additionalProperties?: boolean;
+  };
+  outputSchema?: Record<string, unknown>;
+  annotations: McpToolAnnotations;
+}
+
+export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'remember',
     title: 'Remember',
@@ -82,10 +110,12 @@ export const MCP_TOOL_DEFINITIONS = [
       },
       required: ['results'],
     },
-    // additive upsert; dedup may UPDATE an existing memory but never discards
-    // user data outright, and repeat calls with the same content are not
-    // guaranteed to be no-ops (dedup thresholds/model drift).
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    // Destructive: when new content invalidates or contradicts a close match,
+    // the write pipeline returns DELETE and permanently deletes that memory
+    // with no archive (src/pipeline/index.ts:366-376,487-497 via
+    // src/storage/index.ts:335-358 deleteMemory); UPDATE also overwrites
+    // non-T0 content without a revision snapshot (src/storage/index.ts:218).
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'recall',
@@ -193,11 +223,11 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'collections',
     title: 'Collections',
-    description: 'List, create, or delete memory collections.',
+    description: 'Create or delete memory collections. action: "create" registers a collection in a namespace; "delete" removes it (pass force: true to permanently delete all memories in a non-empty collection). Returns { ok, namespace, name } (plus deleted_memory_count on delete). To list collections and their memory counts, use the read-only collections_list tool.',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        action: { type: 'string', enum: ['list', 'create', 'delete'] },
+        action: { type: 'string', enum: ['create', 'delete'] },
         namespace: { type: 'string', pattern: '^[a-zA-Z0-9/-]{1,200}$', description: 'Namespace scope (default: global)' },
         name: { type: 'string', pattern: '^[a-zA-Z0-9-]{1,100}$' },
         force: { type: 'boolean', description: 'Required to delete non-empty collections' },
@@ -209,13 +239,44 @@ export const MCP_TOOL_DEFINITIONS = [
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
-    name: 'category',
-    title: 'Category',
-    description: 'Manage persistent policy categories (company-values, architecture, coding-requirements, custom).',
+    name: 'collections_list',
+    title: 'List Collections',
+    description: 'List memory collections in a namespace (default: global) with their active memory counts. Read-only; use before creating a collection, or to choose a collection filter for recall, search, or remember. Returns { collections: [{ name, count }], truncated }, bounded by defaults.max_response_chars.',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        action: { type: 'string', enum: ['list', 'get', 'set', 'delete'] },
+        namespace: { type: 'string', pattern: '^[a-zA-Z0-9/-]{1,200}$', description: 'Namespace scope (default: global)' },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        collections: {
+          type: 'array',
+          items: {
+            type: 'object' as const,
+            properties: {
+              name: { type: 'string' },
+              count: { type: 'number' },
+            },
+            required: ['name', 'count'],
+          },
+        },
+        truncated: { type: 'boolean' },
+      },
+      required: ['collections', 'truncated'],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'category',
+    title: 'Category',
+    description: 'Set or delete persistent policy categories (company-values, architecture, coding-requirements, custom). action: "set" creates or overwrites a category\'s content; "delete" permanently removes it. Returns the saved category record on set, or { ok, name } on delete. To read one category or list all categories with previews, use the read-only category_get tool.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        action: { type: 'string', enum: ['set', 'delete'] },
         name: { type: 'string', pattern: '^[a-zA-Z0-9-]{1,100}$' },
         slot: { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] },
         content: { type: 'string', maxLength: 100000 },
@@ -223,8 +284,58 @@ export const MCP_TOOL_DEFINITIONS = [
       required: ['action'],
       additionalProperties: false,
     },
-    // `delete` removes policy context; `set` overwrites existing content.
+    // `delete` removes policy context; `set` overwrites existing content with
+    // no prior-content snapshot (src/storage/sqlite.ts:2752-2768).
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'category_get',
+    title: 'Get Category',
+    description: 'Read persistent policy categories without changing them. Pass name to fetch one category\'s full content, or omit name to list all categories with 200-character previews. Use before applying or updating a policy category. Returns { name, slot, content, revision, updated_at } for a named category, or { categories: [...] } when listing all.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        name: { type: 'string', pattern: '^[a-zA-Z0-9-]{1,100}$', description: 'Category name to read; omit to list all categories' },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      anyOf: [
+        {
+          title: 'get',
+          properties: {
+            name: { type: 'string' },
+            slot: { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] },
+            content: { type: 'string' },
+            revision: { type: 'number' },
+            updated_at: { type: 'string' },
+          },
+          required: ['name', 'slot', 'content', 'revision', 'updated_at'],
+        },
+        {
+          title: 'list',
+          properties: {
+            categories: {
+              type: 'array',
+              items: {
+                type: 'object' as const,
+                properties: {
+                  name: { type: 'string' },
+                  slot: { type: 'string', enum: ['company-values', 'architecture', 'coding-requirements', 'custom'] },
+                  preview: { type: 'string' },
+                  revision: { type: 'number' },
+                  updated_at: { type: 'string' },
+                },
+                required: ['name', 'slot', 'preview', 'revision', 'updated_at'],
+              },
+            },
+          },
+          required: ['categories'],
+        },
+      ],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'backup',
@@ -280,45 +391,125 @@ export const MCP_TOOL_DEFINITIONS = [
       required: ['format', 'content'],
       additionalProperties: false,
     },
-    // Bulk additive writes.
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    // Destructive: each chunk runs through WritePipeline.process
+    // (src/tools/import.ts:191), which can DELETE or overwrite an existing
+    // memory on invalidation/contradiction just like `remember`.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: 'revisions',
     title: 'Revisions',
-    description: 'List a memory\'s revision history, or revert its content to a prior revision.',
+    description: 'Revert a memory\'s content to a prior revision number. Re-embeds the chosen revision and overwrites current content; for T1/T2/T3 memories the overwritten content is not kept as a revision. Returns { id, revision, content }. To read a memory\'s revision history, use the read-only revisions_list tool.',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        action: { type: 'string', enum: ['list', 'revert'] },
+        action: { type: 'string', enum: ['revert'] },
         id: { type: 'string', format: 'uuid', description: 'The memory ID' },
         revision: { type: 'number', description: 'Revision number to revert to (required for revert)' },
       },
       required: ['action', 'id'],
       additionalProperties: false,
     },
-    // `revert` overwrites the memory's current content.
+    // Destructive: `revert` overwrites current content via `updateMemory`,
+    // which only snapshots prior content for T0 memories
+    // (src/storage/index.ts:218-234,299-331); non-T0 content cannot be recovered.
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'revisions_list',
+    title: 'List Revisions',
+    description: 'List a memory\'s revision history, newest first, with full historical content for each revision. Read-only; call before `revisions` revert to pick a revision number. Returns { id, revisions: [{ id, memory_id, revision, content, updated_at, updated_by }], truncated }, bounded by defaults.max_response_chars.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', format: 'uuid', description: 'The memory ID whose revisions to list' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string' },
+        revisions: {
+          type: 'array',
+          items: {
+            type: 'object' as const,
+            properties: {
+              id: { type: 'number' },
+              memory_id: { type: 'string' },
+              revision: { type: 'number' },
+              content: { type: 'string' },
+              updated_at: { type: 'string' },
+              updated_by: { type: ['string', 'null'] },
+            },
+            required: ['id', 'memory_id', 'revision', 'content', 'updated_at', 'updated_by'],
+          },
+        },
+        truncated: { type: 'boolean' },
+      },
+      required: ['id', 'revisions', 'truncated'],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'review',
     title: 'Review Queue',
-    description: 'List and disposition the T1 review queue, and restore archived memories. action: "list" returns due memories oldest-first (paginated); "keep" confirms a memory and re-extends its review date/expiry; "archive" retires a memory through the archive path; "restore" recreates an active memory (a provenance-carrying stub) from an archived record.',
+    description: 'Disposition T1 review-queue memories and restore archived records. action: "keep" confirms a memory and re-extends its review date/expiry; "archive" removes a memory from active storage, keeping only its summary, tags, and tier in the archive; "restore" creates a new active stub from an archived summary (original full content is not recovered). To list memories due for review, use the read-only review_list tool.',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        action: { type: 'string', enum: ['list', 'keep', 'archive', 'restore'], description: 'The action to perform' },
-        id: { type: 'string', format: 'uuid', description: 'Memory ID (required for keep/archive/restore; for restore, the original memory ID looked up in the archive)' },
-        days: { type: 'number', minimum: 0, maximum: 3650, default: 0, description: '(list only) Look-ahead window in days beyond "due now"' },
-        namespace: { type: 'string', description: 'Namespace scope (default: global)', pattern: '^[a-zA-Z0-9/-]{1,200}$' },
-        limit: { type: 'number', minimum: 1, maximum: 100, default: 20, description: '(list only) Page size' },
-        cursor: { type: 'string', description: '(list only) Pagination cursor from a prior list call' },
+        action: { type: 'string', enum: ['keep', 'archive', 'restore'], description: 'The action to perform' },
+        id: { type: 'string', format: 'uuid', description: 'Memory ID (for restore, the original memory ID looked up in the archive)' },
       },
       required: ['action'],
       additionalProperties: false,
     },
-    // `archive` is reversible via `restore`.
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    // Destructive: `archive` keeps only summary/tags/tier in memory_archive
+    // (src/storage/sqlite.ts:2544-2568) then hard-deletes content/vector/links;
+    // `restore` rebuilds only a summary stub under a new id
+    // (src/domain/archive-restore.ts:35-50), so full content is unrecoverable.
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'review_list',
+    title: 'List Review Queue',
+    description: 'List T1 memories due for review in a namespace (default: global), oldest first, with an optional look-ahead window in days (default 0 = due now) and cursor pagination. Read-only; use to find memories to keep or archive with the review tool. Returns { items: [{ id, namespace, collection, summary, tags, retention_tier, review_due, expires_at }], cursor }.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        days: { type: 'number', minimum: 0, maximum: 3650, default: 0, description: 'Look-ahead window in days beyond "due now"' },
+        namespace: { type: 'string', description: 'Namespace scope (default: global)', pattern: '^[a-zA-Z0-9/-]{1,200}$' },
+        limit: { type: 'number', minimum: 1, maximum: 100, default: 20, description: 'Page size' },
+        cursor: { type: 'string', description: 'Pagination cursor from a prior review_list call' },
+      },
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object' as const,
+            properties: {
+              id: { type: 'string' },
+              namespace: { type: 'string' },
+              collection: { type: 'string' },
+              summary: { type: 'string' },
+              tags: { type: 'array', items: { type: 'string' } },
+              retention_tier: { type: 'string', enum: ['T0', 'T1', 'T2', 'T3'] },
+              review_due: { type: ['string', 'null'] },
+              expires_at: { type: ['string', 'null'] },
+            },
+            required: ['id', 'namespace', 'collection', 'summary', 'tags', 'retention_tier', 'review_due', 'expires_at'],
+          },
+        },
+        cursor: { type: ['string', 'null'] },
+      },
+      required: ['items', 'cursor'],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'feedback',
@@ -341,16 +532,14 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'relate',
     title: 'Relate',
-    description: 'Connect memories with typed, directed edges. action: "add" creates an edge between two memories (idempotent: re-adding an identical edge returns the existing one); "list" returns a memory\'s edges, either direction, optionally filtered by relation; "remove" deletes a specific edge. Relations: refines, contradicts, derived_from, about_same_entity, follows.',
+    description: 'Connect memories with typed, directed edges (refines, contradicts, derived_from, about_same_entity, follows). action: "add" creates an edge (idempotent: re-adding returns the existing edge); "remove" deletes a specific edge, which can be re-added. Returns the edge record on add, or { removed, from_id, to_id, relation } on remove. To list a memory\'s links, use the read-only relate_list tool.',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        action: { type: 'string', enum: ['add', 'list', 'remove'], description: 'The action to perform' },
+        action: { type: 'string', enum: ['add', 'remove'], description: 'The action to perform' },
         from_id: { type: 'string', format: 'uuid', description: 'Source memory ID (required for add/remove)' },
         to_id: { type: 'string', format: 'uuid', description: 'Target memory ID (required for add/remove)' },
         relation: { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'], description: 'Edge type (required for add/remove)' },
-        id: { type: 'string', format: 'uuid', description: 'The memory whose links to list (required for list)' },
-        direction: { type: 'string', enum: ['from', 'to', 'both'], default: 'both', description: '(list only) Filter edges by direction relative to id' },
       },
       required: ['action'],
       additionalProperties: false,
@@ -358,6 +547,45 @@ export const MCP_TOOL_DEFINITIONS = [
     // `add` is idempotent (re-adding returns the existing edge); `remove` is
     // a targeted, reversible-by-re-adding edge deletion, not a memory delete.
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: 'relate_list',
+    title: 'List Memory Links',
+    description: 'List the typed edges connected to a memory, in both directions by default, optionally filtered by relation or direction (from, to, both). Read-only; works for active and archived memories. Returns { id, links: [{ id, from_id, to_id, relation, direction, created_at, created_by }] }.',
+    inputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string', format: 'uuid', description: 'The memory whose links to list' },
+        relation: { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'], description: 'Optional edge-type filter' },
+        direction: { type: 'string', enum: ['from', 'to', 'both'], default: 'both', description: 'Filter edges by direction relative to id' },
+      },
+      required: ['id'],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: 'object' as const,
+      properties: {
+        id: { type: 'string' },
+        links: {
+          type: 'array',
+          items: {
+            type: 'object' as const,
+            properties: {
+              id: { type: 'number' },
+              from_id: { type: 'string' },
+              to_id: { type: 'string' },
+              relation: { type: 'string', enum: ['refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows'] },
+              direction: { type: 'string', enum: ['outgoing', 'incoming'] },
+              created_at: { type: 'string' },
+              created_by: { type: ['string', 'null'] },
+            },
+            required: ['id', 'from_id', 'to_id', 'relation', 'direction', 'created_at', 'created_by'],
+          },
+        },
+      },
+      required: ['id', 'links'],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
     name: 'repair',
@@ -381,7 +609,7 @@ export const MCP_TOOL_DEFINITIONS = [
   {
     name: 'consolidate',
     title: 'Consolidate Duplicates',
-    description: 'Discover and merge near-duplicate existing memories. action: "list" scans a namespace/collection for clusters of near-duplicate memories (bounded, paginated, no full pairwise scan) and returns each with a suggested merge target (a hint only). action: "merge" merges explicitly named source memories into an explicitly named target: unions tags, raises importance to the cluster max, and archives each source through the existing archive transition. Always requires an explicit target_id/source_ids — there is no automatic or scheduled merge.',
+    description: 'Discover and merge near-duplicate existing memories. action: "list" scans a namespace/collection for clusters of near-duplicate memories (bounded, paginated, no full pairwise scan) and returns each with a suggested merge target (a hint only). action: "merge" merges explicitly named source memories into an explicitly named target: unions tags, raises importance to the cluster max, and archives each source, keeping only source summaries/tags (full source content is not recoverable). Always requires an explicit target_id/source_ids — there is no automatic or scheduled merge.',
     inputSchema: {
       type: 'object' as const,
       properties: {
@@ -396,8 +624,10 @@ export const MCP_TOOL_DEFINITIONS = [
       required: ['action'],
       additionalProperties: false,
     },
-    // `merge` archives sources, but that transition is reversible via `review restore`.
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    // Destructive: `merge` archives sources (summary/tags/tier only) and
+    // hard-deletes them (src/tools/index.ts:1116-1122), and overwrites the
+    // target's tags/importance/merged_from without a metadata undo (:1163-1168).
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
 ];
 
@@ -405,3 +635,35 @@ export const MCP_TOOL_DEFINITIONS = [
  * kept in lockstep with `dispatch`'s switch in `src/tools/index.ts` by a
  * unit test (`schemas.test.ts`). */
 export const MCP_TOOL_NAMES: ReadonlySet<string> = new Set(MCP_TOOL_DEFINITIONS.map(t => t.name));
+
+/**
+ * Returns the tool list exposed to MCP callers for `config`. When
+ * `security.expose_admin_tools` is off (the default), `repair` is omitted and
+ * `backup` is narrowed to `create` and `list` (`restore` is CLI-only).
+ * `buildMcpServer` uses this same list both for `tools/list` and for
+ * recognizing tool names in `tools/call`, so a withheld tool gets the exact
+ * unknown-tool protocol error.
+ */
+export function getToolsForConfig(config?: {
+  security?: { expose_admin_tools?: boolean };
+}): McpToolDefinition[] {
+  if (config?.security?.expose_admin_tools) {
+    return [...MCP_TOOL_DEFINITIONS];
+  }
+  return MCP_TOOL_DEFINITIONS
+    .filter(tool => tool.name !== 'repair')
+    .map((tool): McpToolDefinition => {
+      if (tool.name !== 'backup') return tool;
+      return {
+        ...tool,
+        description: 'Create or list memory backups. Restoring a backup is an operator action available only from the command line (bhgbrain backup restore).',
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: {
+            ...tool.inputSchema.properties,
+            action: { ...tool.inputSchema.properties.action, enum: ['create', 'list'] },
+          },
+        },
+      };
+    });
+}

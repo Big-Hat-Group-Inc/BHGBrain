@@ -48,7 +48,7 @@ describe('buildMcpServer', () => {
     // stdio-shaped call) and a per-call child logger (undefined here since
     // this bare `ctx` carries no `logger` to build one from) are threaded
     // through to handleTool alongside the original 3 arguments.
-    expect(handleToolMock).toHaveBeenCalledWith(ctx, 'remember', { content: 'hello' }, 'unknown', undefined);
+    expect(handleToolMock).toHaveBeenCalledWith(ctx, 'remember', { content: 'hello' }, 'unknown', undefined, { caller: 'mcp' });
     expect(JSON.stringify(result.structuredContent)).toContain('mem-1');
 
     await client.close();
@@ -85,8 +85,8 @@ describe('buildMcpServer', () => {
     await client.callTool({ name: 'recall', arguments: { query: 'a' } });
     await client.callTool({ name: 'recall', arguments: { query: 'b' } });
 
-    expect(handleToolMock).toHaveBeenNthCalledWith(1, ctx, 'recall', { query: 'a' }, '10.0.0.5', childLoggers[0]);
-    expect(handleToolMock).toHaveBeenNthCalledWith(2, ctx, 'recall', { query: 'b' }, '10.0.0.5', childLoggers[1]);
+    expect(handleToolMock).toHaveBeenNthCalledWith(1, ctx, 'recall', { query: 'a' }, '10.0.0.5', childLoggers[0], { caller: 'mcp' });
+    expect(handleToolMock).toHaveBeenNthCalledWith(2, ctx, 'recall', { query: 'b' }, '10.0.0.5', childLoggers[1], { caller: 'mcp' });
     expect(childLoggers).toHaveLength(2);
     expect(childLoggers[0]).not.toBe(childLoggers[1]);
     const bindingsA = (childLoggers[0] as { bindings: Record<string, unknown> }).bindings;
@@ -212,6 +212,48 @@ describe('buildMcpServer', () => {
     await expect(client.callTool({ name: 'does-not-exist', arguments: {} }))
       .rejects.toMatchObject({ code: -32602 });
     expect(handleToolMock).not.toHaveBeenCalled();
+
+    await client.close();
+    await server.close();
+  });
+
+  it('withholds repair from tools/list and rejects calls to it as Unknown tool when expose_admin_tools is off', async () => {
+    const { buildMcpServer } = await import('./mcp-server.js');
+    for (const config of [{}, { security: { expose_admin_tools: false } }]) {
+      const ctx = { config } as unknown as ToolContext;
+      const resources = { handle: vi.fn() } as unknown as ResourceHandler;
+      const server = buildMcpServer(ctx, resources);
+      const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: 'test-client', version: '0.0.0' });
+      await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+      const { tools } = await client.listTools();
+      expect(tools.map(t => t.name)).not.toContain('repair');
+      const backup = tools.find(t => t.name === 'backup');
+      expect((backup?.inputSchema.properties?.action as { enum?: string[] }).enum).toEqual(['create', 'list']);
+
+      await expect(client.callTool({ name: 'repair', arguments: {} }))
+        .rejects.toMatchObject({ code: -32602, message: expect.stringContaining('Unknown tool: repair') });
+      expect(handleToolMock).not.toHaveBeenCalled();
+
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('lists repair and all backup actions when expose_admin_tools is true', async () => {
+    const { buildMcpServer } = await import('./mcp-server.js');
+    const ctx = { config: { security: { expose_admin_tools: true } } } as unknown as ToolContext;
+    const resources = { handle: vi.fn() } as unknown as ResourceHandler;
+    const server = buildMcpServer(ctx, resources);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'test-client', version: '0.0.0' });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const { tools } = await client.listTools();
+    expect(tools.map(t => t.name)).toContain('repair');
+    const backup = tools.find(t => t.name === 'backup');
+    expect((backup?.inputSchema.properties?.action as { enum?: string[] }).enum).toEqual(['create', 'restore', 'list']);
 
     await client.close();
     await server.close();

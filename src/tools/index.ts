@@ -10,10 +10,12 @@ import type pino from 'pino';
 import {
   RememberInputSchema, RecallInputSchema, ForgetInputSchema,
   SearchInputSchema, TagInputSchema, CollectionsInputSchema,
-  CategoryInputSchema, BackupInputSchema, RepairInputSchema,
-  RevisionsInputSchema, ReviewInputSchema, ConsolidateInputSchema,
-  RelateInputSchema, FeedbackInputSchema,
-  type RepairInput, type ConsolidateInput, type ReviewInput,
+  CollectionsListInputSchema, CategoryInputSchema, CategoryGetInputSchema,
+  BackupInputSchema, RepairInputSchema,
+  RevisionsInputSchema, RevisionsListInputSchema,
+  ReviewInputSchema, ReviewListInputSchema, ConsolidateInputSchema,
+  RelateInputSchema, RelateListInputSchema, FeedbackInputSchema,
+  type RepairInput, type ConsolidateInput, type ReviewListInput, type RelateListInput,
 } from '../domain/schemas.js';
 import type {
   WriteResult, SearchResult, MemoryRecord, MemoryRevisionRecord, RecallFilter, RetentionTier,
@@ -76,6 +78,14 @@ export interface ToolLogContext {
   namespace?: string;
 }
 
+export interface ToolCallOptions {
+  // Set by transport code, never from tool input. Absent means 'mcp' (the
+  // restricted case: operator actions are withheld unless explicitly enabled).
+  caller?: 'mcp' | 'rest' | 'cli';
+  signal?: AbortSignal;
+  onProgress?: (p: { completed: number; total?: number; message?: string }) => void;
+}
+
 function parseInput<T>(schema: { parse: (d: unknown) => T }, data: unknown): T {
   try {
     return schema.parse(data);
@@ -91,7 +101,7 @@ function parseInput<T>(schema: { parse: (d: unknown) => T }, data: unknown): T {
 export async function handleTool(
   ctx: ToolContext,
   toolName: string,
-  args: unknown,
+  args: unknown = {}, // MCP `arguments` and the REST body are optional; omitted means "use the schema defaults"
   clientId = 'unknown',
   // strengthen-operational-observability task 1.5: a request-scoped
   // child logger (carrying `request_id` and the trusted client identity —
@@ -103,9 +113,11 @@ export async function handleTool(
   // any caller that has not been threaded through yet (the CLI's one-shot
   // invocations, and any test double).
   requestLogger?: pino.Logger,
+  options?: ToolCallOptions,
 ): Promise<unknown> {
   const start = Date.now();
   const logger = requestLogger ?? ctx.logger;
+  const caller = options?.caller ?? 'mcp';
   const logCtx: ToolLogContext = {};
   // Hoisted so the `finally` block below can record the tool-handler latency
   // histogram exactly once, on every path (success, BrainError, and
@@ -118,7 +130,7 @@ export async function handleTool(
   const metricTool = MCP_TOOL_NAMES.has(toolName) ? toolName : UNKNOWN_TOOL_METRIC_LABEL;
 
   try {
-    const result = await dispatch(ctx, toolName, args, clientId, logCtx);
+    const result = await dispatch(ctx, toolName, args, clientId, logCtx, caller);
     duration = Date.now() - start;
     logger.info({
       event: 'tool_call', tool: toolName, duration_ms: duration, client_id: clientId,
@@ -189,7 +201,23 @@ async function dispatch(
   args: unknown,
   clientId: string,
   logCtx: ToolLogContext,
+  caller: NonNullable<ToolCallOptions['caller']>,
 ): Promise<unknown> {
+  if (caller !== 'cli' && !ctx.config?.security?.expose_admin_tools) {
+    if (toolName === 'repair') {
+      throw invalidInput(
+        'repair is an operator action on this server and is not exposed over MCP or REST. ' +
+        'Run it from the command line (bhgbrain repair), or set security.expose_admin_tools: true to enable it.',
+      );
+    }
+    if (toolName === 'backup' && (args as { action?: unknown } | null)?.action === 'restore') {
+      throw invalidInput(
+        'backup restore is an operator action on this server and is not exposed over MCP or REST. ' +
+        'Run it from the command line (bhgbrain backup restore <path>), or set security.expose_admin_tools: true to enable it.',
+      );
+    }
+  }
+
   switch (toolName) {
     case 'remember': return handleRemember(ctx, args, clientId, logCtx);
     case 'recall': return handleRecall(ctx, args, logCtx);
@@ -197,14 +225,19 @@ async function dispatch(
     case 'search': return handleSearch(ctx, args, logCtx);
     case 'tag': return handleTag(ctx, args, logCtx);
     case 'collections': return handleCollections(ctx, args, logCtx);
+    case 'collections_list': return handleCollectionsList(ctx, args, logCtx);
     case 'category': return handleCategory(ctx, args);
+    case 'category_get': return handleCategoryGet(ctx, args);
     case 'backup': return handleBackup(ctx, args);
     case 'bootstrap': return handleBootstrap(ctx, args, logCtx);
     case 'import': return handleImport(ctx, args, logCtx);
     case 'revisions': return handleRevisions(ctx, args, clientId, logCtx);
+    case 'revisions_list': return handleRevisionsList(ctx, args, logCtx);
     case 'review': return handleReview(ctx, args, clientId, logCtx);
+    case 'review_list': return handleReviewListTool(ctx, args, logCtx);
     case 'feedback': return handleFeedback(ctx, args, clientId, logCtx);
     case 'relate': return handleRelate(ctx, args, clientId, logCtx);
+    case 'relate_list': return handleRelateList(ctx, args, logCtx);
     case 'repair': return handleRepair(ctx, args);
     case 'consolidate': return handleConsolidate(ctx, args, clientId, logCtx);
     default:
@@ -528,52 +561,46 @@ async function handleTag(
 
 async function handleRevisions(
   ctx: ToolContext, args: unknown, clientId: string, logCtx: ToolLogContext,
-): Promise<
-  { id: string; revisions: MemoryRevisionRecord[]; truncated: boolean } | { id: string; revision: number; content: string }
-> {
+): Promise<{ id: string; revision: number; content: string }> {
   const input = parseInput(RevisionsInputSchema, args);
   const mem = ctx.storage.sqlite.getMemoryById(input.id);
   if (!mem) throw notFound(`Memory ${input.id} not found`);
   logCtx.namespace = mem.namespace;
-
-  if (input.action === 'list') {
-    // bound-corpus-scale-workflows task 3.3: each revision carries its full
-    // historical `content`, and `revisions_per_memory_max` may be configured
-    // unbounded (null) — so, like recall/search, this is budgeted rather
-    // than returned as a single unbounded array.
-    const budgeted = assembleWithinCharBudget(
-      ctx.storage.sqlite.listRevisions(input.id),
-      ctx.config.defaults?.max_response_chars ?? Number.POSITIVE_INFINITY,
-      RESPONSE_BUDGET_RESERVED_CHARS,
-    );
-    return { id: input.id, revisions: budgeted.items, truncated: budgeted.truncated };
-  }
 
   // 'revert' — schema's refine already guarantees `revision` is present here.
   const updated = await ctx.storage.revertMemory(input.id, input.revision!, clientId);
   return { id: input.id, revision: input.revision!, content: updated.content };
 }
 
+async function handleRevisionsList(
+  ctx: ToolContext, args: unknown, logCtx: ToolLogContext,
+): Promise<{ id: string; revisions: MemoryRevisionRecord[]; truncated: boolean }> {
+  const input = parseInput(RevisionsListInputSchema, args);
+  const mem = ctx.storage.sqlite.getMemoryById(input.id);
+  if (!mem) throw notFound(`Memory ${input.id} not found`);
+  logCtx.namespace = mem.namespace;
+
+  // bound-corpus-scale-workflows task 3.3: each revision carries its full
+  // historical `content`, and `revisions_per_memory_max` may be configured
+  // unbounded (null) — so, like recall/search, this is budgeted rather
+  // than returned as a single unbounded array.
+  const budgeted = assembleWithinCharBudget(
+    ctx.storage.sqlite.listRevisions(input.id),
+    ctx.config.defaults?.max_response_chars ?? Number.POSITIVE_INFINITY,
+    RESPONSE_BUDGET_RESERVED_CHARS,
+  );
+  return { id: input.id, revisions: budgeted.items, truncated: budgeted.truncated };
+}
+
 // Closes the read side of the tiered lifecycle (add-review-and-archive-recall):
-// `list` surfaces T1 memories whose `review_due` has lapsed (or falls within a
-// look-ahead window); `keep`/`archive`/`restore` disposition them. Content
-// revision is deliberately not duplicated here — that stays `remember`'s
-// UPDATE flow (design.md "one write path for content").
-// Dispatcher only: input parsing/namespace logging shared by every action,
-// then delegated to one focused per-action handler below (strengthen-
-// verification-and-code-boundaries task 3.3 — mirrors handleConsolidate's
-// list/merge split). Public schema (ReviewInputSchema) and dispatch-visible
-// behavior are unchanged; this only reorganizes the implementation so each
-// action's logic and tests can stand on their own.
+// `review_list` surfaces T1 memories whose `review_due` has lapsed (or falls
+// within a look-ahead window); `review`'s `keep`/`archive`/`restore` actions
+// disposition them. Content revision is deliberately not duplicated here —
+// that stays `remember`'s UPDATE flow (design.md "one write path for content").
 async function handleReview(
   ctx: ToolContext, args: unknown, clientId: string, logCtx: ToolLogContext,
 ): Promise<unknown> {
   const input = parseInput(ReviewInputSchema, args);
-  logCtx.namespace = input.namespace;
-
-  if (input.action === 'list') {
-    return handleReviewList(ctx, input);
-  }
 
   // Schema refine guarantees `id` is present for keep/archive/restore.
   const id = input.id!;
@@ -586,8 +613,16 @@ async function handleReview(
   return handleReviewRestore(ctx, id, clientId, logCtx);
 }
 
+async function handleReviewListTool(
+  ctx: ToolContext, args: unknown, logCtx: ToolLogContext,
+): Promise<unknown> {
+  const input = parseInput(ReviewListInputSchema, args);
+  logCtx.namespace = input.namespace;
+  return handleReviewList(ctx, input);
+}
+
 async function handleReviewList(
-  ctx: ToolContext, input: ReviewInput,
+  ctx: ToolContext, input: ReviewListInput,
 ): Promise<{
   items: Array<{
     id: string; namespace: string; collection: string; summary: string; tags: string[];
@@ -759,11 +794,11 @@ async function handleFeedback(
   return { id: input.id, useful: input.useful, recorded_at: created_at };
 }
 
-// Directed, typed edges between memories (add-memory-links): `add`/`list`/
-// `remove` a general, caller-authored relationship alongside the write
+// Directed, typed edges between memories (add-memory-links): `relate` adds
+// or removes a general, caller-authored relationship alongside the write
 // pipeline's automatic `merged_from` replacement pointer (deliberately left
-// untouched — narrower, automatic concept). See design.md "Directed edges,
-// symmetric relations included".
+// untouched — narrower, automatic concept); `relate_list` reads them. See
+// design.md "Directed edges, symmetric relations included".
 async function handleRelate(
   ctx: ToolContext, args: unknown, clientId: string, logCtx: ToolLogContext,
 ): Promise<unknown> {
@@ -806,18 +841,20 @@ async function handleRelate(
     };
   }
 
-  if (input.action === 'remove') {
-    const fromId = input.from_id!;
-    const toId = input.to_id!;
-    const relation = input.relation!;
-    const removed = ctx.storage.sqlite.removeMemoryLink(fromId, toId, relation);
-    if (!removed) throw notFound(`Link ${fromId} -> ${toId} (${relation}) not found`);
-    ctx.storage.sqlite.flushIfDirty();
-    return { removed: true, from_id: fromId, to_id: toId, relation };
-  }
+  const fromId = input.from_id!;
+  const toId = input.to_id!;
+  const relation = input.relation!;
+  const removed = ctx.storage.sqlite.removeMemoryLink(fromId, toId, relation);
+  if (!removed) throw notFound(`Link ${fromId} -> ${toId} (${relation}) not found`);
+  ctx.storage.sqlite.flushIfDirty();
+  return { removed: true, from_id: fromId, to_id: toId, relation };
+}
 
-  // 'list' — schema refine guarantees `id` is present here.
-  const id = input.id!;
+async function handleRelateList(
+  ctx: ToolContext, args: unknown, logCtx: ToolLogContext,
+): Promise<unknown> {
+  const input: RelateListInput = parseInput(RelateListInputSchema, args);
+  const id = input.id;
   // Archived-inclusive lookup so links on an about-to-be-archived memory
   // remain listable.
   const mem = ctx.storage.sqlite.getMemoryById(id, true);
@@ -1148,18 +1185,6 @@ async function handleCollections(
   logCtx.namespace = namespace;
 
   switch (input.action) {
-    case 'list': {
-      // bound-corpus-scale-workflows task 3.3: rows are tiny ({name, count}),
-      // but a namespace with a very large number of collections still
-      // deserves the same budget guarantee as every other list surface.
-      const budgeted = assembleWithinCharBudget(
-        ctx.storage.sqlite.listCollections(namespace),
-        ctx.config.defaults?.max_response_chars ?? Number.POSITIVE_INFINITY,
-        RESPONSE_BUDGET_RESERVED_CHARS,
-      );
-      return { collections: budgeted.items, truncated: budgeted.truncated };
-    }
-
     case 'create':
       if (!input.name) throw invalidInput('name is required for create');
       ctx.storage.sqlite.createCollection(
@@ -1202,25 +1227,28 @@ async function handleCollections(
   }
 }
 
+async function handleCollectionsList(
+  ctx: ToolContext, args: unknown, logCtx: ToolLogContext,
+): Promise<{ collections: Array<{ name: string; count: number }>; truncated: boolean }> {
+  const input = parseInput(CollectionsListInputSchema, args);
+  const namespace = input.namespace;
+  logCtx.namespace = namespace;
+
+  // bound-corpus-scale-workflows task 3.3: rows are tiny ({name, count}),
+  // but a namespace with a very large number of collections still
+  // deserves the same budget guarantee as every other list surface.
+  const budgeted = assembleWithinCharBudget(
+    ctx.storage.sqlite.listCollections(namespace),
+    ctx.config.defaults?.max_response_chars ?? Number.POSITIVE_INFINITY,
+    RESPONSE_BUDGET_RESERVED_CHARS,
+  );
+  return { collections: budgeted.items, truncated: budgeted.truncated };
+}
+
 async function handleCategory(ctx: ToolContext, args: unknown): Promise<unknown> {
   const input = parseInput(CategoryInputSchema, args);
 
   switch (input.action) {
-    case 'list':
-      return { categories: ctx.storage.sqlite.listCategories().map(c => ({
-        name: c.name,
-        slot: c.slot,
-        preview: c.content.substring(0, 200),
-        revision: c.revision,
-        updated_at: c.updated_at,
-      }))};
-
-    case 'get':
-      if (!input.name) throw invalidInput('name is required for get');
-      const cat = ctx.storage.sqlite.getCategory(input.name);
-      if (!cat) throw notFound(`Category "${input.name}" not found`);
-      return cat;
-
     case 'set': {
       if (!input.name) throw invalidInput('name is required for set');
       if (!input.content) throw invalidInput('content is required for set');
@@ -1240,6 +1268,24 @@ async function handleCategory(ctx: ToolContext, args: unknown): Promise<unknown>
       return { ok: true, name: input.name };
     }
   }
+}
+
+async function handleCategoryGet(ctx: ToolContext, args: unknown): Promise<unknown> {
+  const input = parseInput(CategoryGetInputSchema, args);
+
+  if (input.name) {
+    const cat = ctx.storage.sqlite.getCategory(input.name);
+    if (!cat) throw notFound(`Category "${input.name}" not found`);
+    return cat;
+  }
+
+  return { categories: ctx.storage.sqlite.listCategories().map(c => ({
+    name: c.name,
+    slot: c.slot,
+    preview: c.content.substring(0, 200),
+    revision: c.revision,
+    updated_at: c.updated_at,
+  }))};
 }
 
 async function handleBackup(ctx: ToolContext, args: unknown): Promise<unknown> {

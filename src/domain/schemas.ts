@@ -104,17 +104,25 @@ export const TagInputSchema = z.object({
 }).strict();
 
 export const CollectionsInputSchema = z.object({
-  action: z.enum(['list', 'create', 'delete']),
+  action: z.enum(['create', 'delete']),
   namespace: NamespaceSchema.default('global'),
   name: CollectionNameSchema.optional(),
   force: z.boolean().optional().default(false),
 }).strict();
 
+export const CollectionsListInputSchema = z.object({
+  namespace: NamespaceSchema.default('global'),
+}).strict();
+
 export const CategoryInputSchema = z.object({
-  action: z.enum(['list', 'get', 'set', 'delete']),
+  action: z.enum(['set', 'delete']),
   name: CollectionNameSchema.optional(),
   slot: CategorySlotSchema.optional(),
   content: ContentSchema.transform(stripControlChars).optional(),
+}).strict();
+
+export const CategoryGetInputSchema = z.object({
+  name: CollectionNameSchema.optional(),
 }).strict();
 
 export const BackupInputSchema = z.object({
@@ -123,44 +131,46 @@ export const BackupInputSchema = z.object({
 }).strict();
 
 export const RevisionsInputSchema = z.object({
-  action: z.enum(['list', 'revert']),
+  action: z.enum(['revert']),
   id: z.string().uuid(),
   revision: z.number().int().positive().optional(),
 }).strict().refine(
-  data => data.action !== 'revert' || data.revision !== undefined,
+  data => data.revision !== undefined,
   { message: 'revision is required for revert', path: ['revision'] },
 );
 
+export const RevisionsListInputSchema = z.object({
+  id: z.string().uuid(),
+}).strict();
+
 export const ReviewInputSchema = z.object({
-  action: z.enum(['list', 'keep', 'archive', 'restore']),
+  action: z.enum(['keep', 'archive', 'restore']),
   // Required for keep/archive/restore (the memory id being actioned on; for
   // restore this is the original memory's id used to look up its archive
-  // record — enforced below since it's action-dependent). Unused by list.
+  // record — enforced below).
   id: z.string().uuid().optional(),
-  // list only: look-ahead window in days beyond "due now" (0 = due only).
+}).strict().refine(
+  data => data.id !== undefined,
+  { message: 'id is required for keep, archive, and restore', path: ['id'] },
+);
+
+export const ReviewListInputSchema = z.object({
+  // Look-ahead window in days beyond "due now" (0 = due only).
   days: z.number().int().min(0).max(3650).optional().default(0),
   namespace: NamespaceSchema.default('global'),
   limit: z.number().int().min(1).max(100).default(20),
   cursor: z.string().optional(),
-}).strict().refine(
-  data => data.action === 'list' || data.id !== undefined,
-  { message: 'id is required for keep, archive, and restore', path: ['id'] },
-);
+}).strict();
 
 export const MemoryLinkRelationSchema = z.enum([
   'refines', 'contradicts', 'derived_from', 'about_same_entity', 'follows',
 ]);
 
 export const RelateInputSchema = z.object({
-  action: z.enum(['add', 'list', 'remove']),
+  action: z.enum(['add', 'remove']),
   from_id: z.string().uuid().optional(),
   to_id: z.string().uuid().optional(),
   relation: MemoryLinkRelationSchema.optional(),
-  // list only: the memory whose links to list.
-  id: z.string().uuid().optional(),
-  // list only: direction filter relative to `id`. Storage always returns
-  // both directions; the handler post-filters when this is not 'both'.
-  direction: z.enum(['from', 'to', 'both']).optional().default('both'),
 }).strict().refine(
   data => data.action !== 'add' || (data.from_id !== undefined && data.to_id !== undefined && data.relation !== undefined),
   { message: 'from_id, to_id, and relation are required for add', path: ['from_id'] },
@@ -168,12 +178,17 @@ export const RelateInputSchema = z.object({
   data => data.action !== 'remove' || (data.from_id !== undefined && data.to_id !== undefined && data.relation !== undefined),
   { message: 'from_id, to_id, and relation are required for remove', path: ['from_id'] },
 ).refine(
-  data => data.action !== 'list' || data.id !== undefined,
-  { message: 'id is required for list', path: ['id'] },
-).refine(
-  data => (data.action !== 'add' && data.action !== 'remove') || data.from_id !== data.to_id,
+  data => data.from_id !== data.to_id,
   { message: 'from_id and to_id must differ', path: ['to_id'] },
 );
+
+export const RelateListInputSchema = z.object({
+  id: z.string().uuid(),
+  relation: MemoryLinkRelationSchema.optional(),
+  // Storage always returns both directions; the handler post-filters when
+  // this is not 'both'.
+  direction: z.enum(['from', 'to', 'both']).optional().default('both'),
+}).strict();
 
 export const FeedbackInputSchema = z.object({
   id: z.string().uuid(),
@@ -230,11 +245,16 @@ export type ForgetInput = z.infer<typeof ForgetInputSchema>;
 export type SearchInput = z.infer<typeof SearchInputSchema>;
 export type TagInput = z.infer<typeof TagInputSchema>;
 export type CollectionsInput = z.infer<typeof CollectionsInputSchema>;
+export type CollectionsListInput = z.infer<typeof CollectionsListInputSchema>;
 export type CategoryInput = z.infer<typeof CategoryInputSchema>;
+export type CategoryGetInput = z.infer<typeof CategoryGetInputSchema>;
 export type BackupInput = z.infer<typeof BackupInputSchema>;
 export type RepairInput = z.infer<typeof RepairInputSchema>;
 export type RevisionsInput = z.infer<typeof RevisionsInputSchema>;
+export type RevisionsListInput = z.infer<typeof RevisionsListInputSchema>;
 export type ReviewInput = z.infer<typeof ReviewInputSchema>;
+export type ReviewListInput = z.infer<typeof ReviewListInputSchema>;
 export type ConsolidateInput = z.infer<typeof ConsolidateInputSchema>;
 export type RelateInput = z.infer<typeof RelateInputSchema>;
+export type RelateListInput = z.infer<typeof RelateListInputSchema>;
 export type FeedbackInput = z.infer<typeof FeedbackInputSchema>;

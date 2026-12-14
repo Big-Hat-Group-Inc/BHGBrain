@@ -461,6 +461,10 @@ const ConfigSchema = z.object({
   security: z.object({
     require_loopback_http: z.boolean().default(true),
     allow_unauthenticated_http: z.boolean().default(false),
+    // When false (default), operator actions (`repair` and `backup restore`)
+    // are withheld from MCP and REST callers and stay available only to the
+    // CLI (`caller: 'cli'`). `backup create` and `backup list` remain callable.
+    expose_admin_tools: z.boolean().default(false),
     // validate-http-origin-and-host (BIG-1262): exact-match list of full
     // origins (`scheme://host[:port]`, e.g. "https://tools.example") accepted
     // in `Origin` on every route in addition to loopback origins

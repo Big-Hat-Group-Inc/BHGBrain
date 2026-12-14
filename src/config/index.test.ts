@@ -1400,3 +1400,36 @@ describe('ensureDataDir config.json write behavior', () => {
     expect(written.device.id).toBe('overridden-device');
   });
 });
+
+describe('security.expose_admin_tools', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function writeConfig(raw: unknown): string {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-config-admin-'));
+    const path = join(dir, 'config.json');
+    tempDirs.push(dir);
+    writeFileSync(path, JSON.stringify(raw, null, 2), 'utf-8');
+    return path;
+  }
+
+  it('defaults to false when security or expose_admin_tools is absent', () => {
+    expect(loadConfig(writeConfig({})).security.expose_admin_tools).toBe(false);
+    expect(loadConfig(writeConfig({ security: {} })).security.expose_admin_tools).toBe(false);
+  });
+
+  it('loads explicit false and true values', () => {
+    expect(loadConfig(writeConfig({ security: { expose_admin_tools: false } })).security.expose_admin_tools).toBe(false);
+    expect(loadConfig(writeConfig({ security: { expose_admin_tools: true } })).security.expose_admin_tools).toBe(true);
+  });
+
+  it('rejects a non-boolean expose_admin_tools', () => {
+    expect(() => loadConfig(writeConfig({ security: { expose_admin_tools: 'yes' } }))).toThrow(/expose_admin_tools/);
+  });
+});

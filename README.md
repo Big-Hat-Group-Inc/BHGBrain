@@ -647,6 +647,10 @@ The file is created automatically on first run with all defaults applied. Edit i
     "require_loopback_http": true,
     // Explicitly allow unauthenticated external HTTP (logs a high-visibility warning)
     "allow_unauthenticated_http": false,
+    // Expose operator actions (`repair` and `backup restore`) to MCP and REST
+    // callers. Default false keeps them CLI-only; `backup create` and
+    // `backup list` stay available over MCP and REST either way.
+    "expose_admin_tools": false,
     // Extra full origins (scheme://host[:port]) accepted in the Origin header
     // alongside loopback origins on every route (see Origin and Host Checks).
     "allowed_origins": [],
@@ -1098,6 +1102,12 @@ The `repair` tool reconstructs a device's local SQLite from Qdrant. Use it after
 - Recovering from SQLite data loss
 - Migrating to a new machine
 
+> **CLI-only by default:** `security.expose_admin_tools` defaults to `false`, so
+> `repair` is not offered to MCP or REST callers. Run it from the command line
+> (`bhgbrain repair --from-qdrant` or `bhgbrain repair --re-embed`), or set
+> `security.expose_admin_tools: true` to enable it over MCP and REST (see
+> [Operator Tool Exposure](#operator-tool-exposure)).
+
 ```json
 // Preview what would be recovered (no changes)
 { "dry_run": true }
@@ -1166,7 +1176,8 @@ stamping makes the same class of problem loud and actionable in both cases.
    bhgbrain repair --re-embed --include-legacy   # also sweep up pre-provenance rows (no stamp at all)
    ```
 
-   Or via the `repair` MCP tool with `mode: "re-embed"` (see
+   Or, when `security.expose_admin_tools: true` is set, via the `repair` MCP/REST
+   tool with `mode: "re-embed"` (see
    [MCP Tools Reference](#mcp-tools-reference)). The migration re-embeds mismatched
    memories in bounded, resumable batches — the stamp itself is the progress marker,
    so an interrupted run resumes without repeating completed rows, and a single
@@ -2445,6 +2456,16 @@ Returns:
 
 ### Restoring from Backup
 
+Restore is an operator action. With the default `security.expose_admin_tools: false`,
+run it from the command line:
+
+```bash
+bhgbrain backup restore /home/user/.bhgbrain/backups/2026-03-15T12-00-00-000Z.bhgb
+```
+
+When `security.expose_admin_tools: true` is set, MCP and REST callers can also call
+`backup` with:
+
 ```json
 {
   "action": "restore",
@@ -2842,6 +2863,38 @@ To bind to a non-loopback address (e.g., for remote clients on a LAN):
 ```
 
 Make sure `BHGBRAIN_TOKEN` is set in this configuration.
+
+### Operator Tool Exposure
+
+`security.expose_admin_tools` (default `false`) controls whether operator actions
+that replace or rewrite stored data are exposed to MCP (HTTP and stdio) and REST
+callers:
+
+- **Withheld (`false`, default):** `repair` is omitted from MCP `tools/list` (and
+  calling it over MCP returns the same `-32602` unknown-tool protocol error as any
+  unrecognized tool; over REST it returns `INVALID_INPUT`). `backup` accepts only
+  `create` and `list`; `action: "restore"` is refused with `INVALID_INPUT` naming
+  the CLI path. `backup create` and `backup list` remain callable so a session can
+  take a backup before risky work. Note that every `backup create` still runs
+  retention pruning (`backup.retention.max_count`/`max_age_days`).
+- **Enabled (`true`):** `repair` and all `backup` actions (`create`, `restore`,
+  `list`) are available to MCP and REST callers.
+
+The CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
+`bhgbrain repair --from-qdrant`) and direct `BackupService.create()` calls (such as
+an external cron job running `bhgbrain backup create`) are never gated by this
+setting. To turn operator tools on:
+
+```json
+{ "security": { "expose_admin_tools": true } }
+```
+
+> **Rollback note:** a `config.json` first created (or rewritten after a device-id
+> change) by a version that includes this setting contains
+> `security.expose_admin_tools`. Older versions validate `config.json` with a strict
+> schema and will refuse that unknown key — delete `"expose_admin_tools"` from
+> `security` before rolling back to an older image. Existing `config.json` files are
+> not rewritten on a steady-state start.
 
 ### Origin and Host Checks
 
@@ -3274,7 +3327,9 @@ bhgbrain server token                 # Generate a new random bearer token
 
 ## MCP Tools Reference
 
-BHGBrain exposes 16 MCP tools. All tools validate input with Zod schemas and return structured JSON. Errors use a consistent envelope:
+BHGBrain exposes 21 MCP tools (20 when `security.expose_admin_tools` is `false`, the
+default, which withholds `repair` from MCP). All tools validate input with Zod schemas
+and return structured JSON. Errors use a consistent envelope:
 
 ```json
 {
@@ -3292,22 +3347,43 @@ with an HTTP 4xx other than `408`/`429` — retrying the same call cannot succee
 the server log's `tool_error` event for the cause. Other unanticipated failures stay
 `retryable: true`.
 
+> **Breaking changes (1.35.0):**
+> - **Operator actions withheld by default:** `security.expose_admin_tools` defaults
+>   to `false`. `repair` is no longer listed or callable over MCP or REST, and
+>   `backup` no longer accepts `action: "restore"` from MCP or REST callers (use
+>   `bhgbrain repair` and `bhgbrain backup restore <path>`, or set
+>   `security.expose_admin_tools: true`). `backup create` and `backup list` stay callable.
+> - **Read actions moved to read-only tools:** `collections` `list`, `category`
+>   `list`/`get`, `revisions` `list`, `review` `list`, and `relate` `list` were removed
+>   from those write tools and are now `collections_list`, `category_get` (pass `name`
+>   for one category, omit it to list all), `revisions_list`, `review_list`, and
+>   `relate_list`. Calling a removed action returns `INVALID_INPUT` naming the
+>   remaining actions.
+> - **Honest destructive hints:** `remember`, `import`, `review`, and `consolidate`
+>   now declare `destructiveHint: true` (see the rule below). Clients that ask for
+>   confirmation before destructive tools will now ask before `remember` and `import`.
+
 **Titles and annotations:** every tool declares a human-readable `title` and MCP
 behavioral `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, and
 `openWorldHint: false` — every tool operates on the local store, never an open
-external domain). `recall` and `search` are `readOnlyHint: true` and omit
-`destructiveHint`/`idempotentHint` (meaningless per spec once `readOnlyHint` is set).
-`forget`, `collections`, `category`, `backup`, and `revisions` declare
-`destructiveHint: true`. This means a spec-compliant client no longer treats every
-read as being exactly as dangerous as a delete, which is what happens under the MCP
-spec's defaults (`readOnlyHint: false`, `destructiveHint: true`) when a tool omits
-annotations entirely.
+external domain). **Annotation rule:** a tool is `readOnlyHint: true` only if none of
+its actions changes stored data (`recall`, `search`, `collections_list`, `category_get`,
+`revisions_list`, `review_list`, `relate_list`; read-only tools omit `destructiveHint`
+and `idempotentHint`). A write tool is `destructiveHint: true` if any of its actions
+can remove or overwrite stored content with no way to get it back through the server's
+own tools (`remember`, `import`, `forget`, `collections`, `category`, `backup`,
+`bootstrap`, `revisions`, `review`, `consolidate`) — for example, `remember` and
+`import` run the write pipeline, which permanently deletes an invalidated or
+contradicted memory without archiving it, and `review archive` / `consolidate merge`
+keep only a summary/tags stub. Write tools whose changes can be undone or re-applied
+through the server's tools are `destructiveHint: false` (`tag`, `feedback`, `relate`,
+`repair`).
 
-**outputSchema:** `recall`, `search`, and `remember` declare an `outputSchema`
-describing their `structuredContent` shape (mirroring the `SearchResult`/
-`WriteResult` types), so MCP clients can validate results instead of only
-JSON-parsing the text block. The other thirteen tools' result shapes are action-dependent
-and are not yet schema-described.
+**outputSchema:** `recall`, `search`, `remember`, and the five read-only tools
+(`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`)
+declare an `outputSchema` describing their `structuredContent` shape, so MCP clients
+can validate results instead of only JSON-parsing the text block. The remaining write
+tools' result shapes are action-dependent and are not yet schema-described.
 
 ---
 
@@ -3367,10 +3443,11 @@ hit first.
 
 `operation` is one of:
 - `ADD` - new memory created
-- `UPDATE` - existing similar memory was updated (content merged)
+- `UPDATE` - existing similar memory was updated (content merged; for non-T0 memories the prior content is not kept as a revision)
+- `DELETE` - an existing memory that the new content invalidates or contradicts was permanently deleted (not archived) and replaced by the new memory
 - `NOOP` - exact or near-exact duplicate; existing memory returned
 
-For `UPDATE` operations, `merged_with_id` contains the ID of the memory that was updated.
+For `UPDATE` and `DELETE` operations, `merged_with_id` contains the ID of the memory that was updated or replaced. Because a `remember` call can permanently delete an existing memory, `remember` is annotated `destructiveHint: true`.
 
 **Multi-candidate extraction:** when `pipeline.extraction_enabled` is `true` (default
 `false`) and the content is at least `pipeline.extraction_min_chars` long, `remember`
@@ -3575,31 +3652,17 @@ Returns `INVALID_INPUT` if adding tags would exceed the 20-tag limit, or if pinn
 
 ### `collections` - Manage Collections
 
-List, create, or delete collections within a namespace.
+Create or delete collections within a namespace. To list collections, use the read-only
+[`collections_list`](#collections_list---list-collections) tool.
 
 **Input:**
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "create" \| "delete"` | **Yes** | - | Action to perform. |
+| `action` | `"create" \| "delete"` | **Yes** | - | Action to perform. |
 | `namespace` | `string` | No | `"global"` | Namespace context. |
 | `name` | `string` | Required for `create`/`delete` | - | Collection name. Max 100 chars. |
 | `force` | `boolean` | No | `false` | Required to delete a non-empty collection (deletes all memories). |
-
-**`list` output:**
-```json
-{
-  "collections": [
-    { "name": "general", "count": 42 },
-    { "name": "architecture", "count": 10 }
-  ],
-  "truncated": false
-}
-```
-
-`collections` is assembled within `defaults.max_response_chars` the same way `recall`'s
-`results` are; `truncated: true` marks a response that left trailing collections out
-for a namespace with an unusually large number of them.
 
 **`create` output:**
 ```json
@@ -3624,20 +3687,82 @@ for a namespace with an unusually large number of them.
 
 ---
 
+### `collections_list` - List Collections
+
+Read-only (`readOnlyHint: true`). Lists collections in a namespace with their active
+memory counts. Declares an `outputSchema`.
+
+**Input:**
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `namespace` | `string` | No | `"global"` | Namespace scope. |
+
+**Output:**
+```json
+{
+  "collections": [
+    { "name": "general", "count": 42 },
+    { "name": "architecture", "count": 10 }
+  ],
+  "truncated": false
+}
+```
+
+The result is assembled within `defaults.max_response_chars` the same way `recall`'s
+`results` are; `truncated: true` marks a response that left trailing collections out
+for a namespace with an unusually large number of them.
+
+---
+
 ### `category` - Manage Policy Categories
 
-Manage persistent policy categories - always-available context blocks that are prepended to every `memory://inject` payload.
+Set or delete persistent policy categories - always-available context blocks that are
+prepended to every `memory://inject` payload. To read one category or list all of them,
+use the read-only [`category_get`](#category_get---read-policy-categories) tool.
 
 **Input:**
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `action` | `"list" \| "get" \| "set" \| "delete"` | **Yes** | Action to perform. |
-| `name` | `string` | Required for `get`/`set`/`delete` | Category name. Max 100 chars. |
-| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | Required for `set` (defaults to `"custom"`) | Category slot type. |
+| `action` | `"set" \| "delete"` | **Yes** | Action to perform. |
+| `name` | `string` | **Yes** | Category name. Max 100 chars. |
+| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | No (defaults to `"custom"` on `set`) | Category slot type. |
 | `content` | `string` | Required for `set` | Category content. Max 100,000 characters. |
 
-**`list` output:**
+**`set` output:** Returns the full category record (same as `category_get` with `name`). Overwrites existing content in place with no prior-content snapshot.
+
+**`delete` output:**
+```json
+{ "ok": true, "name": "coding-standards" }
+```
+
+---
+
+### `category_get` - Read Policy Categories
+
+Read-only (`readOnlyHint: true`). Reads one category's full content when `name` is
+given, or lists all categories with 200-character previews when `name` is omitted.
+Declares an `outputSchema`.
+
+**Input:**
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `name` | `string` | No | - | Category name to read. Omit to list all categories. |
+
+**Output (with `name`):**
+```json
+{
+  "name": "coding-standards",
+  "slot": "coding-requirements",
+  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
+  "revision": 3,
+  "updated_at": "2026-03-01T10:00:00Z"
+}
+```
+
+**Output (without `name`):**
 ```json
 {
   "categories": [
@@ -3652,35 +3777,20 @@ Manage persistent policy categories - always-available context blocks that are p
 }
 ```
 
-**`get` output:**
-```json
-{
-  "name": "coding-standards",
-  "slot": "coding-requirements",
-  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
-  "revision": 3,
-  "updated_at": "2026-03-01T10:00:00Z"
-}
-```
-
-**`set` output:** Returns the full category record (same as `get`).
-
-**`delete` output:**
-```json
-{ "ok": true, "name": "coding-standards" }
-```
-
 ---
 
 ### `backup` - Backup and Restore
 
-Create, list, or restore memory backups.
+Create, list, or restore memory backups. With the default `security.expose_admin_tools: false`,
+MCP and REST callers can only use `create` and `list`; `restore` is CLI-only
+(`bhgbrain backup restore <path>`) unless `security.expose_admin_tools: true` is set
+(see [Operator Tool Exposure](#operator-tool-exposure)).
 
 **Input:**
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `action` | `"create" \| "list" \| "restore"` | **Yes** | Action to perform. |
+| `action` | `"create" \| "list" \| "restore"` (`"create" \| "list"` when admin tools are off) | **Yes** | Action to perform. |
 | `path` | `string` | Required for `restore` | Absolute path to the `.bhgb` backup file. |
 
 **`create` output:**
@@ -3797,7 +3907,7 @@ Import a structured profile or freeform document as discrete memories in one sho
 **Notes:**
 - `format: "profile"` recognizes `## N.` section headings and maps each to the correct collection, tier, type, importance, and tags.
 - `format: "freeform"` splits by headings and paragraph boundaries with default metadata (collection: `general`, tier: `T2`).
-- Deduplication applies via the existing write pipeline — safe to re-import.
+- Deduplication applies via the existing write pipeline — re-importing identical content is a `NOOP`, but content that invalidates, contradicts, or closely matches an existing memory can `DELETE` or `UPDATE` (overwrite) it, so `import` is annotated `destructiveHint: true` (pass `dry_run: true` to preview first).
 - `dry_run: true` returns memory previews with zero writes.
 - Headings numbered outside the 10 storage-mapped sections (e.g. a document written against an older 12-section template) are not silently dropped — their numbers are reported in `sections_ignored` so you know content was skipped instead of losing it without notice.
 - If [`remember`](#remember---store-a-memory) rejected your content for exceeding `pipeline.long_content_threshold_chars`, use `import` with `format: "freeform"` here instead — it splits the document by heading/paragraph boundaries and embeds each chunk independently, avoiding the single mush-vector problem `remember`'s threshold guards against.
@@ -3808,22 +3918,51 @@ Import a structured profile or freeform document as discrete memories in one sho
 
 ---
 
-### `revisions` - List or Revert Memory Revision History
+### `revisions` - Revert Memory Revision History
 
-List a memory's revision history, or revert its content to a prior revision. Namespace
-visibility is resolved the same way `forget` and `tag` do (the memory is looked up by
-ID first). Only T0 memories accumulate revisions — see
-[T0 Revision History](#t0-revision-history).
+Reverts a memory's content to a prior revision. Namespace visibility is resolved the
+same way `forget` and `tag` do (the memory is looked up by ID first). Only T0 memories
+accumulate revisions — see [T0 Revision History](#t0-revision-history). To read a
+memory's history, use the read-only [`revisions_list`](#revisions_list---list-memory-revisions) tool.
 
 **Input:**
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "revert"` | **Yes** | - | Which operation to perform. |
+| `action` | `"revert"` | **Yes** | - | Operation to perform. |
 | `id` | `string (UUID)` | **Yes** | - | The memory ID. |
-| `revision` | `number` | Required for `revert` | - | The revision number to revert to. |
+| `revision` | `number` | **Yes** | - | The revision number to revert to. |
 
-**Output (`action: "list"`):**
+**Output:**
+
+```json
+{
+  "id": "3f4a1b2c-...",
+  "revision": 1,
+  "content": "the restored content"
+}
+```
+
+**Notes:**
+- Revert restores the target revision's content through the same path `remember`'s UPDATE dedup path uses: new checksum, re-embedded vector, re-upserted into Qdrant. The pre-revert content is preserved as a new, append-only history entry **only while the memory is T0** (`StorageManager.updateMemory` snapshots prior content for T0 only); reverting a non-T0 memory (for example after `bhgbrain tier set` demoted it) overwrites its current content with no snapshot, which is why `revisions` is `destructiveHint: true`.
+- A `REVISE` audit event records the source revision number, distinguishable from the generic REVISE the write pipeline logs on ordinary T0 content changes.
+- Reverting requires the embedding provider — if it is unavailable the revert fails with `EMBEDDING_UNAVAILABLE` and the memory is left completely unchanged (no partial write, no vector desync).
+- Reverting to a revision number that does not exist for the memory returns `NOT_FOUND`.
+
+---
+
+### `revisions_list` - List Memory Revisions
+
+Read-only (`readOnlyHint: true`). Lists a memory's revision history, newest first.
+Declares an `outputSchema`.
+
+**Input:**
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **Yes** | - | The memory ID. |
+
+**Output:**
 
 ```json
 {
@@ -3837,73 +3976,27 @@ ID first). Only T0 memories accumulate revisions — see
 ```
 
 A memory with no content changes returns an empty `revisions` array, not an error.
-`revisions` is assembled within `defaults.max_response_chars` the same way `recall`'s
+The result is assembled within `defaults.max_response_chars` the same way `recall`'s
 `results` are (see [`recall`](#recall---semantic-recall) above): each revision carries
 its full historical `content`, and `revisions_per_memory_max` may be configured
 unbounded, so a memory with a long history can exceed the budget — `truncated: true`
 then marks a response that left trailing (older) revisions out.
 
-**Output (`action: "revert"`):**
-
-```json
-{
-  "id": "3f4a1b2c-...",
-  "revision": 1,
-  "content": "the restored content"
-}
-```
-
-**Notes:**
-- Revert restores the target revision's content through the same path `remember`'s UPDATE dedup path uses: new checksum, re-embedded vector, re-upserted into Qdrant. The pre-revert content is preserved as a new, append-only history entry (history is never rewritten).
-- A `REVISE` audit event records the source revision number, distinguishable from the generic REVISE the write pipeline logs on ordinary T0 content changes.
-- Reverting requires the embedding provider — if it is unavailable the revert fails with `EMBEDDING_UNAVAILABLE` and the memory is left completely unchanged (no partial write, no vector desync).
-- Reverting to a revision number that does not exist for the memory returns `NOT_FOUND`.
-
 ---
 
-### `review` - Review Queue and Archive Recall
+### `review` - Review Queue Disposition and Archive Restore
 
-Lists and dispositions the T1 review queue, and restores archived memories. Closes the
-read side of the tiered lifecycle: `review_due` (stamped on T1 memories, see
-[Tier Lifecycle](#tier-lifecycle---assignment-promotion-sliding-window)) and
-`archived_memories` (see [Decay, Cleanup, and Archiving](#decay-cleanup-and-archiving))
-both have write paths but previously had no MCP-facing read surface. Content revision
-is deliberately not duplicated here — use `remember`'s UPDATE path for that.
+Dispositions T1 review-queue memories (`keep`/`archive`) and restores archived records
+(`restore`). To list memories due for review, use the read-only
+[`review_list`](#review_list---list-review-queue) tool. Content revision is deliberately
+not duplicated here — use `remember`'s UPDATE path for that.
 
 **Input:**
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "keep" \| "archive" \| "restore"` | **Yes** | - | Which operation to perform. |
-| `id` | `string (UUID)` | Required for `keep`/`archive`/`restore` | - | The memory ID. For `restore`, the original memory's ID, looked up in the archive. |
-| `days` | `integer (0-3650)` | No | `0` | (`list` only) Look-ahead window in days beyond "due now". `0` returns only memories already due. |
-| `namespace` | `string` | No | `"global"` | Namespace scope. |
-| `limit` | `integer (1-100)` | No | `20` | (`list` only) Page size. |
-| `cursor` | `string` | No | - | (`list` only) Pagination cursor returned by a prior `list` call. |
-
-**Output (`action: "list"`):**
-
-```json
-{
-  "items": [
-    {
-      "id": "3f4a1b2c-...",
-      "namespace": "global",
-      "collection": "general",
-      "summary": "Deployment runbook for the payments service",
-      "tags": ["deployment", "runbook"],
-      "retention_tier": "T1",
-      "review_due": "2026-03-01T00:00:00.000Z",
-      "expires_at": "2026-03-01T00:00:00.000Z"
-    }
-  ],
-  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
-}
-```
-
-Items are non-archived T1 memories whose `review_due` is at or before "now + `days`",
-returned oldest-due-first. `cursor` is `null` once the last page is reached; pass it
-back as the `cursor` input to fetch the next page.
+| `action` | `"keep" \| "archive" \| "restore"` | **Yes** | - | Which operation to perform. |
+| `id` | `string (UUID)` | **Yes** | - | The memory ID. For `restore`, the original memory's ID, looked up in the archive. |
 
 **Output (`action: "keep"`):**
 
@@ -3928,11 +4021,12 @@ disabled. Records a `REVISE` audit event noting a review confirmation. Returns
 { "id": "3f4a1b2c-...", "archived": true }
 ```
 
-Routes the memory through the same archive transition GC uses: its vector is removed,
-its row is moved to `archived_memories` (summary, tags, tier, and access stats
-retained; content and vector are not), and an `ARCHIVE` audit event is recorded.
-Returns `NOT_FOUND` if the ID has never existed, and `CONFLICT` if it is already
-archived.
+Routes the memory through the same archive transition GC uses: its vector and links
+are removed, its row is deleted from `memories` after `memory_archive` retains only its
+summary, tags, tier, and access stats (full `content` is **not** retained), and an
+`ARCHIVE` audit event is recorded. Returns `NOT_FOUND` if the ID has never existed, and
+`CONFLICT` if it is already archived. Because full content cannot be recovered through
+the server's tools, `review` is annotated `destructiveHint: true`.
 
 **Output (`action: "restore"`):**
 
@@ -3953,6 +4047,46 @@ tag, and freshly embedded so it participates in search. The archive row is retai
 (not deleted), unlike the CLI's `archive restore` command. Records a `RESTORE` audit
 event linking the archive origin. Returns `NOT_FOUND` if no archive record exists for
 the given ID.
+
+---
+
+### `review_list` - List Review Queue
+
+Read-only (`readOnlyHint: true`). Lists non-archived T1 memories due for review in a
+namespace, oldest-due-first. Declares an `outputSchema`.
+
+**Input:**
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `days` | `integer (0-3650)` | No | `0` | Look-ahead window in days beyond "due now". `0` returns only memories already due. |
+| `namespace` | `string` | No | `"global"` | Namespace scope. |
+| `limit` | `integer (1-100)` | No | `20` | Page size. |
+| `cursor` | `string` | No | - | Pagination cursor returned by a prior `review_list` call. |
+
+**Output:**
+
+```json
+{
+  "items": [
+    {
+      "id": "3f4a1b2c-...",
+      "namespace": "global",
+      "collection": "general",
+      "summary": "Deployment runbook for the payments service",
+      "tags": ["deployment", "runbook"],
+      "retention_tier": "T1",
+      "review_due": "2026-03-01T00:00:00.000Z",
+      "expires_at": "2026-03-01T00:00:00.000Z"
+    }
+  ],
+  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
+}
+```
+
+Items are non-archived T1 memories whose `review_due` is at or before "now + `days`",
+returned oldest-due-first. `cursor` is `null` once a page returns fewer than `limit`
+items; pass it back as the `cursor` input to fetch the next page.
 
 ---
 
@@ -4003,20 +4137,20 @@ Connects memories with typed, directed edges — a general, caller-authored rela
 alongside the write pipeline's automatic `merged_from` replacement pointer (which
 `relate` leaves untouched). Five relations are supported: `refines`, `contradicts`,
 `derived_from`, `about_same_entity`, `follows`. Edges are directed (`from_id` → `to_id`)
-but `list` and `recall`'s `follow_links` (see above) walk both directions, so
+but `relate_list` and `recall`'s `follow_links` (see above) walk both directions, so
 conceptually symmetric relations (`contradicts`, `about_same_entity`) behave
-symmetrically in practice.
+symmetrically in practice. Both `add` and `remove` can be undone by the opposite call,
+so `relate` is `destructiveHint: false`. To list edges, use the read-only
+[`relate_list`](#relate_list---list-memory-links) tool.
 
 **Input:**
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `action` | `"add" \| "list" \| "remove"` | **Yes** | - | Which operation to perform. |
-| `from_id` | `string (UUID)` | Required for `add`/`remove` | - | Source memory ID. |
-| `to_id` | `string (UUID)` | Required for `add`/`remove` | - | Target memory ID. Must differ from `from_id`. |
-| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | Required for `add`/`remove` | - | Edge type. |
-| `id` | `string (UUID)` | Required for `list` | - | The memory whose edges to list. |
-| `direction` | `"from" \| "to" \| "both"` | No | `"both"` | (`list` only) Filter edges by direction relative to `id`. |
+| `action` | `"add" \| "remove"` | **Yes** | - | Which operation to perform. |
+| `from_id` | `string (UUID)` | **Yes** | - | Source memory ID. |
+| `to_id` | `string (UUID)` | **Yes** | - | Target memory ID. Must differ from `from_id`. |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | **Yes** | - | Edge type. |
 
 **Output (`action: "add"`):**
 
@@ -4038,7 +4172,35 @@ erroring or creating a duplicate. Returns `NOT_FOUND` if either memory ID does n
 exist, and `INVALID_INPUT` if `from_id === to_id` or the two memories belong to
 different namespaces (cross-collection links within the same namespace are allowed).
 
-**Output (`action: "list"`):**
+**Output (`action: "remove"`):**
+
+```json
+{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
+```
+
+Deletes the named edge (re-creatable with `add`). Returns `NOT_FOUND` if it does not exist.
+
+Deleting a memory (via `forget`, or `review`'s `archive` action) cascade-deletes every
+edge that referenced it, so `memory_links` never carries a dangling reference to a
+missing memory. No new `AuditOperation` is recorded for `relate` — the edge table
+itself, with `created_at`/`created_by` on each row, is the durable record.
+
+---
+
+### `relate_list` - List Memory Links
+
+Read-only (`readOnlyHint: true`). Lists the typed edges connected to a memory.
+Declares an `outputSchema`.
+
+**Input:**
+
+| Parameter | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **Yes** | - | The memory whose edges to list. |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | No | - | Optional edge-type filter. |
+| `direction` | `"from" \| "to" \| "both"` | No | `"both"` | Filter edges by direction relative to `id`. |
+
+**Output:**
 
 ```json
 {
@@ -4062,19 +4224,6 @@ each marked `outgoing` (`id` is `from_id`) or `incoming` (`id` is `to_id`). Uses
 archived-inclusive lookup, so edges on a memory about to be archived remain listable.
 Returns `NOT_FOUND` if `id` does not exist.
 
-**Output (`action: "remove"`):**
-
-```json
-{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
-```
-
-Deletes the named edge. Returns `NOT_FOUND` if it does not exist.
-
-Deleting a memory (via `forget`, or `review`'s `archive` action) cascade-deletes every
-edge that referenced it, so `memory_links` never carries a dangling reference to a
-missing memory. No new `AuditOperation` is recorded for `relate` — the edge table
-itself, with `created_at`/`created_by` on each row, is the durable record.
-
 ---
 
 ### `repair` — Rebuild SQLite from Qdrant, or migrate stale embedding stamps
@@ -4085,6 +4234,11 @@ data loss recovery, or new device onboarding. `mode: "re-embed"` migrates memori
 whose embedding stamp differs from the active `embedding.provider`/`embedding.model`
 — see [Embedding Model Migration](#embedding-model-migration). See also
 [Repair and Recovery](#repair-and-recovery).
+
+> **Operator action:** withheld from MCP and REST callers unless
+> `security.expose_admin_tools: true` is set (default `false`). Run
+> `bhgbrain repair --from-qdrant` or `bhgbrain repair --re-embed` from the command
+> line (see [Operator Tool Exposure](#operator-tool-exposure)).
 
 **Input:**
 
@@ -4140,7 +4294,7 @@ whose embedding stamp differs from the active `embedding.provider`/`embedding.mo
 - Selection is based on the stamp itself, so an interrupted run resumes safely — rows already re-stamped with the active identity simply stop matching on the next call.
 - A per-memory embed/upsert failure is isolated (counted in `failed`, left for a future run) rather than aborting the whole batch.
 - `converged: true` means no stale-stamped rows remain (within the requested `include_legacy` scope); the store's expected identity is updated and the `embedding` health degradation clears immediately, without a restart.
-- Also available from the CLI: `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
+- Available from the CLI regardless of `security.expose_admin_tools`: `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
 
 ---
 
@@ -4233,15 +4387,18 @@ tags, its `importance` becomes the maximum across the target and all sources, an
 `merged_from` field records every merged source id (comma-joined, appended to any prior
 value — a memory can be the target of more than one consolidation over its life). Each
 source is archived through the same transition `review`'s `archive` action uses:
-vector removed, row moved to `archived_memories`, and an `ARCHIVE` audit event recorded
-with `action: "consolidate"` and `merged_into` naming the target. Rejects with
-`INVALID_INPUT` if `target_id` appears in `source_ids` or if a source belongs to a
-different namespace/collection than the target (nothing is archived in that case), and
-`NOT_FOUND` if a source id has never existed. A source that is already archived is
-silently skipped rather than rejected, so retrying a `merge` call that partially
-succeeded is safe. If archiving a source fails partway through, the response's
-`merged`/`failed` arrays distinguish what succeeded from what didn't — the failed
-source is left live, not both archived and undeleted.
+vector and links removed, only summary/tags/tier retained in `memory_archive`, and an
+`ARCHIVE` audit event recorded with `action: "consolidate"` and `merged_into` naming
+the target. The target's prior `tags`/`importance` are not snapshotted either, so
+`consolidate` is annotated `destructiveHint: true` — full source content cannot be
+recovered through the server's tools (`review restore` returns only a summary stub).
+Rejects with `INVALID_INPUT` if `target_id` appears in `source_ids` or if a source
+belongs to a different namespace/collection than the target (nothing is archived in
+that case), and `NOT_FOUND` if a source id has never existed. A source that is already
+archived is silently skipped rather than rejected, so retrying a `merge` call that
+partially succeeded is safe. If archiving a source fails partway through, the
+response's `merged`/`failed` arrays distinguish what succeeded from what didn't — the
+failed source is left live, not both archived and undeleted.
 
 ---
 
@@ -4364,6 +4521,37 @@ To run one shared server on an Azure Linux VM that your devices reach privately 
 ---
 
 ## Upgrading
+
+### 1.34 → 1.35 (Operator Actions & Read-Only Tool Split)
+
+**Breaking changes:**
+
+1. **Operator actions are CLI-only by default (`security.expose_admin_tools: false`).**
+   `repair` is no longer listed or callable over MCP/REST, and `backup` over MCP/REST
+   accepts only `create` and `list` (`restore` is refused with `INVALID_INPUT`).
+   Run `bhgbrain backup restore <path>` and `bhgbrain repair --re-embed` /
+   `bhgbrain repair --from-qdrant` from the shell, or set
+   `{ "security": { "expose_admin_tools": true } }` in `config.json` to restore the
+   previous MCP/REST surface. `backup create` and `backup list` are unchanged, and
+   scheduled/CLI backups are unaffected. See
+   [Operator Tool Exposure](#operator-tool-exposure) (including the rollback note
+   about removing `security.expose_admin_tools` from a newly written `config.json`
+   before downgrading).
+2. **Read actions moved out of five write tools into five read-only tools:**
+   - `collections` `list` → `collections_list`
+   - `category` `list` / `get` → `category_get` (omit `name` to list all)
+   - `revisions` `list` → `revisions_list`
+   - `review` `list` → `review_list`
+   - `relate` `list` → `relate_list`
+
+   Calling a removed action on the write tool now fails input validation with
+   `INVALID_INPUT` naming the remaining actions. `backup`, `bootstrap`, and
+   `consolidate` keep their `list` actions.
+3. **Tool annotations now match the code:** `remember`, `import`, `review`, and
+   `consolidate` declare `destructiveHint: true`. Clients that confirm destructive
+   tool calls will start asking before `remember` and `import`.
+
+---
 
 ### 1.34.14 → 1.34.15 (HTTP Origin and Host Validation)
 

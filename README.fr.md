@@ -647,6 +647,10 @@ Le fichier est créé automatiquement au premier démarrage avec toutes les vale
     "require_loopback_http": true,
     // Autoriser explicitement l'accès HTTP externe non authentifié (journalise un avertissement très visible)
     "allow_unauthenticated_http": false,
+    // Exposer les actions d'opérateur (`repair` et `backup restore`) aux appelants MCP et REST.
+    // false par défaut les réserve à la CLI ; `backup create` et `backup list`
+    // restent disponibles via MCP et REST dans les deux cas.
+    "expose_admin_tools": false,
     // Origines complètes supplémentaires (scheme://host[:port]) acceptées dans l'en-tête Origin
     // en plus des origines loopback sur toutes les routes (voir Vérification d'Origin et de Host).
     "allowed_origins": [],
@@ -1106,6 +1110,12 @@ L'outil `repair` reconstruit le SQLite local d'un appareil à partir de Qdrant. 
 - La récupération après une perte de données SQLite
 - La migration vers une nouvelle machine
 
+> **CLI uniquement par défaut :** `security.expose_admin_tools` vaut `false` par défaut,
+> donc `repair` n'est pas proposé aux appelants MCP ou REST. Exécutez-le depuis la
+> ligne de commande (`bhgbrain repair --from-qdrant` ou `bhgbrain repair --re-embed`),
+> ou définissez `security.expose_admin_tools: true` pour l'activer via MCP et REST
+> (voir [Exposition des outils d'opérateur](#exposition-des-outils-dopérateur)).
+
 ```json
 // Aperçu de ce qui serait récupéré (aucune modification)
 { "dry_run": true }
@@ -1166,7 +1176,8 @@ rend les deux cas bruyants et actionnables.
    bhgbrain repair --re-embed --include-legacy   # inclure aussi les lignes sans aucune estampille
    ```
 
-   Ou via l'outil MCP `repair` avec `mode: "re-embed"` (voir
+   Ou, lorsque `security.expose_admin_tools: true` est défini, via l'outil MCP/REST
+   `repair` avec `mode: "re-embed"` (voir
    [Référence des outils MCP](#référence-des-outils-mcp)). La migration ré-embedde
    les souvenirs non concordants par lots bornés et reprenables — l'estampille
    elle-même sert de marqueur de progression, si bien qu'une exécution interrompue
@@ -2465,6 +2476,16 @@ Renvoie :
 
 ### Restauration depuis une sauvegarde
 
+La restauration est une action d'opérateur. Avec la valeur par défaut
+`security.expose_admin_tools: false`, exécutez-la depuis la ligne de commande :
+
+```bash
+bhgbrain backup restore /home/user/.bhgbrain/backups/2026-03-15T12-00-00-000Z.bhgb
+```
+
+Lorsque `security.expose_admin_tools: true` est défini, les appelants MCP et REST
+peuvent aussi appeler `backup` avec :
+
 ```json
 {
   "action": "restore",
@@ -2886,6 +2907,39 @@ Pour lier à une adresse non-loopback (ex. pour des clients distants sur un rés
 ```
 
 Assurez-vous que `BHGBRAIN_TOKEN` est défini dans cette configuration.
+
+### Exposition des outils d'opérateur
+
+`security.expose_admin_tools` (`false` par défaut) contrôle si les actions d'opérateur
+qui remplacent ou réécrivent les données stockées sont exposées aux appelants MCP
+(HTTP et stdio) et REST :
+
+- **Masquées (`false`, par défaut) :** `repair` est omis de MCP `tools/list` (et son
+  appel via MCP renvoie la même erreur de protocole `-32602` d'outil inconnu que tout
+  outil non reconnu ; via REST il renvoie `INVALID_INPUT`). `backup` n'accepte que
+  `create` et `list` ; `action: "restore"` est refusé avec `INVALID_INPUT` en
+  indiquant le chemin CLI. `backup create` et `backup list` restent appelables pour
+  qu'une session puisse prendre une sauvegarde avant un travail risqué. Notez que
+  chaque `backup create` exécute toujours l'élagage de rétention
+  (`backup.retention.max_count`/`max_age_days`).
+- **Activées (`true`) :** `repair` et toutes les actions `backup` (`create`,
+  `restore`, `list`) sont disponibles pour les appelants MCP et REST.
+
+La CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
+`bhgbrain repair --from-qdrant`) et les appels directs à `BackupService.create()`
+(comme une tâche cron externe exécutant `bhgbrain backup create`) ne sont jamais
+restreints par ce paramètre. Pour activer les outils d'opérateur :
+
+```json
+{ "security": { "expose_admin_tools": true } }
+```
+
+> **Note de retour arrière :** un `config.json` écrit pour la première fois (ou
+> réécrit après un changement d'ID d'appareil) par une version incluant ce paramètre
+> contient `security.expose_admin_tools`. Les anciennes versions valident
+> `config.json` avec un schéma strict et refuseront cette clé inconnue — supprimez
+> `"expose_admin_tools"` de `security` avant de revenir à une ancienne image. Les
+> fichiers `config.json` existants ne sont pas réécrits lors d'un démarrage normal.
 
 ### Vérification d'Origin et de Host
 
@@ -3335,7 +3389,10 @@ bhgbrain server token                 # Générer un nouveau token Bearer aléat
 
 ## Référence des outils MCP
 
-BHGBrain expose 12 outils MCP. Tous les outils valident les entrées avec des schémas Zod et renvoient du JSON structuré. Les erreurs utilisent une enveloppe cohérente :
+BHGBrain expose 21 outils MCP (20 lorsque `security.expose_admin_tools` vaut `false`,
+la valeur par défaut, qui masque `repair` pour MCP). Tous les outils valident les
+entrées avec des schémas Zod et renvoient du JSON structuré. Les erreurs utilisent une
+enveloppe cohérente :
 
 ```json
 {
@@ -3353,24 +3410,46 @@ de façon permanente avec un HTTP 4xx autre que `408`/`429` : relancer le même 
 peut pas réussir ; consultez l'événement `tool_error` du journal du serveur pour la cause.
 Les autres défaillances imprévues restent `retryable: true`.
 
+> **Changements incompatibles (1.35.0) :**
+> - **Actions d'opérateur masquées par défaut :** `security.expose_admin_tools` vaut
+>   `false` par défaut. `repair` n'est plus listé ni appelable via MCP ou REST, et
+>   `backup` n'accepte plus `action: "restore"` des appelants MCP ou REST (utilisez
+>   `bhgbrain repair` et `bhgbrain backup restore <path>`, ou définissez
+>   `security.expose_admin_tools: true`). `backup create` et `backup list` restent appelables.
+> - **Lectures déplacées vers des outils en lecture seule :** `collections` `list`,
+>   `category` `list`/`get`, `revisions` `list`, `review` `list` et `relate` `list`
+>   ont été retirées de ces outils d'écriture et sont désormais `collections_list`,
+>   `category_get` (`name` pour une catégorie, omis pour toutes les lister),
+>   `revisions_list`, `review_list` et `relate_list`. Appeler une action retirée
+>   renvoie `INVALID_INPUT` en nommant les actions restantes.
+> - **Indications de destruction exactes :** `remember`, `import`, `review` et
+>   `consolidate` déclarent désormais `destructiveHint: true` (voir la règle
+>   ci-dessous). Les clients qui demandent confirmation avant les outils destructifs
+>   demanderont désormais confirmation avant `remember` et `import`.
+
 **Titres et annotations :** chaque outil déclare un `title` lisible par l'humain et
 des `annotations` de comportement MCP (`readOnlyHint`, `destructiveHint`,
 `idempotentHint` et `openWorldHint: false` — chaque outil opère sur le stockage
-local, jamais sur un domaine externe ouvert). `recall` et `search` sont
-`readOnlyHint: true` et omettent `destructiveHint`/`idempotentHint` (dénués de sens
-selon la spécification une fois `readOnlyHint` activé). `forget`, `collections`,
-`category`, `backup` et `revisions` déclarent `destructiveHint: true`. Cela signifie
-qu'un client conforme à la spécification ne traite plus chaque lecture comme aussi
-dangereuse qu'une suppression — ce qui se produit sous les valeurs par défaut de la
-spécification MCP (`readOnlyHint: false`, `destructiveHint: true`) lorsqu'un outil
-omet complètement les annotations.
+local, jamais sur un domaine externe ouvert). **Règle d'annotation :** un outil est
+`readOnlyHint: true` uniquement si aucune de ses actions ne modifie les données
+stockées (`recall`, `search`, `collections_list`, `category_get`, `revisions_list`,
+`review_list`, `relate_list` ; les outils en lecture seule omettent `destructiveHint`
+et `idempotentHint`). Un outil d'écriture est `destructiveHint: true` si l'une de ses
+actions peut supprimer ou écraser du contenu stocké sans moyen de le récupérer via les
+propres outils du serveur (`remember`, `import`, `forget`, `collections`, `category`,
+`backup`, `bootstrap`, `revisions`, `review`, `consolidate`) — par exemple, `remember`
+et `import` exécutent le pipeline d'écriture, qui supprime définitivement sans
+archivage un souvenir invalidé ou contredit, et `review archive` / `consolidate merge`
+ne conservent qu'un stub résumé/tags. Les outils d'écriture dont les changements
+peuvent être annulés ou réappliqués via les outils du serveur sont
+`destructiveHint: false` (`tag`, `feedback`, `relate`, `repair`).
 
-**outputSchema :** `recall`, `search` et `remember` déclarent un `outputSchema`
-décrivant la forme de leur `structuredContent` (reflétant les types
-`SearchResult`/`WriteResult`), afin que les clients MCP puissent valider les
-résultats au lieu de simplement analyser le bloc de texte en JSON. Les formes de
-résultat des dix autres outils dépendent de l'action et ne sont pas encore décrites
-par un schéma.
+**outputSchema :** `recall`, `search`, `remember` et les cinq outils en lecture seule
+(`collections_list`, `category_get`, `revisions_list`, `review_list`, `relate_list`)
+déclarent un `outputSchema` décrivant la forme de leur `structuredContent`, afin que
+les clients MCP puissent valider les résultats au lieu de simplement analyser le bloc
+de texte en JSON. Les formes de résultat des autres outils d'écriture dépendent de
+l'action et ne sont pas encore décrites par un schéma.
 
 ---
 
@@ -3422,10 +3501,11 @@ Stocke du contenu dans BHGBrain avec déduplication automatique, normalisation, 
 
 `operation` est l'un des suivants :
 - `ADD` — nouveau souvenir créé
-- `UPDATE` — souvenir similaire existant mis à jour (contenu fusionné)
+- `UPDATE` — souvenir similaire existant mis à jour (contenu fusionné ; pour les souvenirs non T0, le contenu précédent n'est pas conservé comme révision)
+- `DELETE` — un souvenir existant que le nouveau contenu invalide ou contredit a été définitivement supprimé (non archivé) et remplacé par le nouveau
 - `NOOP` — doublon exact ou quasi-exact ; souvenir existant renvoyé
 
-Pour les opérations `UPDATE`, `merged_with_id` contient l'ID du souvenir qui a été mis à jour.
+Pour les opérations `UPDATE` et `DELETE`, `merged_with_id` contient l'ID du souvenir qui a été mis à jour ou remplacé. Parce qu'un appel `remember` peut supprimer définitivement un souvenir existant, `remember` est annoté `destructiveHint: true`.
 
 **Extraction multi-candidats :** quand `pipeline.extraction_enabled` vaut `true`
 (par défaut `false`) et que le contenu fait au moins `pipeline.extraction_min_chars`
@@ -3634,32 +3714,18 @@ Renvoie `INVALID_INPUT` si l'ajout de tags dépasserait la limite de 20 tags, ou
 
 ### `collections` — Gérer les collections
 
-Lister, créer ou supprimer des collections au sein d'un espace de noms.
+Créer ou supprimer des collections au sein d'un espace de noms. Pour lister les
+collections, utilisez l'outil en lecture seule
+[`collections_list`](#collections_list--lister-les-collections).
 
 **Entrée :**
 
 | Paramètre | Type | Obligatoire | Par défaut | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "create" \| "delete"` | **Oui** | — | Action à effectuer. |
+| `action` | `"create" \| "delete"` | **Oui** | — | Action à effectuer. |
 | `namespace` | `string` | Non | `"global"` | Contexte de l'espace de noms. |
 | `name` | `string` | Obligatoire pour `create`/`delete` | — | Nom de la collection. Max 100 caractères. |
 | `force` | `boolean` | Non | `false` | Obligatoire pour supprimer une collection non vide (supprime tous les souvenirs). |
-
-**Sortie `list` :**
-```json
-{
-  "collections": [
-    { "name": "general", "count": 42 },
-    { "name": "architecture", "count": 10 }
-  ],
-  "truncated": false
-}
-```
-
-`collections` est assemblé dans les limites de `defaults.max_response_chars` de la
-même façon que les `results` de `recall` ; `truncated: true` marque une réponse qui a
-dû omettre des collections finales pour un espace de noms en comptant un nombre
-inhabituellement élevé.
 
 **Sortie `create` :**
 ```json
@@ -3684,20 +3750,84 @@ inhabituellement élevé.
 
 ---
 
+### `collections_list` — Lister les collections
+
+Lecture seule (`readOnlyHint: true`). Liste les collections d'un espace de noms avec
+leur nombre de souvenirs actifs. Déclare un `outputSchema`.
+
+**Entrée :**
+
+| Paramètre | Type | Obligatoire | Par défaut | Description |
+|---|---|---|---|---|
+| `namespace` | `string` | Non | `"global"` | Portée de l'espace de noms. |
+
+**Sortie :**
+```json
+{
+  "collections": [
+    { "name": "general", "count": 42 },
+    { "name": "architecture", "count": 10 }
+  ],
+  "truncated": false
+}
+```
+
+Le résultat est assemblé dans les limites de `defaults.max_response_chars` de la
+même façon que les `results` de `recall` ; `truncated: true` marque une réponse qui a
+dû omettre des collections finales pour un espace de noms en comptant un nombre
+inhabituellement élevé.
+
+---
+
 ### `category` — Gérer les catégories de politique
 
-Gérer les catégories de politique persistantes — blocs de contexte toujours disponibles qui sont préfixés dans chaque charge utile `memory://inject`.
+Définir ou supprimer les catégories de politique persistantes — blocs de contexte
+toujours disponibles qui sont préfixés dans chaque charge utile `memory://inject`.
+Pour lire une catégorie ou toutes les lister, utilisez l'outil en lecture seule
+[`category_get`](#category_get--lire-les-catégories-de-politique).
 
 **Entrée :**
 
 | Paramètre | Type | Obligatoire | Description |
 |---|---|---|---|
-| `action` | `"list" \| "get" \| "set" \| "delete"` | **Oui** | Action à effectuer. |
-| `name` | `string` | Obligatoire pour `get`/`set`/`delete` | Nom de la catégorie. Max 100 caractères. |
-| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | Obligatoire pour `set` (par défaut `"custom"`) | Type d'emplacement de catégorie. |
+| `action` | `"set" \| "delete"` | **Oui** | Action à effectuer. |
+| `name` | `string` | **Oui** | Nom de la catégorie. Max 100 caractères. |
+| `slot` | `"company-values" \| "architecture" \| "coding-requirements" \| "custom"` | Non (par défaut `"custom"` pour `set`) | Type d'emplacement de catégorie. |
 | `content` | `string` | Obligatoire pour `set` | Contenu de la catégorie. Max 100 000 caractères. |
 
-**Sortie `list` :**
+**Sortie `set` :** Renvoie l'enregistrement de catégorie complet (identique à `category_get` avec `name`). Écrase le contenu existant sur place sans conserver le contenu précédent.
+
+**Sortie `delete` :**
+```json
+{ "ok": true, "name": "coding-standards" }
+```
+
+---
+
+### `category_get` — Lire les catégories de politique
+
+Lecture seule (`readOnlyHint: true`). Lit le contenu complet d'une catégorie lorsque
+`name` est fourni, ou liste toutes les catégories avec des aperçus de 200 caractères
+lorsque `name` est omis. Déclare un `outputSchema`.
+
+**Entrée :**
+
+| Paramètre | Type | Obligatoire | Par défaut | Description |
+|---|---|---|---|---|
+| `name` | `string` | Non | — | Nom de la catégorie à lire. Omettre pour lister toutes les catégories. |
+
+**Sortie (avec `name`) :**
+```json
+{
+  "name": "coding-standards",
+  "slot": "coding-requirements",
+  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
+  "revision": 3,
+  "updated_at": "2026-03-01T10:00:00Z"
+}
+```
+
+**Sortie (sans `name`) :**
 ```json
 {
   "categories": [
@@ -3712,35 +3842,21 @@ Gérer les catégories de politique persistantes — blocs de contexte toujours 
 }
 ```
 
-**Sortie `get` :**
-```json
-{
-  "name": "coding-standards",
-  "slot": "coding-requirements",
-  "content": "## Coding Standards\n\n- Use TypeScript strict mode\n...",
-  "revision": 3,
-  "updated_at": "2026-03-01T10:00:00Z"
-}
-```
-
-**Sortie `set` :** Renvoie l'enregistrement de catégorie complet (identique à `get`).
-
-**Sortie `delete` :**
-```json
-{ "ok": true, "name": "coding-standards" }
-```
-
 ---
 
 ### `backup` — Sauvegarde et restauration
 
-Créer, lister ou restaurer des sauvegardes de mémoire.
+Créer, lister ou restaurer des sauvegardes de mémoire. Avec la valeur par défaut
+`security.expose_admin_tools: false`, les appelants MCP et REST ne peuvent utiliser
+que `create` et `list` ; `restore` est réservé à la CLI
+(`bhgbrain backup restore <path>`) sauf si `security.expose_admin_tools: true` est
+défini (voir [Exposition des outils d'opérateur](#exposition-des-outils-dopérateur)).
 
 **Entrée :**
 
 | Paramètre | Type | Obligatoire | Description |
 |---|---|---|---|
-| `action` | `"create" \| "list" \| "restore"` | **Oui** | Action à effectuer. |
+| `action` | `"create" \| "list" \| "restore"` (`"create" \| "list"` lorsque les outils d'opérateur sont désactivés) | **Oui** | Action à effectuer. |
 | `path` | `string` | Obligatoire pour `restore` | Chemin absolu vers le fichier de sauvegarde `.bhgb`. |
 
 **Sortie `create` :**
@@ -3857,7 +3973,7 @@ Importe un profil structuré ou un document libre sous forme de souvenirs distin
 **Notes :**
 - `format: "profile"` reconnaît les titres de section `## N.` et associe chacun à la collection, au niveau, au type, à l'importance et aux tags corrects.
 - `format: "freeform"` découpe selon les titres et les limites de paragraphes avec des métadonnées par défaut (collection : `general`, niveau : `T2`).
-- La déduplication s'applique via le pipeline d'écriture existant — réimporter est sûr.
+- La déduplication s'applique via le pipeline d'écriture existant — réimporter un contenu identique produit `NOOP`, mais un contenu qui invalide, contredit ou correspond étroitement à un souvenir existant peut le `DELETE` ou le mettre à jour (`UPDATE`, écrasement) ; `import` est donc annoté `destructiveHint: true` (utilisez `dry_run: true` pour prévisualiser).
 - `dry_run: true` renvoie des aperçus de souvenirs sans aucune écriture.
 - Les titres numérotés en dehors des 10 sections mappées au stockage (par exemple un document rédigé selon un ancien modèle à 12 sections) ne sont pas ignorés silencieusement — leurs numéros sont signalés dans `sections_ignored` afin que vous sachiez qu'un contenu a été sauté plutôt que de le perdre sans avertissement.
 - Si [`remember`](#remember--stocker-un-souvenir) a rejeté votre contenu pour dépassement de `pipeline.long_content_threshold_chars`, utilisez ici `import` avec `format: "freeform"` à la place — il découpe le document selon les limites de titres/paragraphes et embedde chaque fragment indépendamment, évitant le problème du vecteur unique bouillie contre lequel le seuil de `remember` protège.
@@ -3868,19 +3984,47 @@ Importe un profil structuré ou un document libre sous forme de souvenirs distin
 
 ---
 
-### `revisions` — Lister ou restaurer l'historique des révisions d'un souvenir
+### `revisions` — Restaurer une révision d'un souvenir
 
-Liste l'historique des révisions d'un souvenir, ou restaure son contenu à une révision antérieure. La visibilité par espace de noms est résolue comme pour `forget` et `tag` (le souvenir est d'abord recherché par ID). Seuls les souvenirs T0 accumulent des révisions — voir [Historique des révisions T0](#historique-des-révisions-t0).
+Restaure le contenu d'un souvenir à une révision antérieure. La visibilité par espace de noms est résolue comme pour `forget` et `tag` (le souvenir est d'abord recherché par ID). Seuls les souvenirs T0 accumulent des révisions — voir [Historique des révisions T0](#historique-des-révisions-t0). Pour lire l'historique, utilisez l'outil en lecture seule [`revisions_list`](#revisions_list--lister-les-révisions-dun-souvenir).
 
 **Entrée :**
 
 | Paramètre | Type | Requis | Défaut | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "revert"` | **Oui** | - | Opération à effectuer. |
+| `action` | `"revert"` | **Oui** | - | Opération à effectuer. |
 | `id` | `string (UUID)` | **Oui** | - | L'ID du souvenir. |
-| `revision` | `number` | Requis pour `revert` | - | Le numéro de révision à restaurer. |
+| `revision` | `number` | **Oui** | - | Le numéro de révision à restaurer. |
 
-**Sortie (`action: "list"`) :**
+**Sortie :**
+
+```json
+{
+  "id": "3f4a1b2c-...",
+  "revision": 1,
+  "content": "le contenu restauré"
+}
+```
+
+**Notes :**
+- La restauration applique le contenu de la révision cible via le même chemin que le chemin de déduplication UPDATE de `remember` : nouveau checksum, vecteur ré-embeddé, ré-upserté dans Qdrant. Le contenu précédant la restauration est conservé comme une nouvelle entrée d'historique ajoutée **uniquement lorsque le souvenir est T0** (`StorageManager.updateMemory` ne conserve le contenu précédent que pour T0) ; restaurer un souvenir non T0 (par exemple après l'avoir rétrogradé avec `bhgbrain tier set`) écrase son contenu actuel sans instantané — c'est pourquoi `revisions` est `destructiveHint: true`.
+- Un événement d'audit `REVISE` enregistre le numéro de révision source, distinguable du REVISE générique que le pipeline d'écriture enregistre lors des changements de contenu T0 ordinaires.
+- La restauration nécessite le fournisseur d'embedding — s'il est indisponible, elle échoue avec `EMBEDDING_UNAVAILABLE` et le souvenir reste totalement inchangé (pas d'écriture partielle, pas de désynchronisation du vecteur).
+- Restaurer vers un numéro de révision qui n'existe pas pour le souvenir renvoie `NOT_FOUND`.
+
+---
+
+### `revisions_list` — Lister les révisions d'un souvenir
+
+Lecture seule (`readOnlyHint: true`). Liste l'historique des révisions d'un souvenir, de la plus récente à la plus ancienne. Déclare un `outputSchema`.
+
+**Entrée :**
+
+| Paramètre | Type | Requis | Défaut | Description |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **Oui** | - | L'ID du souvenir. |
+
+**Sortie :**
 
 ```json
 {
@@ -3894,67 +4038,25 @@ Liste l'historique des révisions d'un souvenir, ou restaure son contenu à une 
 ```
 
 Un souvenir sans changement de contenu renvoie un tableau `revisions` vide, pas une erreur.
-`revisions` est assemblé dans les limites de `defaults.max_response_chars` de la même
+Le résultat est assemblé dans les limites de `defaults.max_response_chars` de la même
 façon que les `results` de `recall` (voir ci-dessus) : chaque révision porte son
 `content` historique complet, et `revisions_per_memory_max` peut être configuré sans
 limite, de sorte qu'un souvenir à l'historique long peut dépasser le budget —
 `truncated: true` marque alors une réponse dont les révisions finales (les plus
 anciennes) ont été omises.
 
-**Sortie (`action: "revert"`) :**
-
-```json
-{
-  "id": "3f4a1b2c-...",
-  "revision": 1,
-  "content": "le contenu restauré"
-}
-```
-
-**Notes :**
-- La restauration applique le contenu de la révision cible via le même chemin que le chemin de déduplication UPDATE de `remember` : nouveau checksum, vecteur ré-embeddé, ré-upserté dans Qdrant. Le contenu précédant la restauration est conservé comme une nouvelle entrée d'historique ajoutée (l'historique n'est jamais réécrit).
-- Un événement d'audit `REVISE` enregistre le numéro de révision source, distinguable du REVISE générique que le pipeline d'écriture enregistre lors des changements de contenu T0 ordinaires.
-- La restauration nécessite le fournisseur d'embedding — s'il est indisponible, elle échoue avec `EMBEDDING_UNAVAILABLE` et le souvenir reste totalement inchangé (pas d'écriture partielle, pas de désynchronisation du vecteur).
-- Restaurer vers un numéro de révision qui n'existe pas pour le souvenir renvoie `NOT_FOUND`.
-
 ---
 
-### `review` — File d'attente de révision et récupération d'archive
+### `review` — Traiter la file de révision et restaurer une archive
 
-Liste et dispositionne la file d'attente de révision T1, et restaure les souvenirs archivés. Ferme le côté lecture du cycle de vie par niveaux : `review_due` (estampillé sur les souvenirs T1, voir [Cycle de vie des niveaux](#cycle-de-vie-des-niveaux--attribution-promotion-fenêtre-glissante)) et `archived_memories` (voir [Déclin, nettoyage et archivage](#déclin-nettoyage-et-archivage)) avaient tous deux un chemin d'écriture mais aucune surface de lecture côté MCP jusqu'ici. La révision de contenu n'est délibérément pas dupliquée ici — utilisez le chemin UPDATE de `remember` pour cela.
+Traite les souvenirs de la file de révision T1 (`keep`/`archive`) et restaure les enregistrements archivés (`restore`). Pour lister les souvenirs à réviser, utilisez l'outil en lecture seule [`review_list`](#review_list--lister-la-file-de-révision). La révision de contenu n'est délibérément pas dupliquée ici — utilisez le chemin UPDATE de `remember` pour cela.
 
 **Entrée :**
 
 | Paramètre | Type | Requis | Défaut | Description |
 |---|---|---|---|---|
-| `action` | `"list" \| "keep" \| "archive" \| "restore"` | **Oui** | - | Opération à effectuer. |
-| `id` | `string (UUID)` | Requis pour `keep`/`archive`/`restore` | - | L'ID du souvenir. Pour `restore`, l'ID du souvenir original, recherché dans l'archive. |
-| `days` | `integer (0–3650)` | Non | `0` | (`list` uniquement) Fenêtre d'anticipation en jours au-delà de « dû maintenant ». `0` renvoie uniquement les souvenirs déjà dus. |
-| `namespace` | `string` | Non | `"global"` | Portée de l'espace de noms. |
-| `limit` | `integer (1–100)` | Non | `20` | (`list` uniquement) Taille de page. |
-| `cursor` | `string` | Non | - | (`list` uniquement) Curseur de pagination renvoyé par un précédent appel `list`. |
-
-**Sortie (`action: "list"`) :**
-
-```json
-{
-  "items": [
-    {
-      "id": "3f4a1b2c-...",
-      "namespace": "global",
-      "collection": "general",
-      "summary": "Runbook de déploiement pour le service de paiement",
-      "tags": ["deployment", "runbook"],
-      "retention_tier": "T1",
-      "review_due": "2026-03-01T00:00:00.000Z",
-      "expires_at": "2026-03-01T00:00:00.000Z"
-    }
-  ],
-  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
-}
-```
-
-Les éléments sont des souvenirs T1 non archivés dont `review_due` est à ou avant « maintenant + `days` », renvoyés du plus ancien dû au plus récent. `cursor` vaut `null` une fois la dernière page atteinte ; renvoyez-le en entrée `cursor` pour récupérer la page suivante.
+| `action` | `"keep" \| "archive" \| "restore"` | **Oui** | - | Opération à effectuer. |
+| `id` | `string (UUID)` | **Oui** | - | L'ID du souvenir. Pour `restore`, l'ID du souvenir original, recherché dans l'archive. |
 
 **Sortie (`action: "keep"`) :**
 
@@ -3974,7 +4076,7 @@ Confirme que le souvenir reste exact : prolonge à la fois `review_due` et `expi
 { "id": "3f4a1b2c-...", "archived": true }
 ```
 
-Fait transiter le souvenir par la même transition d'archivage que le GC : son vecteur est supprimé, sa ligne est déplacée vers `archived_memories` (résumé, tags, niveau et statistiques d'accès sont conservés ; le contenu et le vecteur non), et un événement d'audit `ARCHIVE` est enregistré. Renvoie `NOT_FOUND` si l'ID n'a jamais existé, et `CONFLICT` s'il est déjà archivé.
+Fait transiter le souvenir par la même transition d'archivage que le GC : son vecteur et ses liens sont supprimés, sa ligne est supprimée de `memories` après que `memory_archive` n'a conservé que son résumé, ses tags, son niveau et ses statistiques d'accès (le `content` complet n'est **pas** conservé), et un événement d'audit `ARCHIVE` est enregistré. Renvoie `NOT_FOUND` si l'ID n'a jamais existé, et `CONFLICT` s'il est déjà archivé. Le contenu complet étant irrécupérable via les outils du serveur, `review` est annoté `destructiveHint: true`.
 
 **Sortie (`action: "restore"`) :**
 
@@ -3988,6 +4090,43 @@ Fait transiter le souvenir par la même transition d'archivage que le GC : son v
 ```
 
 Recrée un souvenir actif à partir du résumé et des tags conservés dans l'enregistrement d'archive, au niveau d'origine — un **stub porteur de provenance**, pas une résurrection : le contenu et le vecteur d'origine n'ont jamais été conservés, donc le contenu du souvenir restauré est son résumé archivé, étiqueté avec ses tags d'origine plus un tag marqueur `restored-from-archive`, et fraîchement ré-embeddé pour qu'il participe à la recherche. La ligne d'archive est conservée (non supprimée), contrairement à la commande CLI `archive restore`. Enregistre un événement d'audit `RESTORE` reliant l'origine de l'archive. Renvoie `NOT_FOUND` s'il n'existe aucun enregistrement d'archive pour l'ID donné.
+
+---
+
+### `review_list` — Lister la file de révision
+
+Lecture seule (`readOnlyHint: true`). Liste les souvenirs T1 non archivés à réviser dans un espace de noms, du plus ancien dû au plus récent. Déclare un `outputSchema`.
+
+**Entrée :**
+
+| Paramètre | Type | Requis | Défaut | Description |
+|---|---|---|---|---|
+| `days` | `integer (0–3650)` | Non | `0` | Fenêtre d'anticipation en jours au-delà de « dû maintenant ». `0` renvoie uniquement les souvenirs déjà dus. |
+| `namespace` | `string` | Non | `"global"` | Portée de l'espace de noms. |
+| `limit` | `integer (1–100)` | Non | `20` | Taille de page. |
+| `cursor` | `string` | Non | — | Curseur de pagination renvoyé par un précédent appel `review_list`. |
+
+**Sortie :**
+
+```json
+{
+  "items": [
+    {
+      "id": "3f4a1b2c-...",
+      "namespace": "global",
+      "collection": "general",
+      "summary": "Runbook de déploiement pour le service de paiement",
+      "tags": ["deployment", "runbook"],
+      "retention_tier": "T1",
+      "review_due": "2026-03-01T00:00:00.000Z",
+      "expires_at": "2026-03-01T00:00:00.000Z"
+    }
+  ],
+  "cursor": "2026-03-01T00:00:00.000Z|3f4a1b2c-..."
+}
+```
+
+Les éléments sont des souvenirs T1 non archivés dont `review_due` est à ou avant « maintenant + `days` », renvoyés du plus ancien dû au plus récent. `cursor` vaut `null` dès qu'une page renvoie moins de `limit` éléments ; renvoyez-le en entrée `cursor` pour récupérer la page suivante.
 
 ---
 
@@ -4042,21 +4181,21 @@ Connecte des souvenirs par des arêtes typées et dirigées — une relation gé
 autorisée par l'appelant, à côté du pointeur automatique de remplacement `merged_from`
 du pipeline d'écriture (que `relate` laisse intact). Cinq relations sont prises en
 charge : `refines`, `contradicts`, `derived_from`, `about_same_entity`, `follows`. Les
-arêtes sont dirigées (`from_id` → `to_id`), mais `list` et le `follow_links` de
+arêtes sont dirigées (`from_id` → `to_id`), mais `relate_list` et le `follow_links` de
 `recall` (voir ci-dessus) parcourent les deux directions, si bien que les relations
 conceptuellement symétriques (`contradicts`, `about_same_entity`) se comportent de
-façon symétrique en pratique.
+façon symétrique en pratique. `add` comme `remove` peuvent être annulés par l'appel
+inverse, donc `relate` est `destructiveHint: false`. Pour lister les arêtes, utilisez
+l'outil en lecture seule [`relate_list`](#relate_list--lister-les-liens-dun-souvenir).
 
 **Entrée :**
 
 | Paramètre | Type | Obligatoire | Par défaut | Description |
 |---|---|---|---|---|
-| `action` | `"add" \| "list" \| "remove"` | **Oui** | — | L'opération à effectuer. |
-| `from_id` | `string (UUID)` | Requis pour `add`/`remove` | — | ID du souvenir source. |
-| `to_id` | `string (UUID)` | Requis pour `add`/`remove` | — | ID du souvenir cible. Doit différer de `from_id`. |
-| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | Requis pour `add`/`remove` | — | Type d'arête. |
-| `id` | `string (UUID)` | Requis pour `list` | — | Le souvenir dont les arêtes sont listées. |
-| `direction` | `"from" \| "to" \| "both"` | Non | `"both"` | (`list` uniquement) Filtre les arêtes par direction relative à `id`. |
+| `action` | `"add" \| "remove"` | **Oui** | — | L'opération à effectuer. |
+| `from_id` | `string (UUID)` | **Oui** | — | ID du souvenir source. |
+| `to_id` | `string (UUID)` | **Oui** | — | ID du souvenir cible. Doit différer de `from_id`. |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | **Oui** | — | Type d'arête. |
 
 **Sortie (`action: "add"`) :**
 
@@ -4079,7 +4218,35 @@ souvenirs n'existe pas, et `INVALID_INPUT` si `from_id === to_id` ou si les deux
 souvenirs appartiennent à des espaces de noms différents (les liens entre collections
 au sein d'un même espace de noms sont autorisés).
 
-**Sortie (`action: "list"`) :**
+**Sortie (`action: "remove"`) :**
+
+```json
+{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
+```
+
+Supprime l'arête nommée (recréable avec `add`). Renvoie `NOT_FOUND` si elle n'existe pas.
+
+Supprimer un souvenir (via `forget`, ou l'action `archive` de `review`) supprime en
+cascade chaque arête qui le référençait, si bien que `memory_links` ne contient jamais
+de référence pendante vers un souvenir manquant. Aucune nouvelle `AuditOperation` n'est
+enregistrée pour `relate` — la table des arêtes elle-même, avec `created_at`/
+`created_by` sur chaque ligne, constitue l'enregistrement durable.
+
+---
+
+### `relate_list` — Lister les liens d'un souvenir
+
+Lecture seule (`readOnlyHint: true`). Liste les arêtes typées connectées à un souvenir. Déclare un `outputSchema`.
+
+**Entrée :**
+
+| Paramètre | Type | Obligatoire | Par défaut | Description |
+|---|---|---|---|---|
+| `id` | `string (UUID)` | **Oui** | — | Le souvenir dont les arêtes sont listées. |
+| `relation` | `"refines" \| "contradicts" \| "derived_from" \| "about_same_entity" \| "follows"` | Non | — | Filtre optionnel par type d'arête. |
+| `direction` | `"from" \| "to" \| "both"` | Non | `"both"` | Filtre les arêtes par direction relative à `id`. |
+
+**Sortie :**
 
 ```json
 {
@@ -4104,20 +4271,6 @@ les restreint, chacune marquée `outgoing` (`id` est `from_id`) ou `incoming` (`
 souvenir sur le point d'être archivé restent listables. Renvoie `NOT_FOUND` si `id`
 n'existe pas.
 
-**Sortie (`action: "remove"`) :**
-
-```json
-{ "removed": true, "from_id": "3f4a1b2c-...", "to_id": "9c2e5f10-...", "relation": "refines" }
-```
-
-Supprime l'arête nommée. Renvoie `NOT_FOUND` si elle n'existe pas.
-
-Supprimer un souvenir (via `forget`, ou l'action `archive` de `review`) supprime en
-cascade chaque arête qui le référençait, si bien que `memory_links` ne contient jamais
-de référence pendante vers un souvenir manquant. Aucune nouvelle `AuditOperation` n'est
-enregistrée pour `relate` — la table des arêtes elle-même, avec `created_at`/
-`created_by` sur chaque ligne, constitue l'enregistrement durable.
-
 ---
 
 ### `repair` — Reconstruire SQLite depuis Qdrant, ou migrer les estampilles d'embedding obsolètes
@@ -4129,6 +4282,11 @@ l'intégration d'un nouvel appareil. `mode: "re-embed"` migre les souvenirs dont
 l'estampille d'embedding diffère du `embedding.provider`/`embedding.model` actif —
 voir [Migration du modèle d'embedding](#migration-du-modèle-dembedding). Voir aussi
 [Réparation et récupération](#réparation-et-récupération).
+
+> **Action d'opérateur :** masquée pour les appelants MCP et REST sauf si
+> `security.expose_admin_tools: true` est défini (`false` par défaut). Exécutez
+> `bhgbrain repair --from-qdrant` ou `bhgbrain repair --re-embed` depuis la ligne de
+> commande (voir [Exposition des outils d'opérateur](#exposition-des-outils-dopérateur)).
 
 **Entrée :**
 
@@ -4184,7 +4342,7 @@ voir [Migration du modèle d'embedding](#migration-du-modèle-dembedding). Voir 
 - La sélection repose sur l'estampille elle-même, si bien qu'une exécution interrompue reprend en toute sécurité — les lignes déjà ré-estampillées avec l'identité active cessent simplement de correspondre à l'appel suivant.
 - Un échec embed/upsert par souvenir est isolé (compté dans `failed`, laissé pour une exécution future) plutôt que d'interrompre tout le lot.
 - `converged: true` signifie qu'il ne reste plus de lignes à l'estampille obsolète (dans le périmètre `include_legacy` demandé) ; l'identité attendue du store est mise à jour et la dégradation de santé `embedding` se résorbe immédiatement, sans redémarrage.
-- Également disponible depuis la CLI : `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
+- Disponible depuis la CLI quelle que soit la valeur de `security.expose_admin_tools` : `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
 
 ---
 
@@ -4253,7 +4411,7 @@ voisins) lors du prochain appel à `list` avec ce curseur.
 { "target_id": "3f4a1b2c-...", "merged": ["9c2e5f10-..."], "failed": [] }
 ```
 
-En cas de succès, les `tags` de la cible deviennent l'union de ses propres tags et de ceux de toutes les sources, son `importance` devient le maximum entre la cible et toutes les sources, et son champ `merged_from` enregistre chaque id source fusionné (séparés par des virgules, ajoutés à toute valeur précédente — un souvenir peut être la cible de plusieurs consolidations au cours de sa vie). Chaque source est archivée via la même transition que l'action `archive` de `review` : le vecteur est supprimé, la ligne déplacée vers `archived_memories`, et un événement d'audit `ARCHIVE` est enregistré avec `action: "consolidate"` et `merged_into` désignant la cible. La requête est rejetée avec `INVALID_INPUT` si `target_id` figure dans `source_ids` ou si une source appartient à un namespace/une collection différent de celui de la cible (rien n'est alors archivé), et avec `NOT_FOUND` si un id source n'a jamais existé. Une source déjà archivée est silencieusement ignorée plutôt que rejetée, de sorte qu'une nouvelle tentative de `merge` après un succès partiel est sûre. Si l'archivage d'une source échoue en cours de route, les tableaux `merged`/`failed` de la réponse distinguent ce qui a réussi de ce qui a échoué — la source en échec reste active, ni archivée ni supprimée.
+En cas de succès, les `tags` de la cible deviennent l'union de ses propres tags et de ceux de toutes les sources, son `importance` devient le maximum entre la cible et toutes les sources, et son champ `merged_from` enregistre chaque id source fusionné (séparés par des virgules, ajoutés à toute valeur précédente — un souvenir peut être la cible de plusieurs consolidations au cours de sa vie). Chaque source est archivée via la même transition que l'action `archive` de `review` : le vecteur et les liens sont supprimés, seuls le résumé, les tags et le niveau sont conservés dans `memory_archive`, et un événement d'audit `ARCHIVE` est enregistré avec `action: "consolidate"` et `merged_into` désignant la cible. Les `tags`/`importance` précédents de la cible ne sont pas non plus instantanés, donc `consolidate` est annoté `destructiveHint: true` — le contenu complet des sources ne peut pas être récupéré via les outils du serveur (`review restore` renvoie uniquement un stub de résumé). La requête est rejetée avec `INVALID_INPUT` si `target_id` figure dans `source_ids` ou si une source appartient à un namespace/une collection différent de celui de la cible (rien n'est alors archivé), et avec `NOT_FOUND` si un id source n'a jamais existé. Une source déjà archivée est silencieusement ignorée plutôt que rejetée, de sorte qu'une nouvelle tentative de `merge` après un succès partiel est sûre. Si l'archivage d'une source échoue en cours de route, les tableaux `merged`/`failed` de la réponse distinguent ce qui a réussi de ce qui a échoué — la source en échec reste active, ni archivée ni supprimée.
 
 ---
 
@@ -4378,6 +4536,38 @@ Pour exécuter un serveur partagé unique sur une VM Linux Azure que vos apparei
 ---
 
 ## Mise à jour
+
+### 1.34 → 1.35 (Actions d'opérateur et séparation des outils en lecture seule)
+
+**Changements incompatibles :**
+
+1. **Actions d'opérateur réservées à la CLI par défaut (`security.expose_admin_tools: false`).**
+   `repair` n'est plus listé ni appelable via MCP/REST, et `backup` via MCP/REST
+   n'accepte plus que `create` et `list` (`restore` est refusé avec `INVALID_INPUT`).
+   Exécutez `bhgbrain backup restore <path>` et `bhgbrain repair --re-embed` /
+   `bhgbrain repair --from-qdrant` depuis le shell, ou définissez
+   `{ "security": { "expose_admin_tools": true } }` dans `config.json` pour rétablir
+   la surface MCP/REST précédente. `backup create` et `backup list` sont inchangés,
+   et les sauvegardes planifiées/CLI ne sont pas affectées. Voir
+   [Exposition des outils d'opérateur](#exposition-des-outils-dopérateur) (y compris
+   la note de retour arrière sur la suppression de `security.expose_admin_tools`
+   d'un `config.json` nouvellement écrit avant un downgrade).
+2. **Lectures déplacées de cinq outils d'écriture vers cinq outils en lecture seule :**
+   - `collections` `list` → `collections_list`
+   - `category` `list` / `get` → `category_get` (omettre `name` pour tout lister)
+   - `revisions` `list` → `revisions_list`
+   - `review` `list` → `review_list`
+   - `relate` `list` → `relate_list`
+
+   Appeler une action retirée sur l'outil d'écriture échoue désormais à la validation
+   avec `INVALID_INPUT` en nommant les actions restantes. `backup`, `bootstrap` et
+   `consolidate` conservent leur action `list`.
+3. **Les annotations correspondent désormais au code :** `remember`, `import`,
+   `review` et `consolidate` déclarent `destructiveHint: true`. Les clients qui
+   confirment les appels d'outils destructifs demanderont confirmation avant
+   `remember` et `import`.
+
+---
 
 ### 1.34.14 → 1.34.15 (Validation HTTP d'Origin et de Host)
 

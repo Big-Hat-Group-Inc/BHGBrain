@@ -28,7 +28,7 @@ import {
 import type { ResourceHandler } from '../resources/index.js';
 import { MCP_RESOURCE_DEFINITIONS, MCP_RESOURCE_TEMPLATES } from '../resources/index.js';
 import { handleTool, type ToolContext } from '../tools/index.js';
-import { MCP_TOOL_DEFINITIONS, MCP_TOOL_NAMES } from '../tools/schemas.js';
+import { getToolsForConfig } from '../tools/schemas.js';
 import { MCP_PROMPT_DEFINITIONS, handleGetPrompt } from '../prompts/index.js';
 import { buildToolCallResponse, isErrorEnvelope } from './mcp-response.js';
 import type { WriteResult, ErrorCode as DomainErrorCode } from '../domain/types.js';
@@ -141,16 +141,20 @@ export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, opt
     },
   );
 
+  const exposedTools = getToolsForConfig(ctx.config);
+  const exposedToolNames = new Set(exposedTools.map(t => t.name));
+
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: MCP_TOOL_DEFINITIONS,
+    tools: exposedTools,
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: toolArgs } = request.params;
-    // Unknown tool names are a protocol error (JSON-RPC -32602 InvalidParams),
-    // not a tool-execution failure — thrown before `handleTool` so it never
-    // reaches `dispatch`'s REST-oriented `isError` envelope path (task 3.1).
-    if (!MCP_TOOL_NAMES.has(name)) {
+    // Unknown or withheld tool names are a protocol error (JSON-RPC -32602
+    // InvalidParams), not a tool-execution failure — thrown before
+    // `handleTool` so it never reaches `dispatch`'s REST-oriented `isError`
+    // envelope path (task 3.1).
+    if (!exposedToolNames.has(name)) {
       throw new McpError(ErrorCode.InvalidParams, `Unknown tool: ${name}`);
     }
     // strengthen-operational-observability task 1.5: a per-call id on top of
@@ -162,7 +166,7 @@ export function buildMcpServer(ctx: ToolContext, resources: ResourceHandler, opt
     // `undefined` — `handleTool` itself falls back to `ctx.logger` in that
     // case, exactly as it did before this call ever passed a logger through.
     const callLogger = baseLogger?.child({ call_id: randomUUID() });
-    const result = await handleTool(ctx, name, toolArgs, clientId, callLogger);
+    const result = await handleTool(ctx, name, toolArgs, clientId, callLogger, { caller: 'mcp' });
     return buildToolCallResponse(normalizeRememberResult(name, result));
   });
 
