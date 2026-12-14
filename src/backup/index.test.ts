@@ -985,4 +985,34 @@ describe('BackupService backup file retention', () => {
 
     rmSync(tempDir, { recursive: true, force: true });
   });
+
+  it('creates a backup directly (the scheduled/CLI path) with security.expose_admin_tools off', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-sched-'));
+    mkdirSync(join(tempDir, 'backups'));
+    const exportPath = join(tempDir, '.brain-export-sched.sqlite');
+    const storage = {
+      sqlite: {
+        exportDataToFile: vi.fn(() => {
+          writeFileSync(exportPath, Buffer.from('sqlite-image'));
+          return { path: exportPath, sizeBytes: 12 };
+        }),
+        countMemories: vi.fn(() => 1),
+        insertBackupMeta: vi.fn(),
+        flushIfDirty: vi.fn(),
+        listBackups: vi.fn(() => []),
+      },
+    } as unknown as StorageManager;
+    const config = {
+      ...createConfig(tempDir),
+      security: { expose_admin_tools: false },
+    } as unknown as BrainConfig;
+
+    const result = await new BackupService(config, storage).create();
+
+    expect(result.path).toBeDefined();
+    expect(existsSync(result.path)).toBe(true);
+    expect(storage.sqlite.insertBackupMeta).toHaveBeenCalledTimes(1);
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
 });

@@ -13,9 +13,13 @@ embedding providers and how config/env resolve), testing, and common gotchas.
 ## MCP surface (canonical lists)
 
 **Tools** — schemas live in `src/tools/schemas.ts` (plus `bootstrap.ts` / `import.ts`),
-handlers in `src/tools/index.ts`. Registered: `remember`, `recall`, `forget`, `search`,
-`tag`, `collections`, `category`, `backup`, `bootstrap`, `import`, `repair`, `revisions`,
-`review`, `feedback`, `relate`, `consolidate`.
+handlers in `src/tools/index.ts`. Registered (21): `remember`, `recall`, `forget`,
+`search`, `tag`, `collections`, `collections_list`, `category`, `category_get`,
+`backup`, `bootstrap`, `import`, `revisions`, `revisions_list`, `review`, `review_list`,
+`feedback`, `relate`, `relate_list`, `repair`, `consolidate`. When
+`security.expose_admin_tools` is `false` (the default), `getToolsForConfig` omits
+`repair` from MCP `tools/list` and narrows `backup` to `create`/`list` (`restore` and
+`repair` stay CLI-only).
 
 **Resources** — `src/resources/index.ts`. Static: `memory://list`, `memory://inject`,
 `category://list`, `collection://list`, `health://status`. Templates: `memory://{id}`,

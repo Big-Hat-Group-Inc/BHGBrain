@@ -241,6 +241,8 @@ describe('CLI', () => {
     await runProgram(['backup', 'list'], context);
     await runProgram(['backup', 'restore', 'backup.zip'], context);
 
+    expect(handleTool).toHaveBeenCalledWith(context, 'category_get', {}, 'unknown', undefined, { caller: 'cli' });
+    expect(handleTool).toHaveBeenCalledWith(context, 'category_get', { name: 'policy' }, 'unknown', undefined, { caller: 'cli' });
     expect(logSpy).toHaveBeenCalledWith('[12345678] (semantic) Remember this');
     expect(logSpy).toHaveBeenCalledWith('[12345678] score: 0.900  Search result');
     expect(errorSpy).toHaveBeenCalledWith('Memory missing not found.');
@@ -384,6 +386,26 @@ describe('CLI', () => {
     await runProgram(['repair', '--from-qdrant', '--all-devices'], context);
 
     expect(bootstrapMock).toHaveBeenCalledWith(undefined, { deviceId: 'device-a', allDevices: true });
+  });
+
+  it('passes caller: cli on backup restore and repair --re-embed with expose_admin_tools off', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { handleTool } = await import('../tools/index.js');
+    const context = createMockContext();
+    (context.config as unknown as { security: { expose_admin_tools: boolean } }).security = { expose_admin_tools: false };
+
+    await runProgram(['backup', 'restore', 'backup.bhgb'], context);
+    await runProgram(['repair', '--re-embed'], context);
+
+    expect(handleTool).toHaveBeenCalledWith(
+      context, 'backup', { action: 'restore', path: 'backup.bhgb' }, 'unknown', undefined, { caller: 'cli' },
+    );
+    expect(handleTool).toHaveBeenCalledWith(
+      context, 'repair', {
+        mode: 're-embed', include_legacy: false, batch_size: 50, dry_run: false,
+      }, 'unknown', undefined, { caller: 'cli' },
+    );
+    expect(process.exitCode).toBeUndefined();
   });
 
   it('repair without flags shows error', async () => {
