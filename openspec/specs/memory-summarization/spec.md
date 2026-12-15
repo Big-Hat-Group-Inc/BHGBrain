@@ -24,6 +24,37 @@ an extractive summarizer that considers the entire content, not only its first l
 selecting the sentence most representative of the content's term-frequency
 distribution and truncating it to the configured maximum length.
 
+#### Scenario: Multi-sentence content with a low-signal first line
+
+- **WHEN** a memory is written with multi-sentence content whose first line/sentence
+  carries little information (e.g. a heading) and a later sentence carries the
+  substance
+- **THEN** the persisted `summary` SHALL be derived from the higher-signal sentence,
+  not unconditionally the first line
+
+#### Scenario: Single-sentence or single-line content
+
+- **WHEN** content consists of a single sentence or single line
+- **THEN** the persisted `summary` SHALL equal that sentence truncated to the
+  configured maximum length, identical to the prior first-line-truncation behavior
+
+#### Scenario: Summary length invariant
+
+- **WHEN** any summarization tier (extractive, LLM, or literal truncation) produces
+  a summary
+- **THEN** the persisted `summary` SHALL NOT exceed the configured maximum length
+  (120 characters by default)
+
+#### Scenario: Existing summaries are not rewritten
+
+- **WHEN** this change is deployed to an installation holding memories whose summaries
+  were produced by the prior segmentation
+- **THEN** those stored summaries SHALL remain as they are until the memory is next
+  written or reverted
+- **AND** no migration or backfill SHALL be performed as part of this change
+
+### Requirement: Extractive segmentation SHALL NOT split on punctuation inside a token
+
 The extractive tier's sentence segmentation SHALL treat `.`, `!`, and `?` as a
 sentence boundary only when the punctuation run is followed by whitespace or the end
 of the content, and SHALL always treat a newline as a boundary. Punctuation occurring
@@ -46,38 +77,9 @@ filenames — SHALL NOT be treated as a sentence boundary.
 - **THEN** the sentence containing that token SHALL be scored and returned whole
 - **AND** the token SHALL NOT be severed at its internal dots
 
-#### Scenario: Multi-sentence content with a low-signal first line
-
-- **WHEN** a memory is written with multi-sentence content whose first line/sentence
-  carries little information (e.g. a heading) and a later sentence carries the
-  substance
-- **THEN** the persisted `summary` SHALL be derived from the higher-signal sentence,
-  not unconditionally the first line
-
 #### Scenario: Well-formed prose is unaffected
 
 - **WHEN** content contains sentence-terminating punctuation that is followed by
   whitespace or the end of the content, and contains no intra-token punctuation
 - **THEN** the persisted `summary` SHALL be identical to the value produced before this
   change, for the same content and configuration
-
-#### Scenario: Single-sentence or single-line content
-
-- **WHEN** content consists of a single sentence or single line
-- **THEN** the persisted `summary` SHALL equal that sentence truncated to the
-  configured maximum length, identical to the prior first-line-truncation behavior
-
-#### Scenario: Summary length invariant
-
-- **WHEN** any summarization tier (extractive, LLM, or literal truncation) produces
-  a summary
-- **THEN** the persisted `summary` SHALL NOT exceed the configured maximum length
-  (120 characters by default)
-
-#### Scenario: Existing summaries are not rewritten
-
-- **WHEN** this change is deployed to an installation holding memories whose summaries
-  were produced by the prior segmentation
-- **THEN** those stored summaries SHALL remain as they are until the memory is next
-  written or reverted
-- **AND** no migration or backfill SHALL be performed as part of this change
