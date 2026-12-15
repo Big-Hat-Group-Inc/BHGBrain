@@ -31,6 +31,19 @@
 
 ## 4. Deployment verification (bhgbrain-vm)
 
+> **Status 2026-12-15 — checks target code that no longer exists.** This fix merged
+> as `b72cbf0` (v1.34.14) with sections 1–3 complete. `remove-mcp-http-sessions`
+> (BIG-1268, PR #32) then deleted the HTTP session machinery these checks verify —
+> the session registry, idle sweep, capacity cap, and stream counting are gone, and
+> the transport is stateless (`McpHttpHandler`, v1.36.0). The idle-eviction failure
+> mode cannot recur, so 4.1–4.4 cannot be run against current code and stay
+> unchecked. Their operational intent carries over to `remove-mcp-http-sessions`
+> tasks 4.2 (Kimi idle 35 min) and 6.2; dead-client detection there is the
+> response-`close` / `request.signal` abort path (tested by its task 2.5). Per
+> BIG-1268's Workflow follow-up, closing these tasks is an owner decision: run them
+> against the deployed session-based build (v1.34.14, on `bhgbrain-vm` since
+> 2026-12-13) before the stateless redeploy, or record them as superseded.
+
 - [ ] 4.1 Redeploy `bhgbrain-vm`. Leave Kimi CLI connected and idle for more than 35 minutes. Kimi reports no "closed unexpectedly", its log has no new `mcp server unavailable server=bhgbrain` entry, and the server log has no `mcp_session_evicted` with reason `idle` for that session.
 - [ ] 4.2 Dead-client check: connect a client, then take it off the tailnet without closing its socket (`tailscale down` on the client, or sleep the machine). Record how long until the server logs `mcp_stream_closed`, and confirm `mcp_session_evicted` with reason `idle` follows one `idle_timeout_ms` later. Count only `mcp_stream_closed` as detection, not `mcp_stream_refused`. If the stream never closes, record that on BIG-1261 and open the server-initiated `ping` follow-up described in design.md.
 - [ ] 4.3 Returning-client check, as a separate run: drop the client the same way, then bring it back before the server logs `mcp_stream_closed`. Record what the client reports and whether the server logs `mcp_stream_refused` with status 409.
