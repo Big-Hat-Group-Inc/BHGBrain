@@ -40,11 +40,19 @@ function Invoke-Az {
         Throws on a non-zero exit unless -AllowFail is given, in which case it
         returns $null. stderr is kept apart from stdout so that az warnings
         never end up inside a value the caller parses.
+
+        The error preference is set to 'Continue' for this function only. On
+        Windows PowerShell 5.1 (and PowerShell before 7.2) redirected native
+        stderr becomes error records, so under a caller's 'Stop' preference a
+        warning or an expected failure (`account show` before sign-in) would
+        throw before $LASTEXITCODE and -AllowFail are checked.
     #>
     param(
         [Parameter(Mandatory)][string[]]$Arguments,
         [switch]$AllowFail
     )
+    # Local to this function's scope; the caller's preference is untouched.
+    $ErrorActionPreference = 'Continue'
     $errFile = [System.IO.Path]::GetTempFileName()
     try {
         $out = & az @Arguments 2>$errFile
