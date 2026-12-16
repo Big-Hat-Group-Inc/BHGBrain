@@ -14,7 +14,7 @@
 - [x] 3.1 Update `docs/deploy-azure-vm-tailscale.md` to state explicitly that `/opt/bhgbrain/data/config.json` on the host is `/data/config.json` in the container, that it is both written and read when `--config` is absent, and how to check the `startup` log after a restart. Verify: §5.4, §9, and §10 agree.
 - [x] 3.2 Update the Configuration and Docker Volume sections of `README.md` and mirror them in `README.de.md`, `README.es.md`, `README.fr.md`, and `README.zh-CN.md`, naming the container file (`/data/config.json`), the `BHGBRAIN_DATA_DIR` rule, the host defaults, and `--config` precedence. Verify: all five READMEs match section-for-section.
 - [x] 3.3 Update `AGENTS.md` (Configuration System) with the config path resolution order. Verify: matches `src/config/index.ts`.
-- [ ] 3.4 Run `npm run lint` and `npm test`, commit the change, then bump the patch version from a clean tree with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
+- [x] 3.4 Run `npm run lint` and `npm test`, commit the change, then bump the patch version from a clean tree with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
 
 ## 4. Deployment verification (manual, after merge)
 
