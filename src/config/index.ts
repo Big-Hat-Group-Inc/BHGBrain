@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { readFileSync, existsSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { hostname } from 'node:os';
 import { parseCronExpression, nextRunAfter } from '../backup/scheduler.js';
 import { atomicWriteFileSync } from '../storage/sqlite.js';
@@ -679,8 +679,27 @@ export function getDefaultDataDir(): string {
   return join(process.env.HOME ?? '~', '.bhgbrain');
 }
 
+/**
+ * Resolves the default `config.json` path when `--config` is not supplied.
+ * `BHGBRAIN_DATA_DIR` (set to `/data` in the container image) takes
+ * precedence over the platform default under the home directory, so the file
+ * `ensureDataDir` writes on first boot is the same file the next boot reads
+ * (fix-container-config-path, BIG-1277). Outside a container, where
+ * `BHGBRAIN_DATA_DIR` is unset, this stays `~/.bhgbrain/config.json` (or
+ * `%LOCALAPPDATA%\BHGBrain\config.json` on Windows).
+ */
 export function getDefaultConfigPath(): string {
-  return join(getDefaultDataDir(), 'config.json');
+  return join(process.env.BHGBRAIN_DATA_DIR || getDefaultDataDir(), 'config.json');
+}
+
+/**
+ * Resolves the config file path for this process: an explicit `--config`
+ * path wins; otherwise `getDefaultConfigPath()`. Both reads
+ * (`loadFileConfig`/`loadConfig`) and writes (`ensureDataDir`) use this one
+ * resolution so they can never point at different files.
+ */
+export function resolveConfigPath(configPath?: string): string {
+  return configPath ?? getDefaultConfigPath();
 }
 
 /**
@@ -778,7 +797,7 @@ function parseConfigFile(path: string): BrainConfig {
   }
 
   if (!config.data_dir) {
-    config.data_dir = getDefaultDataDir();
+    config.data_dir = process.env.BHGBRAIN_DATA_DIR || getDefaultDataDir();
   }
 
   return config;
@@ -793,8 +812,7 @@ function parseConfigFile(path: string): BrainConfig {
  * `config.json` as if it were a permanent choice (task 1.2).
  */
 export function loadFileConfig(configPath?: string): BrainConfig {
-  const path = configPath ?? getDefaultConfigPath();
-  return parseConfigFile(path);
+  return parseConfigFile(resolveConfigPath(configPath));
 }
 
 /**
@@ -827,7 +845,7 @@ export function deriveRuntimeConfig(fileConfig: BrainConfig, sourcePath?: string
  * ever touches the raw file value (task 1.2).
  */
 export function loadConfig(configPath?: string): BrainConfig {
-  const path = configPath ?? getDefaultConfigPath();
+  const path = resolveConfigPath(configPath);
   const fileConfig = parseConfigFile(path);
   return deriveRuntimeConfig(fileConfig, path);
 }
@@ -943,24 +961,39 @@ function resolveRuntimeDataDir(fileConfig: BrainConfig): string {
   return process.env.BHGBRAIN_DATA_DIR || fileConfig.data_dir || getDefaultDataDir();
 }
 
+const CONFIG_WRITE_SKIP_CODES = new Set(['EACCES', 'EROFS', 'EPERM', 'EBUSY', 'ENOENT']);
+
+function logConfigWriteSkipped(configPath: string, code: string): void {
+  console.warn(JSON.stringify({
+    event: 'config_write_skipped',
+    config_path: configPath,
+    code,
+    message: 'Explicit --config target is not writable; continuing with in-memory configuration',
+  }));
+}
+
 /**
  * Creates the data directory (and `backups/`) and persists `config` — which
  * MUST be the raw file-level config from `loadFileConfig`, never
- * `loadConfig`'s environment-overlaid result — back to `config.json`. Only
- * `device.id` resolution is ever mutated/persisted here; every
+ * `loadConfig`'s environment-overlaid result — back to the config file that
+ * was actually read: `configPath` when `--config` was supplied, otherwise
+ * `getDefaultConfigPath()` (`$BHGBRAIN_DATA_DIR/config.json` or the platform
+ * default under the home directory). It never writes a second, unread
+ * `config.json` into the data directory (fix-container-config-path, BIG-1277).
+ * Only `device.id` resolution is ever mutated/persisted here; every
  * `BHGBRAIN_*` runtime override lives solely on the derived runtime config
  * a caller builds afterward via `deriveRuntimeConfig`, so a temporary
  * override (a security toggle, a credential-bearing Qdrant URL, an
  * alternate data dir) can never leak into the persisted file
  * (align-runtime-entrypoint-contracts task 1.2).
  */
-export function ensureDataDir(config: BrainConfig): void {
+export function ensureDataDir(config: BrainConfig, configPath?: string): void {
   const dir = resolveRuntimeDataDir(config);
   mkdirSync(dir, { recursive: true });
   mkdirSync(join(dir, 'backups'), { recursive: true });
 
-  const configPath = join(dir, 'config.json');
-  const configFileExisted = existsSync(configPath);
+  const targetPath = configPath ?? getDefaultConfigPath();
+  const configFileExisted = existsSync(targetPath);
   const previousDeviceId = config.device.id;
 
   // Resolve device identity (env override, persisted value, or a fresh
@@ -974,6 +1007,27 @@ export function ensureDataDir(config: BrainConfig): void {
   // performs no write, so user formatting/comments in config.json survive
   // and startup avoids a needless disk write.
   if (!configFileExisted || config.device.id !== previousDeviceId) {
-    atomicWriteFileSync(configPath, JSON.stringify(config, null, 2));
+    if (configPath !== undefined) {
+      // An explicit `--config` may point at a read-only mounted secret volume
+      // (AzureNativeSpec §5.2) or a path whose mount is missing. Never create
+      // a missing mount directory, never crash on a read-only mount, and
+      // never fall back to writing an unread config into the data directory.
+      if (!configFileExisted && !existsSync(dirname(targetPath))) {
+        logConfigWriteSkipped(targetPath, 'ENOENT');
+        return;
+      }
+      try {
+        atomicWriteFileSync(targetPath, JSON.stringify(config, null, 2));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code && CONFIG_WRITE_SKIP_CODES.has(code)) {
+          logConfigWriteSkipped(targetPath, code);
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+    atomicWriteFileSync(targetPath, JSON.stringify(config, null, 2));
   }
 }

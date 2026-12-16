@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { loadFileConfig, deriveRuntimeConfig, ensureDataDir } from './config/index.js';
+import { loadFileConfig, deriveRuntimeConfig, ensureDataDir, resolveConfigPath } from './config/index.js';
 import type { SqliteStore } from './storage/sqlite.js';
 import type { CleanupScheduler, DistillationScheduler } from './backup/scheduler.js';
 import type { BackupService } from './backup/index.js';
@@ -153,20 +153,27 @@ async function main() {
 
   const args = process.argv.slice(2);
   const isStdio = args.includes('--stdio');
-  const configPath = args.find(a => a.startsWith('--config='))?.split('=')[1];
+  const resolvedConfigPath = resolveConfigPath(args.find(a => a.startsWith('--config='))?.split('=')[1]);
 
   // Read the raw file config first and persist device-id resolution back to
   // it (never to the environment-overlaid runtime config below) — a
   // temporary BHGBRAIN_* override must never end up written into
   // config.json as if it were a durable choice. See
   // align-runtime-entrypoint-contracts task 1.2.
-  const fileConfig = loadFileConfig(configPath);
-  ensureDataDir(fileConfig);
-  const config = deriveRuntimeConfig(fileConfig, configPath);
+  const fileConfig = loadFileConfig(resolvedConfigPath);
+  ensureDataDir(fileConfig, resolvedConfigPath);
+  const config = deriveRuntimeConfig(fileConfig, resolvedConfigPath);
 
   // When using stdio transport, pino must write to stderr — stdout is reserved for MCP JSON-RPC
   const logger = createLogger(config, isStdio ? process.stderr : undefined);
-  logger.info({ event: 'startup', data_dir: config.data_dir });
+  logger.info({
+    event: 'startup',
+    data_dir: config.data_dir,
+    config_path: resolvedConfigPath,
+    embedding_provider: config.embedding.provider,
+    embedding_model: config.embedding.model,
+    embedding_dimensions: config.embedding.dimensions,
+  });
 
   // Every provider, breaker, storage layer, and service the tool/resource
   // graph needs is assembled by the one composition root shared with the

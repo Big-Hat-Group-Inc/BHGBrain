@@ -340,7 +340,10 @@ The first build takes a few minutes. `/health` should report `sqlite`,
 ### 5.4 Configure the embedding provider
 
 On first start the server writes its full default configuration to
-`/opt/bhgbrain/data/config.json`. With the default OpenAI provider and
+`/opt/bhgbrain/data/config.json` on the host, which is mounted as
+**`/data/config.json`** inside the container. Because the image sets
+`BHGBRAIN_DATA_DIR=/data` and does not pass `--config`, the server and CLI both
+read and write that exact file. With the default OpenAI provider and
 `OPENAI_API_KEY` in `.env`, you're done.
 
 For Azure AI Foundry, edit the `embedding` block of
@@ -360,11 +363,17 @@ For Azure AI Foundry, edit the `embedding` block of
 ```
 
 Then put `AZURE_FOUNDRY_API_KEY` in `.env` and recreate the container so it
-reads the new environment:
+reads both the edited config file and the new environment:
 
 ```bash
 sudo docker compose up -d --force-recreate bhgbrain
+sudo docker compose logs --tail=50 bhgbrain | grep '"event":"startup"'
 ```
+
+The `startup` log line should report `"config_path":"/data/config.json"` and
+`"embedding_provider":"azure-foundry"` (with your model and dimensions). If it
+still says `"openai"`, check that you edited `/opt/bhgbrain/data/config.json`
+and not a file inside the container's `/home/node/.bhgbrain/`.
 
 > Pick the embedding provider, model and dimensions **before** you store real
 > memories. Changing them later means re-embedding every memory (README §
@@ -558,7 +567,12 @@ cd /opt/bhgbrain
 sudo git -c safe.directory=/opt/bhgbrain/src -C src pull --ff-only
 sudo docker compose up -d --build bhgbrain
 curl -s http://127.0.0.1:3721/health/live
+sudo docker compose logs --tail=50 bhgbrain | grep '"event":"startup"'
 ```
+
+Confirm the `startup` line reports `"config_path":"/data/config.json"` and the
+embedding provider and model you expect (`/opt/bhgbrain/data/config.json` on the
+host).
 
 Read the README's [Upgrading](../README.md#upgrading) section before you jump
 several versions. MCP clients reconnect on their own after the restart.
@@ -647,9 +661,9 @@ unless-stopped`) and `tailscale serve` come back on their own.
 | `bhgbrain` doesn't resolve | MagicDNS is off, or the client (often WSL2 or a container) doesn't use Tailscale's DNS. Use `bhgbrain.<tailnet>` or the VM's `100.x.y.z` address. In WSL, installing Tailscale inside the distro also works. |
 | `401 Unauthorized` | Missing or out-of-date `Authorization: Bearer` header. Compare the client's token with `BHGBRAIN_TOKEN` in `/opt/bhgbrain/.env`. |
 | `403 FORBIDDEN` (`origin_rejected` or `host_rejected` in the logs) | The request carried a non-loopback `Origin` (add it to `security.allowed_origins`), or a `Host` check failed. Because this setup sets a bearer token, `Host` is only checked when `security.allowed_hosts` is non-empty — if you fill in that list, include `bhgbrain` and `bhgbrain.<tailnet>`. See README § [Origin and Host Checks](../README.md#origin-and-host-checks). |
-| `429 RATE_LIMITED` with several devices active | See the rate-limit note in [section 11](#11-security-notes-and-limits). Raise `security.rate_limit_rpm` in `config.json`. |
+| `429 RATE_LIMITED` with several devices active | See the rate-limit note in [section 11](#11-security-notes-and-limits). Raise `security.rate_limit_rpm` in `/opt/bhgbrain/data/config.json` and run `sudo docker compose restart bhgbrain`. |
 | Container restarts in a loop; logs mention `EACCES` on `/data` | `/opt/bhgbrain/data` isn't owned by uid 1000. Run `sudo chown -R 1000:1000 /opt/bhgbrain/data`. |
-| `/health` shows `embedding` degraded | Missing or wrong API key in `.env`, or the provider settings in `config.json` are wrong. After editing `.env`, run `up -d --force-recreate bhgbrain`; a plain `restart` doesn't reload it. |
+| `/health` shows `embedding` degraded | Missing or wrong API key in `.env`, or the provider settings in `/opt/bhgbrain/data/config.json` (`/data/config.json` in the container) are wrong. Check `config_path` and `embedding_provider` in the `startup` log. After editing `.env`, run `up -d --force-recreate bhgbrain`; after editing only `config.json`, `sudo docker compose restart bhgbrain` is enough. |
 | The VM can't reach the internet (image pull or `apt` fails) | No outbound method on a private subnet. See [3.2](#32-create-the-vm-with-no-inbound-rules). |
 | Lost SSH access | Use `az vm run-command invoke … --command-id RunShellScript --scripts "<cmd>"`, or reset the key with `az vm user update --username bhgadmin --ssh-key-value <pubkey>`. |
 
@@ -679,7 +693,7 @@ unless-stopped`) and `tailscale serve` come back on their own.
   default). Connections pass through `tailscale serve` and Docker's port
   forwarding, so every device arrives from the same address and shares **one**
   bucket. With several busy clients, raise `security.rate_limit_rpm` in
-  `config.json`. Leave `security.trust_proxy` at `false`: neither hop sets an
+  `/opt/bhgbrain/data/config.json` and restart `bhgbrain`. Leave `security.trust_proxy` at `false`: neither hop sets an
   `X-Forwarded-For` header you can rely on.
 - **No inbound internet exposure.** The NSG has no inbound allow rules, Docker
   publishes the API on loopback only, and Qdrant publishes nothing. Keep all
