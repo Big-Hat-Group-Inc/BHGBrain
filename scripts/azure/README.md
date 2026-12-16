@@ -1,10 +1,17 @@
-# Azure AI Foundry setup for BHGBrain
+# Azure setup scripts for BHGBrain
+
+Two independent sets of PowerShell scripts, both driven by the Azure CLI:
+
+- [Azure AI Foundry](#azure-ai-foundry-setup) — embeddings for the `azure-foundry` provider.
+- [Backup storage](#backup-storage-azure-blob-cool-tier) — a Cool-tier Blob Storage container for `.bhgb` backups.
+
+## Azure AI Foundry setup
 
 These scripts provision an Azure AI Foundry / Azure OpenAI resource from scratch
 and point BHGBrain at it via the `azure-foundry` embedding provider. You only
 need an Azure subscription to start.
 
-## What gets created
+### What gets created
 
 | Step | Resource |
 | ---- | -------- |
@@ -18,7 +25,7 @@ need an Azure subscription to start.
 > model name in the request body. Azure routes that to the deployment of the same
 > name, so the two must match. The scripts enforce this for you.
 
-## Prerequisites
+### Prerequisites
 
 - **Azure CLI** — install from <https://aka.ms/installazurecli>, then:
   ```powershell
@@ -26,7 +33,7 @@ need an Azure subscription to start.
   ```
 - Run the scripts from PowerShell (5.1 or 7+).
 
-## Quick start
+### Quick start
 
 ```powershell
 cd scripts/azure
@@ -49,7 +56,7 @@ Then restart BHGBrain. Verify embeddings work:
 bhgbrain health
 ```
 
-## Common options
+### Common options
 
 ```powershell
 # Larger model (3072 dims)
@@ -65,7 +72,7 @@ bhgbrain health
 ./Deploy-AzureFoundry.ps1 -AccountName bhgbrain-xyz -SubscriptionId <guid> -Location eastus2 -Capacity 240
 ```
 
-## Configure an existing deployment
+### Configure an existing deployment
 
 If you already have an Azure account + deployment and only want to update BHGBrain:
 
@@ -75,7 +82,7 @@ If you already have an Azure account + deployment and only want to update BHGBra
 
 It backs up `config.json` to `config.json.bak` before editing.
 
-## Tear down
+### Tear down
 
 ```powershell
 # Delete just the account (soft-delete) and purge so the name is reusable now
@@ -88,7 +95,7 @@ It backs up `config.json` to `config.json.bak` before editing.
 Teardown does **not** revert `config.json` — restore the `.bak` or set
 `embedding.provider` back to `openai`.
 
-## Dimension constraints (enforced by BHGBrain's Zod schema)
+### Dimension constraints (enforced by BHGBrain's Zod schema)
 
 | Model | Max dimensions |
 | ----- | -------------- |
@@ -96,7 +103,7 @@ Teardown does **not** revert `config.json` — restore the `.bak` or set
 | `text-embedding-3-large` | 3072 |
 | `text-embedding-ada-002` | 1536 (exactly) |
 
-## Troubleshooting
+### Troubleshooting
 
 - **`InvalidResourceName` / name taken** — the account name is a *global*
   subdomain. Pick a more unique `-AccountName`.
@@ -109,3 +116,137 @@ Teardown does **not** revert `config.json` — restore the `.bak` or set
 - **401/403 from the endpoint** — the account needs a custom subdomain for
   key auth; the scripts set `--custom-domain <name>` automatically. If you made
   the account by hand without one, recreate it.
+
+## Backup storage (Azure Blob, Cool tier)
+
+These scripts create an off-box home for BHGBrain backups: a Cool-tier storage
+account with one private container, reachable with Entra ID instead of a key.
+
+> **Provisioning only.** BHGBrain does not upload backups to Blob Storage yet.
+> `bhgbrain backup create` still writes `.bhgb` files to `<data_dir>/backups/`.
+> Wiring the upload into `BackupService` is a separate follow-up change. Until
+> then, copy a backup by hand (see [Copy a backup by hand](#copy-a-backup-by-hand)).
+
+### What gets created
+
+| Step | Resource |
+| ---- | -------- |
+| 1 | Resource group (default `rg-bhgbrain`, shared with the Foundry scripts) |
+| 2 | Storage account: StorageV2, **Cool** access tier, `Standard_LRS` by default, HTTPS only, minimum TLS 1.2, anonymous blob access off, shared-key access off |
+| 3 | Blob and container soft delete, 14 days by default |
+| 4 | Private container (default `bhgbrain-backups`) |
+| 5 | `Storage Blob Data Contributor` **on that container only** for each managed identity you pass, and for you with `-GrantCurrentUser` |
+
+The default account name is `bhgbrainbak` plus 8 hex characters derived from
+the subscription ID and resource group, so it is globally unique and the same on
+every rerun. Pass `-AccountName` to choose your own (3-24 lowercase letters and
+digits).
+
+### Scripts
+
+| Script | Does |
+| ------ | ---- |
+| `Setup-AzureBackup.ps1` | Runs the three below in order. Start here. |
+| `Install-Prerequisites.ps1` | Checks PowerShell and the Azure CLI. `-Install` installs the CLI with winget (Windows) or Homebrew (macOS); on Linux it prints the instructions. |
+| `Connect-AzureSubscription.ps1` | `az login` if needed (`-UseDeviceCode`, `-TenantId`), then selects `-SubscriptionId`. |
+| `New-BackupStorage.ps1` | Creates or updates everything in the table above. |
+| `common/AzBackupStorage.psm1` | Shared helpers. |
+
+All of them run on PowerShell 5.1 or 7+, and all are safe to rerun: existing
+resources are reused, the account's security settings are reapplied, and
+existing role assignments are left as they are. `-WhatIf` on
+`Setup-AzureBackup.ps1` or `New-BackupStorage.ps1` prints the plan and changes
+nothing (it still signs in, because the plan depends on what already exists).
+
+### Quick start
+
+```powershell
+cd scripts/azure
+
+# See what would happen
+./Setup-AzureBackup.ps1 -WhatIf
+
+# Developer machine: create the storage and grant yourself access
+./Setup-AzureBackup.ps1
+
+# Server: grant the managed identity that runs BHGBrain (its object/principal ID),
+# keep a copy in another zone, and save the result
+./Setup-AzureBackup.ps1 -ManagedIdentityPrincipalId <object-id> -Sku Standard_ZRS -OutputFile ./backup-storage.json
+```
+
+With neither `-ManagedIdentityPrincipalId` nor `-EnableConnectionString`,
+`Setup-AzureBackup.ps1` grants access to the signed-in user. `New-BackupStorage.ps1`
+on its own grants only what you ask for, and warns when that is nothing.
+
+Find a Container App's system-assigned identity with
+`az containerapp show -n <app> -g <rg> --query identity.principalId -o tsv`, or a
+VM's with `az vm show -n <vm> -g <rg> --query identity.principalId -o tsv`.
+
+### Access: keyless by default
+
+The account is created with **shared-key access disabled**. Code reaches it
+with Entra ID (`DefaultAzureCredential` in the Azure SDK, `--auth-mode login`
+in the CLI), using whichever identity holds the role. There is no key to store
+or rotate, and no Key Vault is involved.
+
+For a runtime that cannot use Entra ID, `-EnableConnectionString` keeps shared-key
+access on and returns the account connection string in the result object. It
+is a long-lived secret with full access to the **whole account**, not just the
+container, so prefer a managed identity. `-OutputFile` never writes it to disk.
+
+New role assignments can take a few minutes to take effect. A `403
+AuthorizationPermissionMismatch` straight after setup usually just means "wait".
+
+### Output
+
+`New-BackupStorage.ps1` (and so `Setup-AzureBackup.ps1`) returns an object, and
+with `-OutputFile` writes it as JSON:
+
+| Field | Example |
+| ----- | ------- |
+| `AccountName` | `bhgbrainbak1a2b3c4d` |
+| `ContainerName` | `bhgbrain-backups` |
+| `BlobEndpoint` | `https://bhgbrainbak1a2b3c4d.blob.core.windows.net/` |
+| `ContainerUrl` | `https://bhgbrainbak1a2b3c4d.blob.core.windows.net/bhgbrain-backups` |
+| `AuthMode` | `entra` or `connection-string` |
+| `RoleScope` | the container's resource ID |
+| `GrantedPrincipalIds` | object IDs holding the role |
+| `ConnectionString` | only with `-EnableConnectionString`; never written to `-OutputFile` |
+
+These are the values the follow-up change will read. BHGBrain ignores them today.
+
+### Copy a backup by hand
+
+```powershell
+bhgbrain backup create
+az storage blob upload --auth-mode login `
+  --account-name <account> --container-name bhgbrain-backups `
+  --file <data_dir>/backups/<file>.bhgb --name <file>.bhgb
+```
+
+To restore, download the blob into `<data_dir>/backups/` and run
+`bhgbrain backup restore <path>`.
+
+### Costs and options
+
+- **Cool tier** costs less to store and more to read than Hot, and bills a
+  minimum of **30 days** per blob: deleting or overwriting a backup sooner still
+  costs 30 days. That suits backups, which are written often and read rarely.
+- **Redundancy**: `-Sku Standard_ZRS` (three zones) or `Standard_GRS` (second
+  region) for more durability. The scripts do not change the SKU of an existing
+  account; they warn instead.
+- **Soft delete**: `-SoftDeleteRetentionDays 0` turns it off; any value from 1
+  to 365 sets the window.
+- **Retention** of old backups in the container (a lifecycle policy) is part of
+  the follow-up change, not these scripts.
+
+### Tear down
+
+```powershell
+az storage account delete -n <account> -g rg-bhgbrain --yes
+# or, if nothing else lives there:
+az group delete -n rg-bhgbrain --yes
+```
+
+`rg-bhgbrain` is also the default group for the Foundry account. Delete the
+whole group only if you mean to remove both.
