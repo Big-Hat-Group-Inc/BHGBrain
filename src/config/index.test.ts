@@ -1585,6 +1585,34 @@ describe('config path resolution (fix-container-config-path)', () => {
     expect(written.device?.id).toBeTruthy();
   });
 
+  it('keeps BHGBRAIN_DATA_DIR out of an explicit --config file that omits data_dir and device.id', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const homeConfigDir = setHome(home);
+    const envDataDir = tempDir('bhgbrain-cfgpath-env-data-');
+    const configDir = tempDir('bhgbrain-cfgpath-explicit-');
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ llm: { base_url: 'https://gateway.internal.example.com/v1' } }));
+    process.env.BHGBRAIN_DATA_DIR = envDataDir;
+
+    const firstFile = loadFileConfig(configPath);
+    expect(firstFile.data_dir).toBe(homeConfigDir);
+    ensureDataDir(firstFile, configPath);
+    const firstRuntime = deriveRuntimeConfig(firstFile, configPath);
+    expect(firstRuntime.data_dir).toBe(envDataDir);
+    expect(existsSync(join(envDataDir, 'backups'))).toBe(true);
+
+    const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { data_dir?: string; device?: { id?: string } };
+    expect(written.data_dir).not.toBe(envDataDir);
+    expect(written.device?.id).toBeTruthy();
+
+    delete process.env.BHGBRAIN_DATA_DIR;
+    const secondFile = loadFileConfig(configPath);
+    ensureDataDir(secondFile, configPath);
+    const secondRuntime = deriveRuntimeConfig(secondFile, configPath);
+    expect(secondRuntime.data_dir).toBe(homeConfigDir);
+    expect(existsSync(join(homeConfigDir, 'backups'))).toBe(true);
+  });
+
   it('does not fail or write elsewhere when an explicit --config mount is read-only', () => {
     const dataDir = tempDir('bhgbrain-cfgpath-data-');
     const configDir = tempDir('bhgbrain-cfgpath-ro-');

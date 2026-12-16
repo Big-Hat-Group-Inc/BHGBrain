@@ -797,7 +797,7 @@ function parseConfigFile(path: string): BrainConfig {
   }
 
   if (!config.data_dir) {
-    config.data_dir = process.env.BHGBRAIN_DATA_DIR || getDefaultDataDir();
+    config.data_dir = getDefaultDataDir();
   }
 
   return config;

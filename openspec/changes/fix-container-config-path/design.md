@@ -27,7 +27,7 @@ Before this change, step 1 ignored `BHGBRAIN_DATA_DIR` while step 2 honoured it,
 1. **Option A: resolve the default config path from `BHGBRAIN_DATA_DIR` when `--config` is absent.**
    - `getDefaultConfigPath()` becomes `join(process.env.BHGBRAIN_DATA_DIR || getDefaultDataDir(), 'config.json')`.
    - `resolveConfigPath(configPath?)` returns `configPath ?? getDefaultConfigPath()`.
-   - `parseConfigFile` also defaults an omitted `data_dir` to `process.env.BHGBRAIN_DATA_DIR || getDefaultDataDir()` so the raw file config agrees with its location.
+   - `parseConfigFile` keeps defaulting an omitted `data_dir` to `getDefaultDataDir()` (never `BHGBRAIN_DATA_DIR`): `BHGBRAIN_DATA_DIR` is applied to `data_dir` only by `applyEnvOverrides` during runtime derivation (and read directly by `ensureDataDir` when creating directories), so a `device.id` write-back to an explicit `--config` file can never persist the environment-derived directory.
    - *Why not Option B (pass `--config=/data/config.json` in the image)?* The CLI (`src/cli/index.ts`) has no `--config` flag and calls `loadFileConfig()` with no arguments. Option B would fix the server while leaving `docker compose exec bhgbrain node dist/cli/index.js repair …` reading `/home/node/.bhgbrain/config.json`, and would miss custom `docker run` / orchestrator invocations that set `BHGBRAIN_DATA_DIR`. Option A fixes both entrypoints everywhere with zero image or compose changes.
 
 2. **`ensureDataDir(config, configPath?)` writes only to the file that was read.**
