@@ -254,14 +254,28 @@ $accountScope = "/subscriptions/$subId/resourceGroups/$ResourceGroup/providers/M
 
 if ($ManagedIdentityPrincipalId) {
     Write-Step "Assigning 'Cognitive Services OpenAI User' to identity $ManagedIdentityPrincipalId"
-    $assignments = Invoke-Az @(
+    # The lookup must succeed and parse before we trust it: a failed lookup
+    # (e.g. a transient ARM error) must never read as "already assigned",
+    # or -DisableKeyAuth below could cut off the only working credential.
+    # stdout only, so az warnings on stderr cannot break the JSON parse.
+    $lookupArgs = @(
         'role', 'assignment', 'list',
         '--scope', $accountScope,
         '--assignee-object-id', $ManagedIdentityPrincipalId,
         '--role', 'Cognitive Services OpenAI User',
         '-o', 'json'
-    ) -AllowFail
-    if ($assignments -and $assignments -ne '[]') {
+    )
+    $lookupOut = & az @lookupArgs 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Role-assignment lookup failed (az $($lookupArgs -join ' ') exited $LASTEXITCODE). " +
+            "Stopping before changing access; rerun once the lookup succeeds."
+    }
+    try {
+        $assignments = @(($lookupOut | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+    } catch {
+        throw "Role-assignment lookup returned output that is not valid JSON; stopping before changing access.`n$lookupOut"
+    }
+    if (@($assignments | Where-Object { $_ -and $_.id }).Count -gt 0) {
         Write-Host "    Already assigned - reusing."
     } else {
         Invoke-Az @(
