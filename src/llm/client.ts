@@ -152,14 +152,25 @@ function errorMessage(err: unknown): string {
 /**
  * Extracts an HTTP status code from an Azure Identity error when it carries
  * one (AAD/IMDS failures surface as `RestError`-shaped objects with
- * `statusCode`); `undefined` for shapeless errors such as
- * `CredentialUnavailableError` (no managed identity endpoint in this
- * environment).
+ * `statusCode`), walking the `cause` chain to find it: the pinned
+ * `ManagedIdentityCredential` wraps endpoint failures in a
+ * `CredentialUnavailableError` with the original error preserved as `cause`,
+ * and the outer wrapper carries no `statusCode` of its own — a wrapped
+ * 429/5xx must still classify as transient (BIG-1303). `undefined` for
+ * shapeless errors such as a bare `CredentialUnavailableError` (no managed
+ * identity endpoint in this environment). The walk is cycle-guarded so a
+ * self-referential `cause` can never loop.
  */
 function tokenErrorStatusCode(err: unknown): number | undefined {
-  if (typeof err === 'object' && err !== null && 'statusCode' in err) {
-    const statusCode = (err as { statusCode?: unknown }).statusCode;
-    if (typeof statusCode === 'number') return statusCode;
+  let current: unknown = err;
+  const seen = new Set<unknown>();
+  while (typeof current === 'object' && current !== null && !seen.has(current)) {
+    seen.add(current);
+    if ('statusCode' in current) {
+      const statusCode = (current as { statusCode?: unknown }).statusCode;
+      if (typeof statusCode === 'number') return statusCode;
+    }
+    current = (current as { cause?: unknown }).cause;
   }
   return undefined;
 }

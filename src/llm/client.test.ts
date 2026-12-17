@@ -439,6 +439,38 @@ describe('executeLlmRequest', () => {
       }))).rejects.toMatchObject({ code: 'client_error', retryable: false, status: 403 });
     });
 
+    it('unwraps a CredentialUnavailableError cause: a wrapped 503 is retryable and retried (BIG-1303)', async () => {
+      const fetchMock = vi.fn(async () => new Response('unused', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const inner = Object.assign(new Error('IMDS returned 503'), { statusCode: 503 });
+      const wrapped = new Error(`ManagedIdentityCredential: Authentication failed. Message ${inner.message}`, { cause: inner });
+      wrapped.name = 'CredentialUnavailableError';
+      const tokenProvider = { getToken: vi.fn(async () => { throw wrapped; }) };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 3, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'server_error', retryable: true, status: 503 });
+
+      expect(tokenProvider.getToken).toHaveBeenCalledTimes(3);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('unwraps a wrapped 429 into a retryable rate_limited', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('unused', { status: 200 })));
+      const inner = Object.assign(new Error('AAD throttled'), { statusCode: 429 });
+      const wrapped = new Error(`ManagedIdentityCredential: Authentication failed. Message ${inner.message}`, { cause: inner });
+      wrapped.name = 'CredentialUnavailableError';
+      const tokenProvider = { getToken: async () => { throw wrapped; } };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 2, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'rate_limited', retryable: true, status: 429 });
+    });
+
     it('classifies a shapeless CredentialUnavailableError as non-retryable', async () => {
       vi.stubGlobal('fetch', vi.fn(async () => new Response('unused', { status: 200 })));
       const unavailable = new Error('ManagedIdentityCredential: no managed identity endpoint found');
