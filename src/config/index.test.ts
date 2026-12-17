@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname, tmpdir } from 'node:os';
-import { loadConfig, loadFileConfig, deriveRuntimeConfig, applyEnvOverrides, resolveDeviceId, ensureDataDir, type BrainConfig } from './index.js';
+import { loadConfig, loadFileConfig, deriveRuntimeConfig, applyEnvOverrides, resolveDeviceId, ensureDataDir, getDefaultConfigPath, getDefaultDataDir, resolveConfigPath, type BrainConfig } from './index.js';
 
 // `node:os`.hostname and `node:fs`.writeFileSync are ESM builtin exports —
 // their module namespace is non-configurable, so `vi.spyOn` cannot patch
@@ -755,7 +755,7 @@ describe('separating raw file config from the runtime environment overlay (align
     // resolve+persist the raw file config, then derive the runtime overlay.
     const fileConfig = loadFileConfig(configPath);
     fileConfig.data_dir = dir;
-    ensureDataDir(fileConfig);
+    ensureDataDir(fileConfig, configPath);
     const runtimeConfig = deriveRuntimeConfig(fileConfig, configPath);
 
     // The runtime config a running process actually uses reflects the overrides.
@@ -775,13 +775,13 @@ describe('separating raw file config from the runtime environment overlay (align
     // First start: no override, establishes a persisted config.json.
     const firstFileConfig = loadFileConfig(configPath);
     firstFileConfig.data_dir = dir;
-    ensureDataDir(firstFileConfig);
+    ensureDataDir(firstFileConfig, configPath);
 
     // Second start: a temporary override is set for this run only.
     process.env.BHGBRAIN_REQUIRE_LOOPBACK = 'false';
     const secondFileConfig = loadFileConfig(configPath);
     secondFileConfig.data_dir = dir;
-    ensureDataDir(secondFileConfig);
+    ensureDataDir(secondFileConfig, configPath);
     const secondRuntime = deriveRuntimeConfig(secondFileConfig, configPath);
     expect(secondRuntime.security.require_loopback_http).toBe(false);
     delete process.env.BHGBRAIN_REQUIRE_LOOPBACK;
@@ -790,24 +790,37 @@ describe('separating raw file config from the runtime environment overlay (align
     // whatever the second start's runtime overlay happened to compute.
     const thirdFileConfig = loadFileConfig(configPath);
     thirdFileConfig.data_dir = dir;
-    ensureDataDir(thirdFileConfig);
+    ensureDataDir(thirdFileConfig, configPath);
     const thirdRuntime = deriveRuntimeConfig(thirdFileConfig, configPath);
     expect(thirdRuntime.security.require_loopback_http).toBe(true);
   });
 
-  it('ensureDataDir creates BHGBRAIN_DATA_DIR-overridden directory even though it only ever persists the file config', () => {
+  it('ensureDataDir creates and persists BHGBRAIN_DATA_DIR/config.json when no --config is given', () => {
     const overriddenDir = tempDataDir();
-    const originalDir = tempDataDir();
     process.env.BHGBRAIN_DATA_DIR = overriddenDir;
 
-    const fileConfig = loadFileConfig(join(originalDir, 'config.json'));
-    // fileConfig.data_dir defaults to the real default data dir (or is unset),
-    // deliberately NOT overriddenDir — ensureDataDir must still create
-    // overriddenDir because it consults BHGBRAIN_DATA_DIR itself.
+    // Mirrors container startup (src/index.ts / src/cli/index.ts) with no
+    // --config flag: the file read and the file written are the same one.
+    const fileConfig = loadFileConfig();
     ensureDataDir(fileConfig);
+    const runtimeConfig = deriveRuntimeConfig(fileConfig);
 
+    expect(runtimeConfig.data_dir).toBe(overriddenDir);
     expect(existsSync(join(overriddenDir, 'config.json'))).toBe(true);
     expect(existsSync(join(overriddenDir, 'backups'))).toBe(true);
+  });
+
+  it('ensureDataDir never writes BHGBRAIN_DATA_DIR/config.json when an explicit --config path was read', () => {
+    const dataDir = tempDataDir();
+    const configDir = tempDataDir();
+    const configPath = join(configDir, 'config.json');
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+
+    const fileConfig = loadFileConfig(configPath);
+    ensureDataDir(fileConfig, configPath);
+
+    expect(existsSync(join(dataDir, 'config.json'))).toBe(false);
+    expect(existsSync(join(dataDir, 'backups'))).toBe(true);
   });
 });
 
@@ -1184,7 +1197,7 @@ describe('transport.http.mcp_session deprecation (remove-mcp-http-sessions)', ()
 
     const fileConfig = loadFileConfig(configPath);
     fileConfig.data_dir = dir;
-    ensureDataDir(fileConfig);
+    ensureDataDir(fileConfig, configPath);
 
     const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { transport?: { http?: Record<string, unknown> } };
     expect(written.transport?.http).toBeDefined();
@@ -1354,12 +1367,12 @@ describe('ensureDataDir config.json write behavior', () => {
 
   it('writes config.json on first run when the file is missing', () => {
     const dir = tempDataDir();
-    const config = loadConfig(join(dir, 'config.json'));
+    const configPath = join(dir, 'config.json');
+    const config = loadConfig(configPath);
     config.data_dir = dir;
 
-    ensureDataDir(config);
+    ensureDataDir(config, configPath);
 
-    const configPath = join(dir, 'config.json');
     expect(existsSync(configPath)).toBe(true);
     const written = JSON.parse(readFileSync(configPath, 'utf-8'));
     expect(written.device.id).toBe(config.device.id);
@@ -1370,13 +1383,13 @@ describe('ensureDataDir config.json write behavior', () => {
     const configPath = join(dir, 'config.json');
     const config = loadConfig(configPath);
     config.data_dir = dir;
-    ensureDataDir(config);
+    ensureDataDir(config, configPath);
 
     // Simulate a second boot with the config already resolved/persisted.
     const secondConfig = loadConfig(configPath);
     secondConfig.data_dir = dir;
     vi.mocked(writeFileSync).mockClear();
-    ensureDataDir(secondConfig);
+    ensureDataDir(secondConfig, configPath);
 
     expect(secondConfig.device.id).toBe(config.device.id);
     expect(writeFileSync).not.toHaveBeenCalled();
@@ -1387,13 +1400,13 @@ describe('ensureDataDir config.json write behavior', () => {
     const configPath = join(dir, 'config.json');
     const config = loadConfig(configPath);
     config.data_dir = dir;
-    ensureDataDir(config);
+    ensureDataDir(config, configPath);
     expect(config.device.id).not.toBe('overridden-device');
 
     process.env.BHGBRAIN_DEVICE_ID = 'overridden-device';
     const secondConfig = loadConfig(configPath);
     secondConfig.data_dir = dir;
-    ensureDataDir(secondConfig);
+    ensureDataDir(secondConfig, configPath);
 
     expect(secondConfig.device.id).toBe('overridden-device');
     const written = JSON.parse(readFileSync(configPath, 'utf-8'));
@@ -1431,5 +1444,229 @@ describe('security.expose_admin_tools', () => {
 
   it('rejects a non-boolean expose_admin_tools', () => {
     expect(() => loadConfig(writeConfig({ security: { expose_admin_tools: 'yes' } }))).toThrow(/expose_admin_tools/);
+  });
+});
+
+// fix-container-config-path (BIG-1277): the config file read on startup and
+// the config file written by ensureDataDir must always be the same file.
+describe('config path resolution (fix-container-config-path)', () => {
+  const tempDirs: string[] = [];
+  const ENV_TO_CLEAR = ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'BHGBRAIN_DATA_DIR', 'BHGBRAIN_DEVICE_ID'] as const;
+  const saved: Record<string, string | undefined> = {};
+  const realWriteFileSync = vi.mocked(writeFileSync).getMockImplementation()!;
+  let warnSpy: ReturnType<typeof vi.spyOn> | undefined;
+
+  beforeEach(() => {
+    for (const key of ENV_TO_CLEAR) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    vi.mocked(writeFileSync).mockImplementation(realWriteFileSync);
+  });
+
+  afterEach(() => {
+    for (const key of ENV_TO_CLEAR) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    vi.mocked(writeFileSync).mockImplementation(realWriteFileSync);
+    vi.mocked(writeFileSync).mockClear();
+    warnSpy?.mockRestore();
+    warnSpy = undefined;
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function tempDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix));
+    tempDirs.push(dir);
+    return dir;
+  }
+
+  function setHome(home: string): string {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    const localAppData = join(home, 'AppData', 'Local');
+    process.env.LOCALAPPDATA = localAppData;
+    return process.platform === 'win32' ? join(localAppData, 'BHGBrain') : join(home, '.bhgbrain');
+  }
+
+  it('getDefaultConfigPath uses BHGBRAIN_DATA_DIR when set and the platform default otherwise', () => {
+    expect(getDefaultConfigPath()).toBe(join(getDefaultDataDir(), 'config.json'));
+
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+    expect(getDefaultConfigPath()).toBe(join(dataDir, 'config.json'));
+    expect(resolveConfigPath()).toBe(join(dataDir, 'config.json'));
+
+    const explicit = join(tempDir('bhgbrain-cfgpath-explicit-'), 'custom.json');
+    expect(resolveConfigPath(explicit)).toBe(explicit);
+  });
+
+  it('loadConfig without --config reads $BHGBRAIN_DATA_DIR/config.json, not the home-directory config.json', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    const homeConfigDir = setHome(home);
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+
+    mkdirSync(homeConfigDir, { recursive: true });
+    writeFileSync(join(homeConfigDir, 'config.json'), JSON.stringify({ llm: { base_url: 'https://wrong-home.example/v1' } }));
+    writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ llm: { base_url: 'https://data-dir.example/v1' } }));
+
+    const config = loadConfig();
+
+    expect(config.llm.base_url).toBe('https://data-dir.example/v1');
+    expect(config.data_dir).toBe(dataDir);
+  });
+
+  it('loadConfig without --config or BHGBRAIN_DATA_DIR still reads the platform home-directory config.json', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const homeConfigDir = setHome(home);
+    mkdirSync(homeConfigDir, { recursive: true });
+    writeFileSync(join(homeConfigDir, 'config.json'), JSON.stringify({ llm: { base_url: 'https://home.example/v1' } }));
+
+    const config = loadConfig();
+
+    expect(config.llm.base_url).toBe('https://home.example/v1');
+    expect(config.data_dir).toBe(homeConfigDir);
+  });
+
+  it('a container-style restart picks up file-only edits in $BHGBRAIN_DATA_DIR/config.json', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    const homeConfigDir = setHome(home);
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+
+    // Boot 1: first start writes the default config into the data directory.
+    const firstFile = loadFileConfig();
+    ensureDataDir(firstFile);
+    const configPath = join(dataDir, 'config.json');
+    expect(existsSync(configPath)).toBe(true);
+
+    // Operator edits /data/config.json to select Azure AI Foundry and a gateway.
+    const edited = JSON.parse(readFileSync(configPath, 'utf-8')) as Record<string, unknown>;
+    edited.embedding = {
+      provider: 'azure-foundry',
+      model: 'text-embedding-3-small',
+      dimensions: 1536,
+      azure: { resource_name: 'test-foundry' },
+    };
+    edited.llm = { base_url: 'https://gateway.internal.example.com/v1' };
+    writeFileSync(configPath, JSON.stringify(edited, null, 2));
+
+    // Boot 2: restart with no --config must read the edited file.
+    const secondFile = loadFileConfig();
+    ensureDataDir(secondFile);
+    const runtime = deriveRuntimeConfig(secondFile);
+
+    expect(runtime.embedding.provider).toBe('azure-foundry');
+    expect(runtime.embedding.azure?.resource_name).toBe('test-foundry');
+    expect(runtime.llm.base_url).toBe('https://gateway.internal.example.com/v1');
+    expect(existsSync(join(homeConfigDir, 'config.json'))).toBe(false);
+  });
+
+  it('writes back to the loaded config file, not join(data_dir, config.json), when the file overrides data_dir', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const storageDir = tempDir('bhgbrain-cfgpath-storage-');
+    const configDir = setHome(home);
+    mkdirSync(configDir, { recursive: true });
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ data_dir: storageDir }));
+
+    const fileConfig = loadFileConfig();
+    ensureDataDir(fileConfig);
+
+    expect(existsSync(join(storageDir, 'backups'))).toBe(true);
+    expect(existsSync(join(storageDir, 'config.json'))).toBe(false);
+    const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { data_dir?: string; device?: { id?: string } };
+    expect(written.data_dir).toBe(storageDir);
+    expect(written.device?.id).toBeTruthy();
+  });
+
+  it('keeps BHGBRAIN_DATA_DIR out of an explicit --config file that omits data_dir and device.id', () => {
+    const home = tempDir('bhgbrain-cfgpath-home-');
+    const homeConfigDir = setHome(home);
+    const envDataDir = tempDir('bhgbrain-cfgpath-env-data-');
+    const configDir = tempDir('bhgbrain-cfgpath-explicit-');
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ llm: { base_url: 'https://gateway.internal.example.com/v1' } }));
+    process.env.BHGBRAIN_DATA_DIR = envDataDir;
+
+    const firstFile = loadFileConfig(configPath);
+    expect(firstFile.data_dir).toBe(homeConfigDir);
+    ensureDataDir(firstFile, configPath);
+    const firstRuntime = deriveRuntimeConfig(firstFile, configPath);
+    expect(firstRuntime.data_dir).toBe(envDataDir);
+    expect(existsSync(join(envDataDir, 'backups'))).toBe(true);
+
+    const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { data_dir?: string; device?: { id?: string } };
+    expect(written.data_dir).not.toBe(envDataDir);
+    expect(written.device?.id).toBeTruthy();
+
+    delete process.env.BHGBRAIN_DATA_DIR;
+    const secondFile = loadFileConfig(configPath);
+    ensureDataDir(secondFile, configPath);
+    const secondRuntime = deriveRuntimeConfig(secondFile, configPath);
+    expect(secondRuntime.data_dir).toBe(homeConfigDir);
+    expect(existsSync(join(homeConfigDir, 'backups'))).toBe(true);
+  });
+
+  it('does not fail or write elsewhere when an explicit --config mount is read-only', () => {
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    const configDir = tempDir('bhgbrain-cfgpath-ro-');
+    const configPath = join(configDir, 'config.json');
+    writeFileSync(configPath, JSON.stringify({ device: { id: 'persisted-device' } }));
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+    process.env.BHGBRAIN_DEVICE_ID = 'env-device';
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const fileConfig = loadFileConfig(configPath);
+    vi.mocked(writeFileSync).mockImplementation((...args: Parameters<typeof writeFileSync>) => {
+      if (String(args[0]).startsWith(configDir)) {
+        throw Object.assign(new Error('read-only file system'), { code: 'EROFS' });
+      }
+      return realWriteFileSync(...args);
+    });
+
+    expect(() => ensureDataDir(fileConfig, configPath)).not.toThrow();
+
+    expect(fileConfig.device.id).toBe('env-device');
+    expect(existsSync(join(dataDir, 'config.json'))).toBe(false);
+    const written = JSON.parse(readFileSync(configPath, 'utf-8')) as { device?: { id?: string } };
+    expect(written.device?.id).toBe('persisted-device');
+    const events = warnSpy.mock.calls.map((call: unknown[]) => JSON.parse(String(call[0])) as Record<string, unknown>);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: 'config_write_skipped', config_path: configPath, code: 'EROFS' });
+  });
+
+  it('does not create a missing parent directory for an explicit --config path', () => {
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    const missingParent = join(tempDir('bhgbrain-cfgpath-missing-'), 'not-mounted');
+    const configPath = join(missingParent, 'config.json');
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const fileConfig = loadFileConfig(configPath);
+    expect(() => ensureDataDir(fileConfig, configPath)).not.toThrow();
+
+    expect(existsSync(missingParent)).toBe(false);
+    expect(existsSync(join(dataDir, 'config.json'))).toBe(false);
+    const events = warnSpy.mock.calls.map((call: unknown[]) => JSON.parse(String(call[0])) as Record<string, unknown>);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ event: 'config_write_skipped', config_path: configPath, code: 'ENOENT' });
+  });
+
+  it('still fails fast when the default data-directory config cannot be written', () => {
+    const dataDir = tempDir('bhgbrain-cfgpath-data-');
+    process.env.BHGBRAIN_DATA_DIR = dataDir;
+
+    const fileConfig = loadFileConfig();
+    vi.mocked(writeFileSync).mockImplementation(() => {
+      throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    });
+
+    expect(() => ensureDataDir(fileConfig)).toThrow(/permission denied/);
   });
 });
