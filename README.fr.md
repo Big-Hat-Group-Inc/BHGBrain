@@ -228,12 +228,21 @@ bhgbrain --help
 
 ## Configuration
 
-BHGBrain charge sa configuration depuis :
+BHGBrain résout son fichier de configuration dans cet ordre :
 
-- **Windows :** `%LOCALAPPDATA%\BHGBrain\config.json`
-- **Linux/macOS :** `~/.bhgbrain/config.json`
+1. **`--config=<chemin>`**, lorsqu'il est passé au serveur (`node dist/index.js --config=/chemin/vers/config.json`).
+2. **`$BHGBRAIN_DATA_DIR/config.json`**, lorsque la variable d'environnement `BHGBRAIN_DATA_DIR` est définie — dans Docker, il s'agit de **`/data/config.json`** (sur le montage bind de l'hôte du [guide VM Azure](docs/deploy-azure-vm-tailscale.md), `/opt/bhgbrain/data/config.json`).
+3. **Valeur par défaut de la plateforme**, lorsqu'aucun des deux n'est défini :
+   - **Windows :** `%LOCALAPPDATA%\BHGBrain\config.json`
+   - **Linux/macOS :** `~/.bhgbrain/config.json`
 
-Le fichier est créé automatiquement au premier démarrage avec toutes les valeurs par défaut appliquées. Modifiez-le pour personnaliser le comportement. Vous pouvez également passer un chemin de configuration personnalisé avec `--config=<chemin>` au démarrage du serveur.
+Le fichier est créé automatiquement au premier démarrage avec toutes les valeurs par défaut appliquées. Modifiez-le pour personnaliser le comportement et redémarrez le processus : le serveur et la CLI lisent le même fichier dans lequel ils écrivent, donc dans un conteneur (ou partout où `BHGBRAIN_DATA_DIR` est défini), les modifications de `$BHGBRAIN_DATA_DIR/config.json` prennent effet au redémarrage. Lorsque `--config=<chemin>` est utilisé, le serveur n'écrit jamais un second `config.json` dans le répertoire de données ; si ce fichier est sur un montage en lecture seule, la résolution de `device.id` reste en mémoire et le démarrage journalise `config_write_skipped`.
+
+Pour vérifier quel fichier un serveur en cours d'exécution a chargé et quels paramètres d'embedding ont pris effet, inspectez l'événement de log `startup` (`config_path`, `embedding_provider`, `embedding_model`, `embedding_dimensions`) :
+
+```bash
+docker compose logs bhgbrain | grep '"event":"startup"'
+```
 
 ### Référence complète de la configuration
 
@@ -4699,7 +4708,7 @@ tout de même une valeur par défaut sensée pour une image d'exécution.
 
 ### Variables d'environnement Docker
 
-Ces variables `BHGBRAIN_*` remplacent les valeurs de `config.json` lorsqu'elles sont définies :
+Ces variables `BHGBRAIN_*` remplacent les valeurs de `/data/config.json` (`$BHGBRAIN_DATA_DIR/config.json`) lorsqu'elles sont définies. Tout autre paramètre — comme `embedding.provider`, `embedding.azure.resource_name`, `llm.base_url` ou `security.expose_admin_tools` — ne peut être défini que dans le fichier : modifiez `/data/config.json` et redémarrez le conteneur.
 
 | Variable | Champ de config | Défaut dans le conteneur | Description |
 |----------|-------------|---------------------|-------------|
@@ -4716,7 +4725,7 @@ Plus les variables d'exécution existantes : `OPENAI_API_KEY`, `BHGBRAIN_TOKEN`,
 
 ### Volume
 
-Le volume `/data` persiste la base de données SQLite, le `config.json` résolu, et les sauvegardes entre les redémarrages du conteneur. Cela correspond à `BHGBRAIN_DATA_DIR`.
+Le volume `/data` (`BHGBRAIN_DATA_DIR`) persiste la base de données SQLite (`brain.db`), `config.json`, les sauvegardes (`backups/`) et le jeton bearer généré (`bhgbrain-token`) entre les redémarrages du conteneur. Comme l'image ne passe pas `--config`, **`/data/config.json`** est à la fois écrit au premier démarrage et lu à chaque démarrage suivant — modifiez `/data/config.json` (via un montage bind de l'hôte comme `/opt/bhgbrain/data/config.json`, ou à l'intérieur du conteneur) et redémarrez le conteneur pour que les paramètres du fichier prennent effet.
 
 ### Amorçage au premier démarrage
 

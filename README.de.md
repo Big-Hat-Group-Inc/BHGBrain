@@ -228,12 +228,21 @@ bhgbrain --help
 
 ## Konfiguration
 
-BHGBrain lädt seine Konfiguration aus:
+BHGBrain ermittelt seine Konfigurationsdatei in dieser Reihenfolge:
 
-- **Windows:** `%LOCALAPPDATA%\BHGBrain\config.json`
-- **Linux/macOS:** `~/.bhgbrain/config.json`
+1. **`--config=<Pfad>`**, wenn er beim Serverstart angegeben wird (`node dist/index.js --config=/pfad/zur/config.json`).
+2. **`$BHGBRAIN_DATA_DIR/config.json`**, wenn die Umgebungsvariable `BHGBRAIN_DATA_DIR` gesetzt ist — in Docker ist das **`/data/config.json`** (beim Host-Bind-Mount des [Azure-VM-Leitfadens](docs/deploy-azure-vm-tailscale.md): `/opt/bhgbrain/data/config.json`).
+3. **Plattformstandard**, wenn weder noch gesetzt ist:
+   - **Windows:** `%LOCALAPPDATA%\BHGBrain\config.json`
+   - **Linux/macOS:** `~/.bhgbrain/config.json`
 
-Die Datei wird beim ersten Start automatisch mit allen Standardwerten erstellt. Bearbeiten Sie sie, um das Verhalten anzupassen. Sie können beim Serverstart auch einen benutzerdefinierten Konfigurationspfad mit `--config=<Pfad>` angeben.
+Die Datei wird beim ersten Start automatisch mit allen Standardwerten erstellt. Bearbeiten Sie sie, um das Verhalten anzupassen, und starten Sie den Prozess neu: Server und CLI lesen dieselbe Datei, in die sie schreiben, sodass Änderungen an `$BHGBRAIN_DATA_DIR/config.json` in einem Container (oder überall dort, wo `BHGBRAIN_DATA_DIR` gesetzt ist) nach einem Neustart wirksam werden. Bei Verwendung von `--config=<Pfad>` schreibt der Server niemals eine zweite `config.json` in das Datenverzeichnis; befindet sich diese Datei auf einem schreibgeschützten Mount, bleibt die `device.id`-Auflösung im Speicher und der Start protokolliert `config_write_skipped`.
+
+Um zu prüfen, welche Datei ein laufender Server geladen hat und welche Embedding-Einstellungen wirksam wurden, sehen Sie sich das `startup`-Logereignis an (`config_path`, `embedding_provider`, `embedding_model`, `embedding_dimensions`):
+
+```bash
+docker compose logs bhgbrain | grep '"event":"startup"'
+```
 
 ### Vollständige Konfigurationsreferenz
 
@@ -4696,7 +4705,7 @@ Voreinstellung für ein Laufzeit-Image.
 
 ### Docker-Umgebungsvariablen
 
-Diese `BHGBRAIN_*`-Umgebungsvariablen überschreiben, wenn gesetzt, Werte aus `config.json`:
+Diese `BHGBRAIN_*`-Umgebungsvariablen überschreiben, wenn gesetzt, Werte aus `/data/config.json` (`$BHGBRAIN_DATA_DIR/config.json`). Alle anderen Einstellungen — etwa `embedding.provider`, `embedding.azure.resource_name`, `llm.base_url` oder `security.expose_admin_tools` — existieren nur in der Datei: Bearbeiten Sie `/data/config.json` und starten Sie den Container neu.
 
 | Variable | Config-Feld | Standard im Container | Beschreibung |
 |----------|-------------|---------------------|-------------|
@@ -4713,7 +4722,7 @@ Zusätzlich die bestehenden Laufzeit-Variablen: `OPENAI_API_KEY`, `BHGBRAIN_TOKE
 
 ### Volume
 
-Das `/data`-Volume speichert die SQLite-Datenbank, das aufgelöste `config.json` und Sicherungen dauerhaft über Container-Neustarts hinweg. Dies wird über `BHGBRAIN_DATA_DIR` abgebildet.
+Das `/data`-Volume (`BHGBRAIN_DATA_DIR`) speichert die SQLite-Datenbank (`brain.db`), `config.json`, Sicherungen (`backups/`) und das generierte Bearer-Token (`bhgbrain-token`) dauerhaft über Container-Neustarts hinweg. Da das Image kein `--config` übergibt, wird **`/data/config.json`** beim ersten Start geschrieben und bei jedem weiteren Start gelesen — bearbeiten Sie `/data/config.json` (über einen Host-Bind-Mount wie `/opt/bhgbrain/data/config.json` oder im Container) und starten Sie den Container neu, damit dateibasierte Einstellungen wirksam werden.
 
 ### Bootstrap beim ersten Start
 

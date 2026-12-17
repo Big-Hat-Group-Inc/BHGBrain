@@ -173,10 +173,19 @@ describe('feature', () => {
 ## Configuration System
 
 - **Schema**: Zod validation with defaults (`src/config/index.ts`)
-- **Format**: JSON at `{data_dir}/config.json`
-- **Location**: Platform-specific data directories
-  - Windows: `%LOCALAPPDATA%\BHGBrain`
-  - Unix: `~/.bhgbrain`
+- **Format**: JSON (`config.json`)
+- **Path resolution** (`resolveConfigPath`; `fix-container-config-path` / BIG-1277):
+  1. `--config=<path>`, when passed to the server. `ensureDataDir(config, configPath)`
+     writes only to that file — never a second `config.json` in the data directory —
+     and skips persistence with a `config_write_skipped` warning if the explicit
+     target (or its parent mount) is missing or read-only.
+  2. `$BHGBRAIN_DATA_DIR/config.json` when `BHGBRAIN_DATA_DIR` is set (in Docker:
+     `/data/config.json`; on the Azure VM host: `/opt/bhgbrain/data/config.json`).
+  3. Platform default: `%LOCALAPPDATA%\BHGBrain\config.json` (Windows) or
+     `~/.bhgbrain/config.json` (Linux/macOS).
+  `loadFileConfig`/`loadConfig` and `ensureDataDir` always resolve the same file,
+  in both the server and the CLI. The server's `startup` log event records
+  `config_path`, `embedding_provider`, `embedding_model`, and `embedding_dimensions`.
 
 ### Config vs. environment
 

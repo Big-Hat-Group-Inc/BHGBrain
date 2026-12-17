@@ -226,12 +226,21 @@ bhgbrain --help
 
 ## 配置
 
-BHGBrain 从以下位置加载配置文件：
+BHGBrain 按以下顺序解析配置文件：
 
-- **Windows：** `%LOCALAPPDATA%\BHGBrain\config.json`
-- **Linux/macOS：** `~/.bhgbrain/config.json`
+1. **`--config=<path>`**：启动服务器时传入（`node dist/index.js --config=/path/to/config.json`）。
+2. **`$BHGBRAIN_DATA_DIR/config.json`**：设置了 `BHGBRAIN_DATA_DIR` 环境变量时——在 Docker 中即 **`/data/config.json`**（在 [Azure 虚拟机指南](docs/deploy-azure-vm-tailscale.md) 的主机绑定挂载上为 `/opt/bhgbrain/data/config.json`）。
+3. **平台默认路径**：两者都未设置时：
+   - **Windows：** `%LOCALAPPDATA%\BHGBrain\config.json`
+   - **Linux/macOS：** `~/.bhgbrain/config.json`
 
-该文件在首次运行时自动创建，并应用所有默认值。你可以编辑它以自定义行为。启动服务器时也可通过 `--config=<path>` 指定自定义配置文件路径。
+该文件在首次运行时自动创建，并应用所有默认值。编辑它以自定义行为并重启进程：服务器和 CLI 读取与写入的是同一个文件，因此在容器中（或任何设置了 `BHGBRAIN_DATA_DIR` 的环境中），对 `$BHGBRAIN_DATA_DIR/config.json` 的修改会在重启后生效。使用 `--config=<path>` 时，服务器绝不会在数据目录中写入第二个 `config.json`；如果该文件位于只读挂载上，`device.id` 解析仅保留在内存中，启动时会记录 `config_write_skipped`。
+
+要检查运行中的服务器加载了哪个文件以及哪些嵌入设置已生效，请查看 `startup` 日志事件（`config_path`、`embedding_provider`、`embedding_model`、`embedding_dimensions`）：
+
+```bash
+docker compose logs bhgbrain | grep '"event":"startup"'
+```
 
 ### 完整配置参考
 
@@ -4341,7 +4350,7 @@ curl http://localhost:3721/health/live
 
 ### Docker 环境变量
 
-以下 `BHGBRAIN_*` 环境变量在设置时会覆盖 `config.json` 中的值：
+以下 `BHGBRAIN_*` 环境变量在设置时会覆盖 `/data/config.json`（`$BHGBRAIN_DATA_DIR/config.json`）中的值。其他所有设置——例如 `embedding.provider`、`embedding.azure.resource_name`、`llm.base_url` 或 `security.expose_admin_tools`——只能通过文件配置：请编辑 `/data/config.json` 并重启容器。
 
 | 变量 | 配置字段 | 容器内默认值 | 说明 |
 |----------|-------------|---------------------|-------------|
@@ -4358,7 +4367,7 @@ curl http://localhost:3721/health/live
 
 ### 卷
 
-`/data` 卷在容器重启之间持久化 SQLite 数据库、解析后的 `config.json` 和备份。它对应 `BHGBRAIN_DATA_DIR`。
+`/data` 卷（`BHGBRAIN_DATA_DIR`）在容器重启之间持久化 SQLite 数据库（`brain.db`）、`config.json`、备份（`backups/`）和生成的 bearer 令牌（`bhgbrain-token`）。由于镜像未传入 `--config`，**`/data/config.json`** 既在首次启动时写入，也在之后每次启动时读取——请编辑 `/data/config.json`（通过主机绑定挂载如 `/opt/bhgbrain/data/config.json`，或在容器内编辑）并重启容器，使文件中的设置生效。
 
 ### 首次运行时的引导
 

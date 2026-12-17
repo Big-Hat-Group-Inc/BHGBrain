@@ -238,12 +238,21 @@ bhgbrain --help
 
 ## Configuration
 
-BHGBrain loads its configuration from:
+BHGBrain resolves its configuration file in this order:
 
-- **Windows:** `%LOCALAPPDATA%\BHGBrain\config.json`
-- **Linux/macOS:** `~/.bhgbrain/config.json`
+1. **`--config=<path>`**, when passed to the server (`node dist/index.js --config=/path/to/config.json`).
+2. **`$BHGBRAIN_DATA_DIR/config.json`**, when the `BHGBRAIN_DATA_DIR` environment variable is set — in Docker this is **`/data/config.json`** (on the [Azure VM guide](docs/deploy-azure-vm-tailscale.md)'s host bind mount, `/opt/bhgbrain/data/config.json`).
+3. **Platform default**, when neither is set:
+   - **Windows:** `%LOCALAPPDATA%\BHGBrain\config.json`
+   - **Linux/macOS:** `~/.bhgbrain/config.json`
 
-The file is created automatically on first run with all defaults applied. Edit it to customise behaviour. You can also pass a custom config path with `--config=<path>` when starting the server.
+The file is created automatically on first run with all defaults applied. Edit it to customise behaviour and restart the process: the server and CLI read the same file they write to, so in a container (or anywhere `BHGBRAIN_DATA_DIR` is set) edits to `$BHGBRAIN_DATA_DIR/config.json` take effect on restart. When `--config=<path>` is used, the server never writes a second `config.json` into the data directory; if that file is on a read-only mount, `device.id` resolution stays in memory and startup logs `config_write_skipped`.
+
+To check which file a running server loaded and which embedding settings took effect, inspect the `startup` log event (`config_path`, `embedding_provider`, `embedding_model`, `embedding_dimensions`):
+
+```bash
+docker compose logs bhgbrain | grep '"event":"startup"'
+```
 
 ### Full Configuration Reference
 
@@ -4671,7 +4680,7 @@ environment, container or not — but it's a sane default for a runtime image re
 
 ### Docker Environment Variables
 
-These `BHGBRAIN_*` env vars override values from `config.json` when set:
+These `BHGBRAIN_*` env vars override values from `/data/config.json` (`$BHGBRAIN_DATA_DIR/config.json`) when set. Every other setting — such as `embedding.provider`, `embedding.azure.resource_name`, `llm.base_url`, or `security.expose_admin_tools` — is file-only: edit `/data/config.json` and restart the container.
 
 | Variable | Config field | Default in container | Description |
 |----------|-------------|---------------------|-------------|
@@ -4688,7 +4697,7 @@ Plus the existing runtime variables: `OPENAI_API_KEY`, `BHGBRAIN_TOKEN`, `QDRANT
 
 ### Volume
 
-The `/data` volume persists the SQLite database, resolved `config.json`, and backups across container restarts. This maps to `BHGBRAIN_DATA_DIR`.
+The `/data` volume (`BHGBRAIN_DATA_DIR`) persists the SQLite database (`brain.db`), `config.json`, backups (`backups/`), and the generated bearer token (`bhgbrain-token`) across container restarts. Because the image does not pass `--config`, **`/data/config.json`** is both written on first boot and read on every subsequent start — edit `/data/config.json` (through a host bind mount such as `/opt/bhgbrain/data/config.json`, or inside the container) and restart the container for file-only settings to take effect.
 
 ### Bootstrap on First Run
 
