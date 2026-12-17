@@ -181,6 +181,20 @@ describe('executeSingleLlmRequest', () => {
       url: 'https://example.test/x', headers: {}, body: {}, timeoutMs: 5,
     })).rejects.toMatchObject({ name: 'AbortError' });
   });
+
+  it('bounds token acquisition by the deadline when the provider never settles', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(executeSingleLlmRequest({
+      url: 'https://example.test/x',
+      headers: {},
+      body: {},
+      timeoutMs: 10,
+      tokenProvider: { getToken: () => new Promise<string>(() => { /* never settles */ }) },
+    })).rejects.toThrow('Entra token acquisition timed out after 10ms');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });
 
 describe('executeLlmRequest', () => {
@@ -451,6 +465,22 @@ describe('executeLlmRequest', () => {
       expect((err as LlmRequestError).code).toBe('client_error');
       expect((err as LlmRequestError).message).not.toContain('super-secret-entra-token');
       expect((err as LlmRequestError).message).toContain('Test API error 401');
+    });
+
+    it('bounds token acquisition by the attempt deadline and reaches retry handling when the provider never settles', async () => {
+      const fetchMock = vi.fn(async () => new Response('unused', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const tokenProvider = { getToken: vi.fn(() => new Promise<string>(() => { /* never settles */ })) };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        timeoutMs: 10,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 2, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'timeout', retryable: true });
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(tokenProvider.getToken).toHaveBeenCalledTimes(2);
     });
   });
 });

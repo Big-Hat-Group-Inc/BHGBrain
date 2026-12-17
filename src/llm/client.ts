@@ -12,10 +12,11 @@ import type { LlmTokenProvider } from './token-provider.js';
  * headers arrived, so a provider that stalled mid-body never tripped a
  * breaker. Every one of those call sites now goes through
  * `executeLlmRequest` below, which owns the complete attempt lifecycle: the
- * abort timer stays armed through `fetch`, body consumption, and the
- * caller's own response validator, and only clears in `finally` once all of
- * that has settled — so a post-header stall aborts and is recorded as a
- * breaker failure, not a silent breaker success. See design.md Decision #1.
+ * abort timer stays armed through token resolution (entra mode), `fetch`,
+ * body consumption, and the caller's own response validator, and only clears
+ * in `finally` once all of that has settled — so a post-header stall aborts
+ * and is recorded as a breaker failure, not a silent breaker success. See
+ * design.md Decision #1.
  */
 
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1';
@@ -83,6 +84,9 @@ export interface LlmRequestOptions<T> {
    * non-credential headers. Resolving per attempt (the provider caches, so
    * this is cheap) means a retry that outlives a token's remaining lifetime
    * picks up a refreshed token instead of re-sending an expired one.
+   * Acquisition is bounded by the same per-attempt deadline as the request
+   * itself: a stalled identity endpoint rejects as a retryable `timeout`
+   * instead of pending forever.
    */
   tokenProvider?: LlmTokenProvider;
   /**
@@ -187,10 +191,55 @@ function toTokenAcquisitionError(err: unknown, errorPrefix: string): LlmRequestE
   return new LlmRequestError(message, 'client_error', false);
 }
 
-async function resolveToken(tokenProvider: LlmTokenProvider, errorPrefix: string): Promise<string> {
+/**
+ * Races `promise` against `signal`: rejects with `onAbort()` the moment the
+ * signal fires (or immediately if it already has), bounding work whose
+ * underlying API takes no `AbortSignal` — here `LlmTokenProvider.getToken()`.
+ * The abandoned promise stays observed, so a late rejection from the stalled
+ * operation can never surface as an unhandled rejection.
+ */
+function withAbortDeadline<T>(promise: Promise<T>, signal: AbortSignal, onAbort: () => Error): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(onAbort());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbortEvent = () => reject(onAbort());
+    signal.addEventListener('abort', onAbortEvent, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbortEvent);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbortEvent);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * Resolves a token bounded by the attempt deadline. The provider's
+ * `getToken()` takes no signal, so without the race a slow or stalled
+ * identity endpoint would keep the attempt pending past `timeoutMs` and the
+ * retry loop could never start; the stall instead surfaces as the same
+ * retryable `timeout` classification as an aborted `fetch`.
+ */
+async function resolveToken(
+  tokenProvider: LlmTokenProvider,
+  errorPrefix: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<string> {
+  const timeoutError = new LlmRequestError(
+    `${errorPrefix} Entra token acquisition timed out after ${timeoutMs}ms`,
+    'timeout',
+    true,
+  );
   try {
-    return await tokenProvider.getToken();
+    return await withAbortDeadline(tokenProvider.getToken(), signal, () => timeoutError);
   } catch (err) {
+    if (err === timeoutError) throw err;
     throw toTokenAcquisitionError(err, errorPrefix);
   }
 }
@@ -200,11 +249,11 @@ async function resolveToken(tokenProvider: LlmTokenProvider, errorPrefix: string
  * `Authorization` header and overrides whatever the caller supplied, so a
  * stale caller-built credential header can never leak through.
  */
-async function resolveRequestHeaders<T>(options: LlmRequestOptions<T>): Promise<Record<string, string>> {
+async function resolveRequestHeaders<T>(options: LlmRequestOptions<T>, signal: AbortSignal): Promise<Record<string, string>> {
   if (!options.tokenProvider) {
     return options.headers;
   }
-  const token = await resolveToken(options.tokenProvider, options.errorPrefix);
+  const token = await resolveToken(options.tokenProvider, options.errorPrefix, signal, options.timeoutMs);
   return { ...options.headers, Authorization: `Bearer ${token}` };
 }
 
@@ -276,7 +325,7 @@ async function attemptOnce<T>(options: LlmRequestOptions<T>): Promise<T> {
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
 
   try {
-    const headers = await resolveRequestHeaders(options);
+    const headers = await resolveRequestHeaders(options, controller.signal);
 
     let response: Response;
     try {
@@ -397,12 +446,16 @@ export async function executeSingleLlmRequest(options: LlmSingleRequestOptions):
   // embedding health probe catches everything and reports `degraded`.
   let headers = options.headers;
   if (options.tokenProvider) {
+    const timeoutError = new Error(`Entra token acquisition timed out after ${options.timeoutMs}ms`);
+    let token: string;
     try {
-      headers = { ...options.headers, Authorization: `Bearer ${await options.tokenProvider.getToken()}` };
+      token = await withAbortDeadline(options.tokenProvider.getToken(), controller.signal, () => timeoutError);
     } catch (err) {
       clearTimeout(timeoutId);
+      if (err === timeoutError) throw err;
       throw new Error(`Entra token acquisition failed: ${errorMessage(err).slice(0, 200)}`);
     }
+    headers = { ...options.headers, Authorization: `Bearer ${token}` };
   }
 
   return fetch(options.url, {
