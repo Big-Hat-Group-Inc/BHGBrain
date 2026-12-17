@@ -45,4 +45,4 @@
 ## 8. Release
 
 - [x] 8.1 `npm run lint` (tsc src + tests, eslint) and `npm test` green; `npm ci` reproduces the lockfile.
-- [ ] 8.2 Version bump (minor) via `npm version` in a clean-tree release commit mentioning BIG-1281.
+- [x] 8.2 Version bump (minor) via `npm version` in a clean-tree release commit mentioning BIG-1281.
