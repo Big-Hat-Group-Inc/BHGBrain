@@ -229,3 +229,52 @@ describe('warnIfExtractionDegraded', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 });
+
+describe('entra mode (add-entra-auth-for-foundry)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.BHGBRAIN_EXTRACTION_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  function createEntraConfig(): BrainConfig {
+    return {
+      ...createConfig(),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+    } as unknown as BrainConfig;
+  }
+
+  it('createExtractionProvider returns a live provider with no key env var configured', () => {
+    const provider = createExtractionProvider(createEntraConfig(), {
+      tokenProvider: { getToken: async () => 'entra-token' },
+    });
+    expect(provider).toBeInstanceOf(LlmExtractionProvider);
+  });
+
+  it('sends Authorization: Bearer <token> against llm.base_url without reading the extraction key', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => chatResponse(withCandidates([
+      { content: 'one fact' },
+    ])));
+    vi.stubGlobal('fetch', fetchMock);
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const provider = new LlmExtractionProvider(
+      createEntraConfig(),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      tokenProvider,
+    );
+    await expect(provider.extractCandidates('content')).resolves.toEqual([{ content: 'one fact' }]);
+
+    expect(tokenProvider.getToken).toHaveBeenCalled();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('https://test-resource.openai.azure.com/openai/v1/chat/completions');
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+});

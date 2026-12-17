@@ -8,6 +8,7 @@ import {
   resolveLlmBaseUrl,
   resolveLlmRetryConfig,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 /**
  * LLM-backed summarization provider interface. `summarize` never resolves
@@ -36,7 +37,10 @@ function truncate(text: string, maxLen: number): string {
  * optionally routed through a `CircuitBreaker`.
  */
 export class OpenAISummarizationProvider implements SummarizationProvider {
-  private readonly apiKey: string;
+  // Exactly one of apiKey (api-key mode) / tokenProvider (llm.auth "entra")
+  // is set; entra mode never reads the summarization key env var.
+  private readonly apiKey: string | undefined;
+  private readonly tokenProvider: LlmTokenProvider | undefined;
   private readonly model: string;
   private readonly timeoutMs: number;
   private readonly baseUrl: string;
@@ -44,11 +48,13 @@ export class OpenAISummarizationProvider implements SummarizationProvider {
 
   constructor(
     config: BrainConfig,
-    apiKey: string,
+    apiKey: string | undefined,
     private readonly breaker?: CircuitBreaker,
     private readonly metrics?: MetricsCollector,
+    tokenProvider?: LlmTokenProvider,
   ) {
     this.apiKey = apiKey;
+    this.tokenProvider = tokenProvider;
     this.model = config.pipeline.summarization_model;
     this.timeoutMs = config.pipeline.summarization_timeout_ms;
     this.baseUrl = resolveLlmBaseUrl(config.llm?.base_url);
@@ -71,12 +77,15 @@ export class OpenAISummarizationProvider implements SummarizationProvider {
   // capped-jitter retry as every other migrated chat feature. The breaker
   // now wraps the whole retry loop (one outcome per `summarize()` call).
   private async callChatCompletion(content: string, maxLen: number): Promise<string> {
+    // Entra mode: no caller-built Authorization header — the boundary sets
+    // the bearer token per attempt from the token provider.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
     return executeLlmRequest({
       url: `${this.baseUrl}/chat/completions`,
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: {
         model: this.model,
         messages: [
@@ -89,6 +98,7 @@ export class OpenAISummarizationProvider implements SummarizationProvider {
       breaker: this.breaker,
       useBreaker: this.breaker !== undefined,
       errorPrefix: 'Summarization',
+      tokenProvider: this.tokenProvider,
       parseResponse: async response => extractChatMessageContent(response, 'Summarization'),
     });
   }
@@ -133,10 +143,23 @@ function resolveSummarizationApiKey(config: BrainConfig): string | undefined {
  */
 export function createSummarizationProvider(
   config: BrainConfig,
-  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector },
+  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; tokenProvider?: LlmTokenProvider },
 ): SummarizationProvider | undefined {
   if (!config.pipeline.summarization_enabled) {
     return undefined;
+  }
+
+  // add-entra-auth-for-foundry: with llm.auth "entra" the summarization key
+  // env var is not read at all; the boundary authenticates with the
+  // managed-identity token instead.
+  if (config.llm?.auth === 'entra') {
+    return new OpenAISummarizationProvider(
+      config,
+      undefined,
+      options?.breaker,
+      options?.metrics,
+      options?.tokenProvider ?? getEntraTokenProvider(config.entra),
+    );
   }
 
   const apiKey = resolveSummarizationApiKey(config);

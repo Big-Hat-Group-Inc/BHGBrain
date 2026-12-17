@@ -5,14 +5,20 @@
 
 .DESCRIPTION
     Updates the BHGBrain config.json to use the `azure-foundry` embedding provider
-    and (unless -SkipEnv) persists the API key to the AZURE_FOUNDRY_API_KEY user
-    environment variable.
+    and (unless -SkipEnv, and only for -AuthMode api-key) persists the API key
+    to the AZURE_FOUNDRY_API_KEY user environment variable.
 
     Sets, under embedding:
       provider    = azure-foundry
       model       = <Model>
       dimensions  = <Dimensions>
-      azure       = { resource_name = <ResourceName>, api_key_env = <ApiKeyEnv> }
+      azure       = { resource_name = <ResourceName>, api_key_env = <ApiKeyEnv>,
+                    auth = <AuthMode> }
+
+    With -AuthMode entra (keyless), no key is persisted and the managed
+    identity of the machine running BHGBrain must hold the 'Cognitive Services
+    OpenAI User' role on the account (see Deploy-AzureFoundry.ps1
+    -ManagedIdentityPrincipalId).
 
     The resource_name is the `<name>.openai.azure.com` subdomain == your Azure
     account name. These values must match the deployment created by
@@ -29,9 +35,13 @@
 
 .PARAMETER ApiKey
     The Azure key. Persisted to the env var named by -ApiKeyEnv unless -SkipEnv.
+    Not used (and not required) with -AuthMode entra.
 
 .PARAMETER ApiKeyEnv
     Name of the env var BHGBrain reads the key from. Default: AZURE_FOUNDRY_API_KEY
+
+.PARAMETER AuthMode
+    "api-key" (default) or "entra" (managed-identity token; no key persisted).
 
 .PARAMETER ConfigPath
     Path to config.json. Default: %LOCALAPPDATA%\BHGBrain\config.json
@@ -41,6 +51,9 @@
 
 .EXAMPLE
     ./Set-BhgBrainAzureConfig.ps1 -ResourceName bhgbrain-foundry -ApiKey $key
+
+.EXAMPLE
+    ./Set-BhgBrainAzureConfig.ps1 -ResourceName bhgbrain-foundry -AuthMode entra
 #>
 [CmdletBinding()]
 param(
@@ -49,6 +62,8 @@ param(
     [int]$Dimensions    = 1536,
     [string]$ApiKey,
     [string]$ApiKeyEnv  = 'AZURE_FOUNDRY_API_KEY',
+    [ValidateSet('api-key', 'entra')]
+    [string]$AuthMode   = 'api-key',
     [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA 'BHGBrain\config.json'),
     [switch]$SkipEnv
 )
@@ -79,7 +94,7 @@ $cfg.embedding.provider   = 'azure-foundry'
 $cfg.embedding.model      = $Model
 $cfg.embedding.dimensions = $Dimensions
 
-$azure = [PSCustomObject]@{ resource_name = $ResourceName; api_key_env = $ApiKeyEnv }
+$azure = [PSCustomObject]@{ resource_name = $ResourceName; api_key_env = $ApiKeyEnv; auth = $AuthMode }
 if ($cfg.embedding.PSObject.Properties.Name -contains 'azure') {
     $cfg.embedding.azure = $azure
 } else {
@@ -93,8 +108,12 @@ Write-Host "  embedding.model              = $Model"
 Write-Host "  embedding.dimensions         = $Dimensions"
 Write-Host "  embedding.azure.resource_name= $ResourceName"
 Write-Host "  embedding.azure.api_key_env  = $ApiKeyEnv"
+Write-Host "  embedding.azure.auth         = $AuthMode"
 
-if ($SkipEnv) {
+if ($AuthMode -eq 'entra') {
+    Write-Host "Auth mode 'entra': no API key persisted; the managed identity needs" -ForegroundColor Green
+    Write-Host "'Cognitive Services OpenAI User' on the account (Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId)." -ForegroundColor Green
+} elseif ($SkipEnv) {
     Write-Host "Skipping env var (--SkipEnv). Set $ApiKeyEnv yourself before starting BHGBrain." -ForegroundColor Yellow
 } elseif ($ApiKey) {
     [System.Environment]::SetEnvironmentVariable($ApiKeyEnv, $ApiKey, 'User')

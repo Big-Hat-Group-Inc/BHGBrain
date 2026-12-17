@@ -11,6 +11,7 @@ import {
   LlmRequestError,
   type LlmRetryConfig,
 } from '../llm/client.js';
+import type { LlmTokenProvider } from '../llm/token-provider.js';
 
 function isMissingCredentialError(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith('Missing environment variable: ');
@@ -322,7 +323,7 @@ export function warnIfEmbeddingDegraded(
 
 export function createEmbeddingProvider(
   config: BrainConfig,
-  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector },
+  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; tokenProvider?: LlmTokenProvider },
 ): EmbeddingProvider {
   switch (config.embedding.provider) {
     case 'openai':
@@ -336,7 +337,7 @@ export function createEmbeddingProvider(
       }
     case 'azure-foundry':
       try {
-        return new AzureFoundryEmbeddingProvider(config, options?.breaker, options?.metrics);
+        return new AzureFoundryEmbeddingProvider(config, options?.breaker, options?.metrics, options?.tokenProvider);
       } catch (error) {
         if (isMissingCredentialError(error)) {
           return new DegradedEmbeddingProvider(config);

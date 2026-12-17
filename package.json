@@ -1,6 +1,6 @@
 {
   "name": "@kkaminsk/bhgbrain",
-  "version": "1.36.1",
+  "version": "1.37.0",
   "description": "Persistent, vector-backed memory for MCP clients",
   "type": "module",
   "main": "dist/index.js",
@@ -50,6 +50,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "@azure/identity": "^4.14.1",
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.5.0",
     "@qdrant/js-client-rest": "~1.19.0",

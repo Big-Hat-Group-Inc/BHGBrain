@@ -174,7 +174,7 @@ This Azure provider should align with those patterns unless the spec explicitly 
 
 This change does **not** include:
 
-- Entra ID authentication for embeddings,
+- Entra ID authentication for embeddings (superseded for the "entra" credential mode by add-entra-auth-for-foundry, BIG-1281),
 - multi-provider federation or provider-per-collection routing,
 - marketplace/Cohere embedding support,
 - deployment-scoped endpoint support,
@@ -754,7 +754,7 @@ If a shared OpenAI-compatible helper or base class is extracted, add it under `s
 
 ## 17. Out of Scope
 
-- Entra ID authentication for embeddings
+- Entra ID authentication for embeddings (superseded for the "entra" credential mode by add-entra-auth-for-foundry, BIG-1281)
 - Marketplace / Cohere embedding providers  
 - Deployment-scoped Azure endpoint support
 - `services.ai.azure.com` as a first-class configured base domain
@@ -772,7 +772,7 @@ Based on the implementation, potential areas for future enhancement include:
 - Sharing common OpenAI-compatible request logic between `OpenAIEmbeddingProvider` and `AzureFoundryEmbeddingProvider`
 - Client-side token counting to pre-validate input lengths before sending requests
 - Enhanced metrics collection with provider-specific labeling
-- Entra ID authentication option
+- Entra ID authentication option (delivered by add-entra-auth-for-foundry, BIG-1281)
 - Support for additional Azure embedding models
 
 However, these are beyond the scope of this specification.

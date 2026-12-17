@@ -200,7 +200,7 @@ Setzen Sie `qdrant.mode` in Ihrer Konfiguration auf `external` und verweisen Sie
 }
 ```
 
-Für Azure ist `embedding.model` der stromabwärts gesendete Deployment-Name, nicht die öffentliche Modellfamilien-Bezeichnung. Azure-Anmeldedaten werden beim Start einmalig aus `AZURE_FOUNDRY_API_KEY` geladen; eine Rotation dieses Geheimnisses erfordert einen Neustart oder ein explizites Neuladen der Konfiguration.
+Für Azure ist `embedding.model` der stromabwärts gesendete Deployment-Name, nicht die öffentliche Modellfamilien-Bezeichnung. Standardmäßig werden die Azure-Anmeldedaten beim Start einmalig aus `AZURE_FOUNDRY_API_KEY` geladen; eine Rotation dieses Geheimnisses erfordert einen Neustart oder ein explizites Neuladen der Konfiguration. Alternativ kann `embedding.azure.auth` auf `"entra"` gesetzt werden, um Foundry mit einem Microsoft-Entra-Token einer Managed Identity aufzurufen — dann wird kein API-Schlüssel gespeichert oder gelesen (siehe [Azure Entra ID (Managed Identity)](#azure-entra-id-managed-identity) unten).
 
 `embedding.model` MUSS für **beide** Anbieter (`openai` und `azure-foundry`) eines der unterstützten Modelle sein — `text-embedding-ada-002`, `text-embedding-3-small` oder `text-embedding-3-large`. Dies wird beim Start erzwungen: Ein nicht unterstütztes oder falsch geschriebenes Modell (bzw. bei Azure ein Deployment-Name, der zu keiner unterstützten Modellfamilie passt) lässt die Konfigurationsvalidierung sofort mit einer Fehlermeldung fehlschlagen, die die unterstützten Modelle auflistet, statt stillschweigend Vektoren mit falscher Dimensionalität zu erzeugen.
 
@@ -270,6 +270,16 @@ docker compose logs bhgbrain | grep '"event":"startup"'
   // "Outbound AI Request Policy" weiter unten.
   "llm": {
     "base_url": "https://api.openai.com/v1",
+    // Authentifizierung aller Chat-Features gegen base_url:
+    // "api-key" (Standard) — jedes Feature löst seine eigene API-Schlüssel-
+    //   Umgebungsvariable genau wie in „Umgebungsvariablen" dokumentiert auf.
+    // "entra" — jedes Chat-Feature sendet stattdessen ein Microsoft-Entra-Token
+    //   der Managed Identity; die feature-spezifischen Schlüsselvariablen werden
+    //   nicht gelesen. base_url muss dann auf den /openai/v1-Endpunkt einer
+    //   Foundry-Ressource zeigen, und das Modell jedes aktivierten Features muss
+    //   ein Deployment-Name sein. Siehe den Abschnitt „entra" und
+    //   „Azure Entra ID (Managed Identity)" unten.
+    "auth": "api-key",
     "retry": {
       "max_attempts": 3,
       "backoff_ms": 200,
@@ -277,6 +287,20 @@ docker compose logs bhgbrain | grep '"event":"startup"'
       // Retry-After-Vorgabe eines Anbieters.
       "max_backoff_ms": 2000
     }
+  },
+
+  // Microsoft-Entra-Authentifizierung (Managed Identity) für Azure AI Foundry —
+  // verwendet, wenn embedding.azure.auth oder llm.auth "entra" ist. In diesem
+  // Modus wird kein API-Schlüssel gespeichert oder gelesen.
+  "entra": {
+    // Vom Tokenanbieter der Managed Identity angeforderter Scope. Der Standard
+    // wurde gegen den <Ressource>.openai.azure.com-Endpunkt bestätigt (der
+    // schlüssellose Leitfaden von Microsoft nennt https://ai.azure.com/.default,
+    // der für projektbezogene Foundry-Inferenzendpunkte gilt, nicht für diesen).
+    "scope": "https://cognitiveservices.azure.com/.default",
+    // Client-ID einer user-assigned Managed Identity; null (Standard) verwendet
+    // die system-assigned Identity.
+    "client_id": null
   },
 
   // Konfiguration des Einbettungsanbieters
@@ -322,8 +346,13 @@ docker compose logs bhgbrain | grep '"event":"startup"'
     "azure": {
       // Azure-Ressourcenname zur Konstruktion der Endpunkt-URL
       "resource_name": "my-foundry-resource",
-      // Name der Umgebungsvariable mit dem Azure-API-Schlüssel
-      "api_key_env": "AZURE_FOUNDRY_API_KEY"
+      // Name der Umgebungsvariable mit dem Azure-API-Schlüssel (wird bei
+      // auth "entra" nicht gelesen)
+      "api_key_env": "AZURE_FOUNDRY_API_KEY",
+      // Zugangsmodus: "api-key" (Standard) sendet den api-key-Header;
+      // "entra" sendet stattdessen ein Bearer-Token der Managed Identity,
+      // kein API-Schlüssel erforderlich. Siehe den Abschnitt „entra" oben.
+      "auth": "api-key"
     }
   },
 
@@ -786,6 +815,44 @@ docker compose logs bhgbrain | grep '"event":"startup"'
 }
 ```
 
+### Azure Entra ID (Managed Identity)
+
+BHGBrain kann Azure AI Foundry mit einem Microsoft-Entra-Token einer Managed
+Identity statt eines gespeicherten API-Schlüssels aufrufen. Das ist der
+schlüssellose Modus: nichts in der Umgebung bereitzustellen, nichts zu
+rotieren, und kein Schlüssel kann in Logs durchsickern. Er funktioniert für
+Embeddings und für jedes Chat-Feature.
+
+- **Embeddings:** `embedding.azure.auth` auf `"entra"` setzen. Der Anbieter
+  sendet `Authorization: Bearer <Token>` statt des `api-key`-Headers, und
+  `AZURE_FOUNDRY_API_KEY` wird nicht gelesen.
+- **Chat-Features** (Extraktion, Zusammenfassung, Rerank, Query-Expansion,
+  Widerspruchserkennung, Distillation): `llm.auth` auf `"entra"` setzen und
+  `llm.base_url` auf die Foundry-Ressource zeigen lassen, z. B.
+  `https://<resource_name>.openai.azure.com/openai/v1`. Jedes Chat-Feature
+  authentifiziert sich dann mit der Managed Identity statt seines
+  Feature-Schlüssels, und sein `model` muss einem Deployment-Namen auf dieser
+  Ressource entsprechen.
+- **Identität:** Der Maschine oder dem Container wird eine Managed Identity
+  benötigt (standardmäßig system-assigned; bei user-assigned `entra.client_id`
+  setzen) mit der Rolle **Cognitive Services OpenAI User** auf dem
+  Foundry-Konto. Der Token-Scope ist standardmäßig
+  `https://cognitiveservices.azure.com/.default` (`entra.scope`); Token werden
+  vor ihrem Ablauf erneuert.
+- **Fehler:** Eine fehlende Identität oder fehlende Rolle führt nie zum Absturz
+  des Servers — die `embedding`-Health-Komponente meldet `degraded`, und das
+  betroffene Feature fällt (oder degradiert) nach seinem eigenen Vertrag aus.
+  Weder Token, Schlüssel noch Authorization-Header erscheinen in Logs oder
+  Fehlermeldungen.
+- **Bereitstellung:** `scripts/azure/Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId <Objekt-ID> [-ChatModel <Modell>] [-DisableKeyAuth]`
+  weist die Rolle zu, stellt optional ein Chat-Modell bereit, kann das Konto
+  auf reine Entra-Authentifizierung umstellen und schreibt
+  `embedding.azure.auth: "entra"` in die `config.json` (kein Schlüssel
+  gespeichert). Siehe [`scripts/azure/README.md`](./scripts/azure/README.md).
+
+Mit den Standard-Modi `"api-key"` verhält sich alles genau wie vor diesem
+Feature.
+
 ---
 
 ## Umgebungsvariablen
@@ -793,7 +860,7 @@ docker compose logs bhgbrain | grep '"event":"startup"'
 | Variable | Erforderlich | Standard | Beschreibung |
 |---|---|---|---|
 | `OPENAI_API_KEY` | Ja (für OpenAI-Anbieter) | — | OpenAI API-Schlüssel. Der Server startet im **Degraded-Modus**, wenn er fehlt – semantische Suche und Ingestion schlagen fehl, Volltextsuche und Kategorie-Lesezugriffe funktionieren weiterhin. |
-| `AZURE_FOUNDRY_API_KEY` | Ja (für Azure-Anbieter) | — | Azure-API-Schlüssel für den Azure-OpenAI-kompatiblen Embeddings-Endpunkt. Erforderlich, wenn `embedding.provider = "azure-foundry"`. |
+| `AZURE_FOUNDRY_API_KEY` | Ja (für Azure-Anbieter mit `embedding.azure.auth = "api-key"`, dem Standard) | — | Azure-API-Schlüssel für den Azure-OpenAI-kompatiblen Embeddings-Endpunkt. Bei `embedding.azure.auth = "entra"` (Managed-Identity-Token) wird er nicht gelesen. |
 | `BHGBRAIN_TOKEN` | Erforderlich für nicht-Loopback-HTTP | — | Bearer-Token für HTTP-Authentifizierung. Der Server **verweigert den Start**, wenn der Host nicht Loopback ist und dieser Wert nicht gesetzt ist (außer `allow_unauthenticated_http: true`). |
 | `QDRANT_API_KEY` | Erforderlich für Qdrant Cloud | — | Setzen Sie `qdrant.api_key_env` in der Konfiguration auf den Namen dieser Variable. Der Standard-Konfigurationsfeldname ist `QDRANT_API_KEY`. |
 | `BHGBRAIN_DEVICE_ID` | Nein | Automatisch aus dem Hostnamen generiert | Überschreibt den Gerätebezeichner für Multi-Device-Setups. Siehe [Geräteidentitätsauflösung](#geräteidentitätsauflösung). |
@@ -2705,6 +2772,11 @@ unabhängig einen eigenen `fetch`-Aufruf konstruiert. Diese Grenze bietet:
   gleichzeitig darüber zu leiten. Feature-spezifische Modellnamen, Zugangsdaten und
   Pro-Feature-Timeouts (`pipeline.extraction_timeout_ms`, `search.rerank.timeout_ms` usw.)
   bleiben unberührt — nur Endpunkt und Retry-Regelwerk sind gemeinsam.
+- **Optionale gemeinsame Entra-Authentifizierung** (`llm.auth`, Standard `"api-key"`):
+  Bei `"entra"` authentifiziert sich jedes Chat-Feature gegen `llm.base_url`
+  mit einem Microsoft-Entra-Token der Managed Identity (pro Versuch aufgelöst,
+  vor Ablauf erneuert) statt mit seinem Feature-API-Schlüssel — siehe
+  [Azure Entra ID (Managed Identity)](#azure-entra-id-managed-identity).
 - **Eine Deadline, die die gesamte Antwort abdeckt**, nicht nur den anfänglichen
   Verbindungsaufbau: Der konfigurierte Timeout bleibt während des Header-Empfangs, des
   Body-Lesens, der JSON-Parsierung und der eigenen Antwortvalidierung des Features aktiv.
@@ -4671,6 +4743,27 @@ Um einen gemeinsamen Server auf einer Azure-Linux-VM zu betreiben, den Ihre Ger�
 ---
 
 ## Upgrade
+
+### 1.36 → 1.37 (Azure-Entra-Authentifizierung für Foundry)
+
+**Keine manuelle Migration erforderlich.** Alle bestehenden Installationen
+behalten die Standard-Zugangsmodi `"api-key"` und verhalten sich genau wie
+zuvor.
+
+- **Schlüssellose Azure-AI-Foundry-Aufrufe.** Mit `embedding.azure.auth: "entra"`
+  sendet der Azure-Embedding-Anbieter ein Microsoft-Entra-Token der Managed
+  Identity statt des `api-key`-Headers, und `AZURE_FOUNDRY_API_KEY` wird nicht
+  gelesen. Mit `llm.auth: "entra"` gilt dasselbe für jedes Chat-Feature
+  (Extraktion, Zusammenfassung, Rerank, Query-Expansion,
+  Widerspruchserkennung, Distillation) gegen `llm.base_url` (bei Foundry müssen
+  die Feature-Modelle Deployment-Namen sein). Neuer Abschnitt `entra` in der
+  Konfiguration: `scope` (Standard `https://cognitiveservices.azure.com/.default`)
+  und `client_id` (Standard null = system-assigned Identity). Die Identität
+  benötigt **Cognitive Services OpenAI User** auf dem Konto;
+  `scripts/azure/Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId <id> [-ChatModel <modell>] [-DisableKeyAuth]`
+  richtet sie ein und schreibt die Konfiguration. Neue Laufzeitabhängigkeit
+  `@azure/identity`.
+- Siehe [Azure Entra ID (Managed Identity)](#azure-entra-id-managed-identity).
 
 ### 1.35 → 1.36 (MCP 2026-07-28 & SDK v2)
 

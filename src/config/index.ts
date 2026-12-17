@@ -33,7 +33,26 @@ const AzureEmbeddingSchema = z.object({
     .toLowerCase()
     .regex(/^[a-z0-9-]+$/, 'resource_name must contain only lowercase letters, numbers, and hyphens'),
   api_key_env: z.string().default('AZURE_FOUNDRY_API_KEY'),
+  // add-entra-auth-for-foundry: "api-key" (default) sends the `api-key`
+  // header as before; "entra" authenticates with a managed-identity bearer
+  // token from the shared token provider (see the top-level `entra` section)
+  // and does not read `api_key_env` at all.
+  auth: z.enum(['api-key', 'entra']).default('api-key'),
 }).strict();
+
+// Microsoft Entra (managed identity) authentication for Azure AI Foundry —
+// used when embedding.azure.auth or llm.auth is "entra".
+const EntraSchema = z.object({
+  // Token scope requested from the managed identity. Default confirmed by
+  // the Azure-native spike (question 7) against the
+  // <resource>.openai.azure.com/openai/v1 endpoint; Microsoft's keyless
+  // guide names https://ai.azure.com/.default, which is the scope for
+  // Foundry project-scoped inference endpoints, not this one.
+  scope: z.string().min(1).default('https://cognitiveservices.azure.com/.default'),
+  // Client ID of a user-assigned managed identity (passed explicitly to the
+  // Azure Identity library). Null = system-assigned identity.
+  client_id: z.string().min(1).nullable().default(null),
+}).strict().prefault({});
 
 const ConfigSchema = z.object({
   data_dir: z.string().optional(),
@@ -114,6 +133,12 @@ const ConfigSchema = z.object({
     // Validated as a URL so a typo'd endpoint fails fast at config-load time
     // rather than as an opaque fetch failure on the first request.
     base_url: z.string().url().default('https://api.openai.com/v1'),
+    // add-entra-auth-for-foundry: "entra" makes every chat feature
+    // (extraction, summarization, rerank, query expansion, entailment,
+    // distillation) authenticate to base_url with a managed-identity bearer
+    // token instead of its per-feature API key env var. Default "api-key"
+    // preserves the existing per-feature key resolution.
+    auth: z.enum(['api-key', 'entra']).default('api-key'),
     retry: z.object({
       max_attempts: z.number().int().min(1).max(5).default(3),
       backoff_ms: z.number().int().positive().default(200),
@@ -123,6 +148,10 @@ const ConfigSchema = z.object({
       max_backoff_ms: z.number().int().positive().default(2000),
     }).strict().prefault({}),
   }).strict().prefault({}),
+  // Microsoft Entra (managed identity) authentication for Azure AI Foundry
+  // calls — read when embedding.azure.auth or llm.auth is "entra". See the
+  // EntraSchema definition above for field semantics.
+  entra: EntraSchema,
   qdrant: z.object({
     mode: z.enum(['embedded', 'external']).default('embedded'),
     embedded_path: z.string().default('./qdrant'),

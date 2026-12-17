@@ -69,7 +69,13 @@ The commands below use these placeholder values. Replace them with your own:
   default for new tailnets).
 - A key for an embedding provider: an OpenAI API key, or an Azure AI Foundry
   deployment. For Foundry, `scripts/azure/` in this repo provisions one (see
-  [`scripts/azure/README.md`](../scripts/azure/README.md)).
+  [`scripts/azure/README.md`](../scripts/azure/README.md)). On this Azure VM you
+  can instead go keyless: give the VM a managed identity and set
+  `embedding.azure.auth: "entra"` (plus `llm.auth: "entra"` for the chat
+  features) — `Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId <object-id>`
+  assigns the role; no key env var is needed. See
+  [Azure Entra ID (managed identity)](../README.md#azure-entra-id-managed-identity)
+  in the README.
 - `ssh-keygen` and `openssl` on your workstation. Git Bash, WSL, macOS and Linux
   all include them.
 

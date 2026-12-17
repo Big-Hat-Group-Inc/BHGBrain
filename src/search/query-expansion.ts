@@ -9,6 +9,7 @@ import {
   resolveLlmBaseUrl,
   resolveLlmRetryConfig,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 // Small, fixed, deterministic English stopword set (add-multi-query-expansion
 // Phase 1). No configurability beyond `keyword_stripped: boolean` to disable
@@ -151,7 +152,10 @@ function resolveQueryExpansionApiKey(config: BrainConfig): string | undefined {
  */
 export class LLMQueryExpansionProvider implements QueryExpansionProvider {
   readonly configured: boolean;
+  // apiKey: api-key mode; tokenProvider: llm.auth "entra" (the extraction
+  // key env var is not read in entra mode).
   private readonly apiKey: string | undefined;
+  private readonly tokenProvider: LlmTokenProvider | undefined;
   private readonly model: string;
   private readonly baseUrl: string;
   private readonly retry: ReturnType<typeof resolveLlmRetryConfig>;
@@ -161,10 +165,18 @@ export class LLMQueryExpansionProvider implements QueryExpansionProvider {
     private readonly breaker?: CircuitBreaker,
     private readonly metrics?: MetricsCollector,
     private readonly logger?: QueryExpansionLogger,
+    tokenProvider?: LlmTokenProvider,
   ) {
     this.model = config.pipeline.extraction_model;
-    this.apiKey = resolveQueryExpansionApiKey(config);
-    this.configured = this.apiKey !== undefined;
+    if (config.llm?.auth === 'entra') {
+      // add-entra-auth-for-foundry: phase 2 authenticates with the
+      // managed-identity token through the shared request boundary.
+      this.tokenProvider = tokenProvider ?? getEntraTokenProvider(config.entra);
+      this.configured = true;
+    } else {
+      this.apiKey = resolveQueryExpansionApiKey(config);
+      this.configured = this.apiKey !== undefined;
+    }
     this.baseUrl = resolveLlmBaseUrl(config.llm?.base_url);
     this.retry = resolveLlmRetryConfig(config.llm?.retry);
   }
@@ -175,11 +187,11 @@ export class LLMQueryExpansionProvider implements QueryExpansionProvider {
     count: number,
     timeoutMs: number,
   ): Promise<string[]> {
-    if (!this.configured || !this.apiKey) return [];
+    if (!this.configured) return [];
 
     const start = Date.now();
     try {
-      const raw = await this.callChatCompletion(query, mode, count, timeoutMs, this.apiKey);
+      const raw = await this.callChatCompletion(query, mode, count, timeoutMs);
       const parsed = this.parseAndValidate(raw);
       if (!parsed) {
         this.degrade('malformed or invalid response');
@@ -224,14 +236,16 @@ export class LLMQueryExpansionProvider implements QueryExpansionProvider {
     mode: QueryExpansionMode,
     count: number,
     timeoutMs: number,
-    apiKey: string,
   ): Promise<string> {
+    // Entra mode: no caller-built Authorization header — the boundary sets
+    // the bearer token per attempt from the token provider.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
     return executeLlmRequest({
       url: `${this.baseUrl}/chat/completions`,
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: {
         model: this.model,
         response_format: { type: 'json_object' },
@@ -245,6 +259,7 @@ export class LLMQueryExpansionProvider implements QueryExpansionProvider {
       breaker: this.breaker,
       useBreaker: this.breaker !== undefined,
       errorPrefix: 'Query expansion',
+      tokenProvider: this.tokenProvider,
       parseResponse: async response => extractChatMessageContent(response, 'Query expansion'),
     });
   }
@@ -252,9 +267,9 @@ export class LLMQueryExpansionProvider implements QueryExpansionProvider {
 
 export function createQueryExpansionProvider(
   config: BrainConfig,
-  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; logger?: QueryExpansionLogger },
+  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; logger?: QueryExpansionLogger; tokenProvider?: LlmTokenProvider },
 ): QueryExpansionProvider {
-  return new LLMQueryExpansionProvider(config, options?.breaker, options?.metrics, options?.logger);
+  return new LLMQueryExpansionProvider(config, options?.breaker, options?.metrics, options?.logger, options?.tokenProvider);
 }
 
 /**

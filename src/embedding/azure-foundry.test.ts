@@ -388,4 +388,83 @@ describe('AzureFoundryEmbeddingProvider', () => {
     expect(getEmbeddingBreakerKey('openai')).toBe('openai_embedding');
     expect(getEmbeddingBreakerKey('azure-foundry')).toBe('azure_foundry_embedding');
   });
+
+  describe('entra mode (add-entra-auth-for-foundry)', () => {
+    function createEntraConfig(): BrainConfig {
+      const config = createConfig();
+      config.embedding.azure = {
+        resource_name: 'test-resource',
+        api_key_env: 'AZURE_FOUNDRY_API_KEY',
+        auth: 'entra',
+      };
+      config.entra = { scope: 'https://cognitiveservices.azure.com/.default', client_id: null };
+      return config;
+    }
+
+    it('constructs with no API key env var configured', () => {
+      delete process.env.AZURE_FOUNDRY_API_KEY;
+      const provider = new AzureFoundryEmbeddingProvider(createEntraConfig());
+      expect(provider).toBeInstanceOf(AzureFoundryEmbeddingProvider);
+    });
+
+    it('sends Authorization: Bearer <token> and no api-key header, without reading any key env var', async () => {
+      delete process.env.AZURE_FOUNDRY_API_KEY;
+      const fetchMock = vi.fn(async (_url: string, _options: RequestInit) => new Response(JSON.stringify({
+        data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }],
+      }), { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const tokenProvider = { getToken: vi.fn(async () => 'managed-identity-token') };
+
+      const provider = new AzureFoundryEmbeddingProvider(createEntraConfig(), undefined, undefined, tokenProvider);
+      await expect(provider.embed('hello')).resolves.toEqual([0.1, 0.2, 0.3]);
+
+      expect(tokenProvider.getToken).toHaveBeenCalled();
+      const [url, options] = fetchMock.mock.calls[0];
+      expect(url).toBe('https://test-resource.openai.azure.com/openai/v1/embeddings');
+      expect((options.headers as Record<string, string>)['Authorization']).toBe('Bearer managed-identity-token');
+      expect((options.headers as Record<string, string>)['api-key']).toBeUndefined();
+    });
+
+    it('embedBatch surfaces a failed identity as EMBEDDING_UNAVAILABLE without a token in the message', async () => {
+      delete process.env.AZURE_FOUNDRY_API_KEY;
+      const fetchMock = vi.fn(async () => new Response('{}', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const identityError = Object.assign(new Error('ManagedIdentityCredential: IMDS unavailable'), { statusCode: 503 });
+      const tokenProvider = { getToken: async () => { throw identityError; } };
+
+      const config = createEntraConfig();
+      config.embedding.retry.max_attempts = 1;
+      const provider = new AzureFoundryEmbeddingProvider(config, undefined, undefined, tokenProvider);
+
+      await expect(provider.embed('hello')).rejects.toMatchObject({
+        code: 'EMBEDDING_UNAVAILABLE',
+      });
+      // The failure happened before any request was sent.
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('healthCheck returns false (never throws) when token acquisition fails', async () => {
+      delete process.env.AZURE_FOUNDRY_API_KEY;
+      const tokenProvider = { getToken: async () => { throw new Error('no managed identity endpoint'); } };
+
+      const provider = new AzureFoundryEmbeddingProvider(createEntraConfig(), undefined, undefined, tokenProvider);
+      await expect(provider.healthCheck()).resolves.toBe(false);
+    });
+
+    it('healthCheck probes with the bearer token when the identity works', async () => {
+      delete process.env.AZURE_FOUNDRY_API_KEY;
+      const fetchMock = vi.fn(async (_url: string, _options: RequestInit) => new Response(JSON.stringify({
+        data: [{ index: 0, embedding: [0.1, 0.2, 0.3] }],
+      }), { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const tokenProvider = { getToken: vi.fn(async () => 'managed-identity-token') };
+
+      const provider = new AzureFoundryEmbeddingProvider(createEntraConfig(), undefined, undefined, tokenProvider);
+      await expect(provider.healthCheck()).resolves.toBe(true);
+
+      const [, options] = fetchMock.mock.calls[0];
+      expect((options.headers as Record<string, string>)['Authorization']).toBe('Bearer managed-identity-token');
+      expect((options.headers as Record<string, string>)['api-key']).toBeUndefined();
+    });
+  });
 });

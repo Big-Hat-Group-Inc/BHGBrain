@@ -280,3 +280,53 @@ describe('resolveRerankBootstrap', () => {
     expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'rerank_degraded_startup' }));
   });
 });
+
+describe('entra mode (add-entra-auth-for-foundry)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.BHGBRAIN_RERANK_API_KEY;
+  });
+
+  function createEntraConfig(): BrainConfig {
+    return {
+      ...createConfig({ enabled: true }),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+    } as unknown as BrainConfig;
+  }
+
+  it('constructs and scores without the rerank key env var, sending the managed-identity token', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => chatResponse(withScores([{ id: 'a', score: 0.9 }])));
+    vi.stubGlobal('fetch', fetchMock);
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const provider = new OpenAiRerankProvider(createEntraConfig(), undefined, undefined, tokenProvider);
+    await expect(provider.score('q', CANDIDATES)).resolves.toEqual(new Map([['a', 0.9]]));
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+
+  it('createRerankProvider returns a live provider in entra mode with no key configured', () => {
+    const provider = createRerankProvider(createEntraConfig(), {
+      tokenProvider: { getToken: async () => 'entra-token' },
+    });
+    expect(provider).toBeInstanceOf(OpenAiRerankProvider);
+  });
+
+  it('resolveRerankBootstrap surfaces a live provider and health breaker in entra mode', () => {
+    const rerankBreaker = new CircuitBreaker({ failureThreshold: 5, openWindowMs: 30000, halfOpenProbeCount: 1 });
+    const logger = { warn: vi.fn() };
+    const result = resolveRerankBootstrap(createEntraConfig(), {
+      breaker: rerankBreaker,
+      logger,
+      tokenProvider: { getToken: async () => 'entra-token' },
+    });
+    expect(result.rerank).toBeInstanceOf(OpenAiRerankProvider);
+    expect(result.healthBreaker).toBe(rerankBreaker);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+});

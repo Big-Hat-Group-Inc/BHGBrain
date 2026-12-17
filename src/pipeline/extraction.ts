@@ -11,6 +11,7 @@ import {
   resolveLlmBaseUrl,
   resolveLlmRetryConfig,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 /**
  * A single atomic fact split out of raw input by the extraction LLM.
@@ -70,7 +71,10 @@ interface ExtractionLogger {
 }
 
 export class LlmExtractionProvider implements ExtractionProvider {
-  private readonly apiKey: string;
+  // Exactly one of apiKey (api-key mode) / tokenProvider (llm.auth "entra")
+  // is set; entra mode never reads the extraction key env var.
+  private readonly apiKey: string | undefined;
+  private readonly tokenProvider: LlmTokenProvider | undefined;
   private readonly model: string;
   private readonly maxCandidates: number;
   private readonly timeoutMs: number;
@@ -79,12 +83,14 @@ export class LlmExtractionProvider implements ExtractionProvider {
 
   constructor(
     config: BrainConfig,
-    apiKey: string,
+    apiKey: string | undefined,
     private readonly breaker?: CircuitBreaker,
     private readonly metrics?: MetricsCollector,
     private readonly logger?: ExtractionLogger,
+    tokenProvider?: LlmTokenProvider,
   ) {
     this.apiKey = apiKey;
+    this.tokenProvider = tokenProvider;
     this.model = config.pipeline.extraction_model;
     this.maxCandidates = config.pipeline.extraction_max_candidates;
     this.timeoutMs = config.pipeline.extraction_timeout_ms;
@@ -164,12 +170,15 @@ export class LlmExtractionProvider implements ExtractionProvider {
   // migration — a malformed/off-schema response still falls back to `null`
   // rather than throwing.
   private async callChatCompletion(content: string): Promise<string> {
+    // Entra mode: no caller-built Authorization header — the boundary sets
+    // the bearer token per attempt from the token provider.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
     return executeLlmRequest({
       url: `${this.baseUrl}/chat/completions`,
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: {
         model: this.model,
         response_format: { type: 'json_object' },
@@ -183,6 +192,7 @@ export class LlmExtractionProvider implements ExtractionProvider {
       breaker: this.breaker,
       useBreaker: this.breaker !== undefined,
       errorPrefix: 'Extraction',
+      tokenProvider: this.tokenProvider,
       parseResponse: async response => extractChatMessageContent(response, 'Extraction'),
     });
   }
@@ -210,10 +220,24 @@ function resolveExtractionApiKey(config: BrainConfig): string | undefined {
 
 export function createExtractionProvider(
   config: BrainConfig,
-  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; logger?: ExtractionLogger },
+  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; logger?: ExtractionLogger; tokenProvider?: LlmTokenProvider },
 ): ExtractionProvider {
   if (!config.pipeline.extraction_enabled) {
     return new NoopExtractionProvider();
+  }
+
+  // add-entra-auth-for-foundry: with llm.auth "entra" the extraction key env
+  // var is not read at all; the boundary authenticates with the
+  // managed-identity token instead.
+  if (config.llm?.auth === 'entra') {
+    return new LlmExtractionProvider(
+      config,
+      undefined,
+      options?.breaker,
+      options?.metrics,
+      options?.logger,
+      options?.tokenProvider ?? getEntraTokenProvider(config.entra),
+    );
   }
 
   const apiKey = resolveExtractionApiKey(config);

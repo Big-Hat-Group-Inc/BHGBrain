@@ -198,7 +198,7 @@ volumes:
 }
 ```
 
-对于 Azure，`embedding.model` 是发送到上游的部署名称（deployment name），而非公开的模型系列名称。Azure 凭据仅在启动时从 `AZURE_FOUNDRY_API_KEY` 加载一次；轮换该密钥需要重启服务器或显式重新加载配置。
+对于 Azure，`embedding.model` 是发送到上游的部署名称（deployment name），而非公开的模型系列名称。默认情况下，Azure 凭据仅在启动时从 `AZURE_FOUNDRY_API_KEY` 加载一次；轮换该密钥需要重启服务器或显式重新加载配置。也可以将 `embedding.azure.auth` 设为 `"entra"`，改用托管标识（managed identity）的 Microsoft Entra 令牌调用 Foundry——这样完全不存储、不读取任何 API key（见下文 [Azure Entra ID（托管标识）](#azure-entra-id托管标识)）。
 
 `embedding.model` 必须是受支持的模型之一——`text-embedding-ada-002`、`text-embedding-3-small` 或 `text-embedding-3-large`——这一要求对 `openai` 和 `azure-foundry` **两种**提供商均适用。此项在启动时强制校验：不受支持或拼写错误的模型（对 Azure 而言，即部署名称与任何受支持的模型系列都不匹配）会立即导致配置校验失败，并返回列出受支持模型的错误信息，而不是启动后静默产出维度错误的向量。
 
@@ -265,12 +265,33 @@ docker compose logs bhgbrain | grep '"event":"startup"'
   // 参见下文的“Outbound AI Request Policy”。
   "llm": {
     "base_url": "https://api.openai.com/v1",
+    // 各聊天功能针对 base_url 的认证方式：
+    // "api-key"（默认）——每个功能按"环境变量"一节的说明解析各自的
+    //   API key 环境变量。
+    // "entra"——每个聊天功能改用托管标识的 Microsoft Entra 令牌认证；
+    //   各功能自身的密钥环境变量不再被读取。此时应将 base_url 指向
+    //   Foundry 资源的 /openai/v1 端点，且各已启用功能的 model 必须是
+    //   部署名称。见顶层 "entra" 一节及下文"Azure Entra ID（托管标识）"。
+    "auth": "api-key",
     "retry": {
       "max_attempts": 3,
       "backoff_ms": 200,
       // 同时限制指数退避的上限和提供商 Retry-After 建议的上限。
       "max_backoff_ms": 2000
     }
+  },
+
+  // 针对 Azure AI Foundry 的 Microsoft Entra（托管标识）认证——当
+  // embedding.azure.auth 或 llm.auth 为 "entra" 时使用。此模式下不存储、
+  // 不读取任何 API key。
+  "entra": {
+    // 向托管标识令牌提供方请求的令牌 scope。默认值已在
+    // <resource>.openai.azure.com 端点上确认（微软的无密钥指南写的是
+    // https://ai.azure.com/.default，那适用于项目范围的 Foundry 推理
+    // 端点，不适用于此端点）。
+    "scope": "https://cognitiveservices.azure.com/.default",
+    // 用户分配托管标识的客户端 ID；null（默认）表示使用系统分配的标识。
+    "client_id": null
   },
 
   // 嵌入提供商配置
@@ -312,8 +333,11 @@ docker compose logs bhgbrain | grep '"event":"startup"'
     "azure": {
       // 用于构造终结点 URL 的 Azure 资源名称
       "resource_name": "my-foundry-resource",
-      // 保存 Azure API key 的环境变量名称
-      "api_key_env": "AZURE_FOUNDRY_API_KEY"
+      // 保存 Azure API key 的环境变量名称（auth 为 "entra" 时不读取）
+      "api_key_env": "AZURE_FOUNDRY_API_KEY",
+      // 凭据模式："api-key"（默认）发送 api-key 头；"entra" 改为发送
+      // 托管标识的 Bearer 令牌，无需任何 API key。见上文 "entra" 一节。
+      "auth": "api-key"
     }
   },
 
@@ -719,6 +743,35 @@ docker compose logs bhgbrain | grep '"event":"startup"'
 }
 ```
 
+### Azure Entra ID（托管标识）
+
+BHGBrain 可以使用托管标识的 Microsoft Entra 令牌调用 Azure AI
+Foundry，而不再依赖存储的 API key。这就是无密钥（keyless）模式：环境中
+无需预置任何密钥、无需轮换，也不可能有 key 泄漏到日志中。嵌入和全部聊天
+功能都支持此模式。
+
+- **嵌入：** 将 `embedding.azure.auth` 设为 `"entra"`。提供商会发送
+  `Authorization: Bearer <令牌>` 而非 `api-key` 头，`AZURE_FOUNDRY_API_KEY`
+  不再被读取。
+- **聊天功能**（提取、摘要、重排序、查询扩展、矛盾检测、蒸馏）：将
+  `llm.auth` 设为 `"entra"`，并将 `llm.base_url` 指向 Foundry 资源，例如
+  `https://<resource_name>.openai.azure.com/openai/v1`。此后每个聊天功能都
+  改用托管标识认证，其 `model` 必须等于该资源上的某个部署名称。
+- **标识：** 运行 BHGBrain 的机器或容器需要托管标识（默认为系统分配标识；
+  用户分配标识请设置 `entra.client_id`），并在 Foundry 账户上持有
+  **Cognitive Services OpenAI User** 角色。令牌 scope 默认为
+  `https://cognitiveservices.azure.com/.default`（`entra.scope`）；令牌会在
+  过期前自动刷新。
+- **故障：** 标识缺失或失效绝不会导致服务器崩溃——`embedding` 健康组件会
+  报告 `degraded`，相关功能按各自的行为约定失败或降级。令牌、密钥和
+  Authorization 头绝不会出现在日志或错误信息中。
+- **预置：** `scripts/azure/Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId <对象ID> [-ChatModel <模型>] [-DisableKeyAuth]`
+  可以分配角色、可选部署聊天模型、将账户切换为仅 Entra 认证，并把
+  `embedding.azure.auth: "entra"` 写入 `config.json`（不保存任何 key）。参见
+  [`scripts/azure/README.md`](./scripts/azure/README.md)。
+
+使用默认的 `"api-key"` 模式时，行为与本功能出现之前完全一致。
+
 ---
 
 ## 环境变量
@@ -726,7 +779,7 @@ docker compose logs bhgbrain | grep '"event":"startup"'
 | 变量 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|
 | `OPENAI_API_KEY` | 是（用于 OpenAI 提供商） | — | OpenAI API key。缺失时服务器以**降级模式**启动——语义搜索和数据摄入将失败，但全文搜索和类别读取仍正常工作。 |
-| `AZURE_FOUNDRY_API_KEY` | 是（用于 Azure 提供商） | — | 用于 Azure OpenAI 兼容嵌入端点的 Azure API key。当 `embedding.provider = "azure-foundry"` 时必需。 |
+| `AZURE_FOUNDRY_API_KEY` | 是（Azure 提供商且 `embedding.azure.auth = "api-key"` 时，即默认） | — | 用于 Azure OpenAI 兼容嵌入端点的 Azure API key。当 `embedding.azure.auth = "entra"`（托管标识令牌）时完全不读取。 |
 | `BHGBRAIN_TOKEN` | 非回环 HTTP 时必需 | — | HTTP 认证的 Bearer token。若主机地址为非回环且此变量未设置，服务器**拒绝启动**（除非 `allow_unauthenticated_http: true`）。 |
 | `QDRANT_API_KEY` | Qdrant Cloud 时必需 | — | 在配置中将 `qdrant.api_key_env` 设置为此变量名称。默认配置字段名为 `QDRANT_API_KEY`。 |
 | `BHGBRAIN_DEVICE_ID` | 否 | 从主机名自动生成 | 覆盖多设备设置的设备标识符。参见[设备身份解析](#设备身份解析)。 |
@@ -2542,6 +2595,10 @@ scroll/列出/删除 —— 都受 `qdrant.operation_timeout_ms` 约束（默认
   经过校验的、兼容 OpenAI 的网关，即可一次性将上述所有功能路由过去。各功能自身的模型
   名称、凭据和超时设置（`pipeline.extraction_timeout_ms`、`search.rerank.timeout_ms`
   等）不受影响——只有端点和重试策略是共享的。
+- **可选的共享 Entra 认证**（`llm.auth`，默认 `"api-key"`）：设为
+  `"entra"` 时，每个聊天功能都改用托管标识的 Microsoft Entra 令牌（每个
+  请求尝试前获取、过期前刷新）针对 `llm.base_url` 认证，而不再使用各自
+  的 API key——见 [Azure Entra ID（托管标识）](#azure-entra-id托管标识)。
 - **覆盖整个响应过程的超时**，而不仅是初始连接：所配置的超时会在接收响应头、读取响应
   体、JSON 解析以及该功能自身的响应校验期间持续生效。一个返回成功响应头之后却在响应体
   中途卡住的提供商，仍会在超时到达时中止——如果该功能受断路器保护，这会被记为一次
@@ -4331,6 +4388,23 @@ docker build -t bhgbrain .
 ---
 
 ## 升级
+
+### 1.36 → 1.37（面向 Foundry 的 Azure Entra 认证）
+
+**无需手动迁移。** 所有现有安装保留默认的 `"api-key"` 凭据模式，行为与
+之前完全一致。
+
+- **无密钥调用 Azure AI Foundry。** 设置 `embedding.azure.auth: "entra"` 后，
+  Azure 嵌入提供商会发送托管标识的 Microsoft Entra 令牌而非 `api-key`
+  头，`AZURE_FOUNDRY_API_KEY` 不再被读取。设置 `llm.auth: "entra"` 后，
+  每个聊天功能（提取、摘要、重排序、查询扩展、矛盾检测、蒸馏）针对
+  `llm.base_url` 采用同样的认证方式（在 Foundry 上，各功能的 model 必须
+  是部署名称）。新增顶层 `entra` 配置节：`scope`（默认
+  `https://cognitiveservices.azure.com/.default`）和 `client_id`（默认
+  null = 系统分配标识）。该标识需要在账户上持有 **Cognitive Services
+  OpenAI User** 角色；`scripts/azure/Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId <ID> [-ChatModel <模型>] [-DisableKeyAuth]`
+  可完成预置并写入配置。新增运行时依赖 `@azure/identity`。
+- 见 [Azure Entra ID（托管标识）](#azure-entra-id托管标识)。
 
 ### 1.35 → 1.36（MCP 2026-07-28 与 SDK v2）
 

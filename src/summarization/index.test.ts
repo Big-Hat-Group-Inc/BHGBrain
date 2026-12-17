@@ -182,3 +182,41 @@ describe('warnIfSummarizationDegraded', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 });
+
+describe('entra mode (add-entra-auth-for-foundry)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.BHGBRAIN_EXTRACTION_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  function createEntraConfig(): BrainConfig {
+    return {
+      ...createConfig(),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+    } as unknown as BrainConfig;
+  }
+
+  it('createSummarizationProvider returns a live provider with no key env var configured', () => {
+    const provider = createSummarizationProvider(createEntraConfig(), {
+      tokenProvider: { getToken: async () => 'entra-token' },
+    });
+    expect(provider).toBeInstanceOf(OpenAISummarizationProvider);
+  });
+
+  it('sends Authorization: Bearer <token> without reading the summarization key', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => chatResponse('A short summary.'));
+    vi.stubGlobal('fetch', fetchMock);
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const provider = new OpenAISummarizationProvider(createEntraConfig(), undefined, undefined, undefined, tokenProvider);
+    await expect(provider.summarize('content', 120)).resolves.toBe('A short summary.');
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+});

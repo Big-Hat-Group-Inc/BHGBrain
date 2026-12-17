@@ -14,10 +14,19 @@
          name* (BHGBrain sends the model name in the request body, so the two
          MUST match).
 
+    Optionally also:
+      4. Assigns 'Cognitive Services OpenAI User' on the account to a managed
+         identity (-ManagedIdentityPrincipalId) so BHGBrain can authenticate
+         keyless with a Microsoft Entra token (embedding.azure.auth = "entra").
+      5. Deploys a chat model for BHGBrain's chat features (-ChatModel).
+      6. Switches the account to Entra-only authentication (-DisableKeyAuth) —
+         key auth stops working, so the role assignment must be in place.
+
     On success it prints the values BHGBrain needs and, unless -SkipBhgBrainConfig
-    is given, writes them into your BHGBrain config.json and persists the API key
-    to the AZURE_FOUNDRY_API_KEY user environment variable via
-    Set-BhgBrainAzureConfig.ps1.
+    is given, writes them into your BHGBrain config.json. In the default
+    (key) mode it also persists the API key to the AZURE_FOUNDRY_API_KEY user
+    environment variable via Set-BhgBrainAzureConfig.ps1; with -DisableKeyAuth
+    it instead writes embedding.azure.auth = "entra" and persists no key.
 
     Requires the Azure CLI (`az`). Install: https://aka.ms/installazurecli
 
@@ -57,6 +66,33 @@
 .PARAMETER Sku
     Account SKU. Default: S0
 
+.PARAMETER ManagedIdentityPrincipalId
+    Object (principal) ID of the managed identity BHGBrain runs as. When
+    given, the script assigns 'Cognitive Services OpenAI User' on the account
+    so the server can call Foundry keyless (embedding.azure.auth = "entra").
+    Idempotent: an existing assignment is reused. Find it with:
+    az vm show -n <vm> -g <rg> --query identity.principalId -o tsv   (VM)
+    az containerapp show -n <app> -g <rg> --query identity.principalId -o tsv
+
+.PARAMETER ChatModel
+    Optional chat model to deploy for BHGBrain's chat features (extraction,
+    summarization, rerank, query expansion, entailment, distillation). The
+    deployment name equals the model name — point llm.base_url at
+    https://<AccountName>.openai.azure.com/openai/v1 and set each feature's
+    model to this deployment name.
+
+.PARAMETER ChatModelVersion
+    Chat deployment model version. Default: 1
+
+.PARAMETER ChatCapacity
+    Chat deployment capacity in thousands of tokens/min (TPM). Default: 120
+
+.PARAMETER DisableKeyAuth
+    Switch the account to Microsoft Entra-only authentication
+    (disableLocalAuth). Requires the role assignment above to be in place for
+    whatever identity calls the endpoint. BHGBrain config is written with
+    embedding.azure.auth = "entra" and no key is persisted.
+
 .PARAMETER SkipBhgBrainConfig
     Provision only; do not touch config.json or environment variables.
 
@@ -65,6 +101,10 @@
 
 .EXAMPLE
     ./Deploy-AzureFoundry.ps1 -Model text-embedding-3-large -Dimensions 3072 -SkipBhgBrainConfig
+
+.EXAMPLE
+    ./Deploy-AzureFoundry.ps1 -AccountName bhgbrain-xyz -ManagedIdentityPrincipalId <object-id> `
+        -ChatModel gpt-4o-mini -DisableKeyAuth
 #>
 [CmdletBinding()]
 param(
@@ -79,6 +119,11 @@ param(
     [int]$Dimensions        = 0,
     [int]$Capacity          = 120,
     [string]$Sku            = 'S0',
+    [string]$ManagedIdentityPrincipalId,
+    [string]$ChatModel,
+    [string]$ChatModelVersion = '1',
+    [int]$ChatCapacity        = 120,
+    [switch]$DisableKeyAuth,
     [switch]$SkipBhgBrainConfig
 )
 
@@ -114,6 +159,12 @@ if ($Dimensions -le 0) {
         'text-embedding-ada-002' { 1536 }
         default                  { 1536 }
     }
+}
+
+if ($ManagedIdentityPrincipalId -and $ManagedIdentityPrincipalId -notmatch '^[0-9a-fA-F-]{36}$') {
+    $principalHint = 'az vm show -n <vm> -g <rg> --query identity.principalId -o tsv'
+    throw "ManagedIdentityPrincipalId '$ManagedIdentityPrincipalId' is not a GUID. " +
+        "Pass the identity's object (principal) ID, e.g. from '$principalHint'."
 }
 
 Write-Step "Checking az login"
@@ -160,35 +211,107 @@ if (-not $exists) {
 
 # --- model deployment ------------------------------------------------------
 # Deployment name MUST equal the model name for BHGBrain.
+function Ensure-Deployment {
+    param(
+        [Parameter(Mandatory)][string]$DeploymentName,
+        [Parameter(Mandatory)][string]$Version,
+        [Parameter(Mandatory)][int]$TpmCapacity
+    )
+    $depExists = Invoke-Az @(
+        'cognitiveservices', 'account', 'deployment', 'show',
+        '--name', $AccountName, '--resource-group', $ResourceGroup,
+        '--deployment-name', $DeploymentName, '-o', 'json'
+    ) -AllowFail
+    if (-not $depExists) {
+        Invoke-Az @(
+            'cognitiveservices', 'account', 'deployment', 'create',
+            '--name', $AccountName,
+            '--resource-group', $ResourceGroup,
+            '--deployment-name', $DeploymentName,
+            '--model-name', $DeploymentName,
+            '--model-version', $Version,
+            '--model-format', 'OpenAI',
+            '--sku-name', 'Standard',
+            '--sku-capacity', "$TpmCapacity",
+            '-o', 'none'
+        ) | Out-Null
+        Write-Host "    Deployed."
+    } else {
+        Write-Host "    Already exists - reusing."
+    }
+}
+
 Write-Step "Deploying model '$Model' (version $ModelVersion, capacity ${Capacity}K TPM)"
-$depExists = Invoke-Az @(
-    'cognitiveservices', 'account', 'deployment', 'show',
-    '--name', $AccountName, '--resource-group', $ResourceGroup,
-    '--deployment-name', $Model, '-o', 'json'
-) -AllowFail
-if (-not $depExists) {
+Ensure-Deployment -DeploymentName $Model -Version $ModelVersion -TpmCapacity $Capacity
+
+if ($ChatModel) {
+    Write-Step "Deploying chat model '$ChatModel' (version $ChatModelVersion, capacity ${ChatCapacity}K TPM)"
+    Ensure-Deployment -DeploymentName $ChatModel -Version $ChatModelVersion -TpmCapacity $ChatCapacity
+}
+
+# --- access ----------------------------------------------------------------
+$accountScope = "/subscriptions/$subId/resourceGroups/$ResourceGroup/providers/Microsoft.CognitiveServices/accounts/$AccountName"
+
+if ($ManagedIdentityPrincipalId) {
+    Write-Step "Assigning 'Cognitive Services OpenAI User' to identity $ManagedIdentityPrincipalId"
+    # The lookup must succeed and parse before we trust it: a failed lookup
+    # (e.g. a transient ARM error) must never read as "already assigned",
+    # or -DisableKeyAuth below could cut off the only working credential.
+    # stdout only, so az warnings on stderr cannot break the JSON parse.
+    $lookupArgs = @(
+        'role', 'assignment', 'list',
+        '--scope', $accountScope,
+        '--assignee-object-id', $ManagedIdentityPrincipalId,
+        '--role', 'Cognitive Services OpenAI User',
+        '-o', 'json'
+    )
+    $lookupOut = & az @lookupArgs 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Role-assignment lookup failed (az $($lookupArgs -join ' ') exited $LASTEXITCODE). " +
+            "Stopping before changing access; rerun once the lookup succeeds."
+    }
+    try {
+        $assignments = @(($lookupOut | Out-String) | ConvertFrom-Json -ErrorAction Stop)
+    } catch {
+        throw "Role-assignment lookup returned output that is not valid JSON; stopping before changing access.`n$lookupOut"
+    }
+    if (@($assignments | Where-Object { $_ -and $_.id }).Count -gt 0) {
+        Write-Host "    Already assigned - reusing."
+    } else {
+        Invoke-Az @(
+            'role', 'assignment', 'create',
+            '--assignee-object-id', $ManagedIdentityPrincipalId,
+            '--assignee-principal-type', 'ServicePrincipal',
+            '--role', 'Cognitive Services OpenAI User',
+            '--scope', $accountScope
+        ) | Out-Null
+        Write-Host "    Assigned. New role assignments can take a few minutes to take effect."
+    }
+} elseif ($DisableKeyAuth) {
+    Write-Host "    WARNING: -DisableKeyAuth without -ManagedIdentityPrincipalId: make sure SOME identity" -ForegroundColor Yellow
+    Write-Host "    holds 'Cognitive Services OpenAI User' on the account or every call will 401/403." -ForegroundColor Yellow
+}
+
+if ($DisableKeyAuth) {
+    # `az cognitiveservices account update` cannot set disableLocalAuth; the
+    # documented route is a direct PATCH on the account resource.
+    Write-Step "Disabling key authentication (properties.disableLocalAuth = true)"
     Invoke-Az @(
-        'cognitiveservices', 'account', 'deployment', 'create',
-        '--name', $AccountName,
-        '--resource-group', $ResourceGroup,
-        '--deployment-name', $Model,
-        '--model-name', $Model,
-        '--model-version', $ModelVersion,
-        '--model-format', 'OpenAI',
-        '--sku-name', 'Standard',
-        '--sku-capacity', "$Capacity",
-        '-o', 'none'
+        'rest', '--method', 'patch',
+        '--url', "https://management.azure.com$accountScope`?api-version=2023-05-01",
+        '--body', '{"properties": {"disableLocalAuth": true}}'
     ) | Out-Null
-    Write-Host "    Deployed."
-} else {
-    Write-Host "    Already exists - reusing."
+    Write-Host "    Key authentication disabled; Microsoft Entra tokens only."
 }
 
 # --- retrieve outputs ------------------------------------------------------
-Write-Step "Retrieving endpoint and key"
+Write-Step "Retrieving endpoint"
 $endpoint = Invoke-Az @('cognitiveservices', 'account', 'show', '--name', $AccountName, '--resource-group', $ResourceGroup, '--query', 'properties.endpoint', '-o', 'tsv')
-$apiKey   = Invoke-Az @('cognitiveservices', 'account', 'keys', 'list', '--name', $AccountName, '--resource-group', $ResourceGroup, '--query', 'key1', '-o', 'tsv')
 $openaiHost = "https://$AccountName.openai.azure.com"
+$apiKey = $null
+if (-not $DisableKeyAuth) {
+    $apiKey = Invoke-Az @('cognitiveservices', 'account', 'keys', 'list', '--name', $AccountName, '--resource-group', $ResourceGroup, '--query', 'key1', '-o', 'tsv')
+}
 
 Write-Host ""
 Write-Host "Provisioning complete." -ForegroundColor Green
@@ -197,17 +320,48 @@ Write-Host "  OpenAI endpoint:          $openaiHost/openai/v1/embeddings"
 Write-Host "  Account endpoint:         $endpoint"
 Write-Host "  Model / deployment:       $Model"
 Write-Host "  Dimensions:               $Dimensions"
+if ($ChatModel) {
+    Write-Host "  Chat model / deployment:  $ChatModel"
+}
+if ($DisableKeyAuth) {
+    Write-Host "  Key authentication:       disabled (Microsoft Entra only)"
+}
 Write-Host ""
+
+if ($ChatModel -or $DisableKeyAuth) {
+    Write-Host "Chat features against this resource need config.json entries:"
+    Write-Host "  llm.base_url = $openaiHost/openai/v1"
+    if ($DisableKeyAuth) {
+        Write-Host '  llm.auth     = "entra"   (no API keys are read for any chat feature)'
+    } else {
+        Write-Host '  llm.auth     = "api-key" (default; per-feature API keys still apply)'
+    }
+    if ($ChatModel) {
+        Write-Host "  each feature's model must equal the deployment name: $ChatModel"
+    }
+    Write-Host '  entra.scope defaults to https://cognitiveservices.azure.com/.default (override via entra.scope).'
+    Write-Host ""
+}
 
 # --- configure BHGBrain ----------------------------------------------------
 if ($SkipBhgBrainConfig) {
     Write-Host "Skipping BHGBrain config (--SkipBhgBrainConfig)." -ForegroundColor Yellow
-    Write-Host "To finish manually, set AZURE_FOUNDRY_API_KEY and run Set-BhgBrainAzureConfig.ps1:" -ForegroundColor Yellow
-    Write-Host "  ./Set-BhgBrainAzureConfig.ps1 -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -ApiKey <key>"
+    if ($DisableKeyAuth) {
+        Write-Host "To finish manually, set embedding.azure.auth = \"entra\" in config.json and run Set-BhgBrainAzureConfig.ps1:" -ForegroundColor Yellow
+        Write-Host "  ./Set-BhgBrainAzureConfig.ps1 -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -AuthMode entra" -ForegroundColor Yellow
+    } else {
+        Write-Host "To finish manually, set AZURE_FOUNDRY_API_KEY and run Set-BhgBrainAzureConfig.ps1:" -ForegroundColor Yellow
+        Write-Host "  ./Set-BhgBrainAzureConfig.ps1 -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -ApiKey <key>"
+    }
 } else {
     $configScript = Join-Path $PSScriptRoot 'Set-BhgBrainAzureConfig.ps1'
-    Write-Step "Configuring BHGBrain (config.json + AZURE_FOUNDRY_API_KEY)"
-    & $configScript -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -ApiKey $apiKey
+    if ($DisableKeyAuth) {
+        Write-Step "Configuring BHGBrain (config.json with embedding.azure.auth = entra; no key persisted)"
+        & $configScript -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -AuthMode entra
+    } else {
+        Write-Step "Configuring BHGBrain (config.json + AZURE_FOUNDRY_API_KEY)"
+        & $configScript -ResourceName $AccountName -Model $Model -Dimensions $Dimensions -ApiKey $apiKey
+    }
 }
 
 # Return a structured object for scripted callers.
@@ -219,5 +373,9 @@ if ($SkipBhgBrainConfig) {
     Endpoint      = $openaiHost
     Model         = $Model
     Dimensions    = $Dimensions
+    ChatModel     = $ChatModel
     ApiKey        = $apiKey
+    AuthMode      = if ($DisableKeyAuth) { 'entra' } else { 'api-key' }
+    KeyAuthDisabled = [bool]$DisableKeyAuth
+    OpenAiUserRoleAssigned = [bool]$ManagedIdentityPrincipalId
 }

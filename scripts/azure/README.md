@@ -18,6 +18,9 @@ need an Azure subscription to start.
 | 1 | Resource group (default `rg-bhgbrain`) |
 | 2 | Cognitive Services account (kind `OpenAI`) with a custom subdomain == the account name, exposing `https://<name>.openai.azure.com` |
 | 3 | An embedding model deployment whose **deployment name equals the model name** |
+| 4 | *(optional, `-ManagedIdentityPrincipalId`)* `Cognitive Services OpenAI User` on the account for that identity |
+| 5 | *(optional, `-ChatModel`)* a chat model deployment, also name == model |
+| 6 | *(optional, `-DisableKeyAuth`)* key authentication switched off — Entra tokens only |
 
 > **Why deployment name == model name:** BHGBrain's Azure provider
 > (`src/embedding/azure-foundry.ts`) calls
@@ -72,12 +75,48 @@ bhgbrain health
 ./Deploy-AzureFoundry.ps1 -AccountName bhgbrain-xyz -SubscriptionId <guid> -Location eastus2 -Capacity 240
 ```
 
+### Keyless with a managed identity (Microsoft Entra)
+
+Instead of storing an API key, BHGBrain can call Foundry with a token from a
+managed identity (`embedding.azure.auth = "entra"`, no key env var at all).
+One provisioning run sets everything up:
+
+```powershell
+./Deploy-AzureFoundry.ps1 -AccountName bhgbrain-xyz `
+    -ManagedIdentityPrincipalId <identity-object-id> `
+    -ChatModel gpt-4o-mini `
+    -DisableKeyAuth
+```
+
+This:
+
+1. Assigns `Cognitive Services OpenAI User` on the account to the identity
+   (idempotent; rerun-safe). The object (principal) ID is the identity's, not
+   its client/app ID: `az vm show -n <vm> -g <rg> --query identity.principalId -o tsv`
+   for a VM, `az containerapp show ...` for a Container App.
+2. Optionally deploys a chat model (`-ChatModel`, deployment name == model
+   name) for the chat features via `llm.base_url`.
+3. With `-DisableKeyAuth`, patches the account to `disableLocalAuth` — after
+   this, keys no longer work at all, so run it only with the role assignment
+   in place (or grant the role separately afterwards).
+4. Writes `embedding.azure.auth: "entra"` into `config.json` and persists no
+   key. The script prints the `llm.base_url` / `llm.auth` values for the chat
+   features; set a user-assigned identity's client ID with the `entra.client_id`
+   config key (system-assigned is the default).
+
+New role assignments take a few minutes to take effect; a 401/403 right after
+setup usually just means "wait". For a user-assigned identity, also set
+`entra.client_id` in `config.json`.
+
 ### Configure an existing deployment
 
 If you already have an Azure account + deployment and only want to update BHGBrain:
 
 ```powershell
 ./Set-BhgBrainAzureConfig.ps1 -ResourceName <account-name> -Model text-embedding-3-small -Dimensions 1536 -ApiKey <key>
+
+# ...or keyless, with the managed identity holding 'Cognitive Services OpenAI User':
+./Set-BhgBrainAzureConfig.ps1 -ResourceName <account-name> -Model text-embedding-3-small -Dimensions 1536 -AuthMode entra
 ```
 
 It backs up `config.json` to `config.json.bak` before editing.
@@ -113,9 +152,12 @@ Teardown does **not** revert `config.json` — restore the `.bak` or set
 - **`Missing environment variable: AZURE_FOUNDRY_API_KEY`** at BHGBrain startup —
   open a new terminal (the user env var isn't visible to already-running shells),
   or re-run with the key in the current session.
-- **401/403 from the endpoint** — the account needs a custom subdomain for
+- **`401/403` from the endpoint** — the account needs a custom subdomain for
   key auth; the scripts set `--custom-domain <name>` automatically. If you made
-  the account by hand without one, recreate it.
+  the account by hand without one, recreate it. With `embedding.azure.auth =
+  "entra"`, a 401/403 means the identity lacks `Cognitive Services OpenAI User`
+  on the account (or the assignment hasn't propagated yet — wait a few minutes),
+  or `entra.scope` was overridden to a scope the resource doesn't accept.
 
 ## Backup storage (Azure Blob, Cool tier)
 
