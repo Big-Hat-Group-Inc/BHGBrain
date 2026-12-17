@@ -1,4 +1,5 @@
 import type { CircuitBreaker } from '../resilience/index.js';
+import type { LlmTokenProvider } from './token-provider.js';
 
 /**
  * Shared OpenAI-compatible chat/embedding request boundary
@@ -75,6 +76,16 @@ export interface LlmRequestOptions<T> {
   // messages, e.g. "Rerank", "Azure embeddings", "Entailment check".
   errorPrefix: string;
   /**
+   * add-entra-auth-for-foundry: optional Microsoft Entra token provider.
+   * When set, the boundary resolves a token on *every attempt* and sets
+   * `Authorization: Bearer <token>` itself, overriding any Authorization
+   * header the caller supplied — callers in entra mode pass only their
+   * non-credential headers. Resolving per attempt (the provider caches, so
+   * this is cheap) means a retry that outlives a token's remaining lifetime
+   * picks up a refreshed token instead of re-sending an expired one.
+   */
+  tokenProvider?: LlmTokenProvider;
+  /**
    * Parses and validates a successful (2xx) response's body, returning the
    * feature-specific typed result. Runs inside the same deadline and (when
    * `useBreaker`) the same breaker call as the rest of the attempt — a
@@ -89,6 +100,8 @@ export interface LlmSingleRequestOptions {
   headers: Record<string, string>;
   body: unknown;
   timeoutMs: number;
+  /** Same contract as `LlmRequestOptions.tokenProvider`, for health probes. */
+  tokenProvider?: LlmTokenProvider;
 }
 
 /**
@@ -130,6 +143,69 @@ export function resolveLlmRetryConfig(
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Extracts an HTTP status code from an Azure Identity error when it carries
+ * one (AAD/IMDS failures surface as `RestError`-shaped objects with
+ * `statusCode`); `undefined` for shapeless errors such as
+ * `CredentialUnavailableError` (no managed identity endpoint in this
+ * environment).
+ */
+function tokenErrorStatusCode(err: unknown): number | undefined {
+  if (typeof err === 'object' && err !== null && 'statusCode' in err) {
+    const statusCode = (err as { statusCode?: unknown }).statusCode;
+    if (typeof statusCode === 'number') return statusCode;
+  }
+  return undefined;
+}
+
+/**
+ * Classifies a token-acquisition failure (add-entra-auth-for-foundry) into a
+ * retryability-preserving `LlmRequestError`, mirroring the HTTP retry policy:
+ * 429 and 5xx are transient (the identity endpoint or AAD hiccuped), other
+ * 4xx (bad request, identity without the role) and shapeless errors (no
+ * managed identity here at all) are permanent — retrying cannot fix them.
+ *
+ * Sanitization guarantee: acquisition failed *before* any credential existed,
+ * and only the error's own text is included, bounded — no token, API key, or
+ * authorization header can appear in the message (and headers are never
+ * logged).
+ */
+function toTokenAcquisitionError(err: unknown, errorPrefix: string): LlmRequestError {
+  const status = tokenErrorStatusCode(err);
+  const message = `${errorPrefix} Entra token acquisition failed: ${errorMessage(err).slice(0, 200)}`;
+  if (status === 429) {
+    return new LlmRequestError(message, 'rate_limited', true, status);
+  }
+  if (typeof status === 'number' && status >= 500 && status < 600) {
+    return new LlmRequestError(message, 'server_error', true, status);
+  }
+  if (typeof status === 'number' && status >= 400 && status < 500) {
+    return new LlmRequestError(message, 'client_error', false, status);
+  }
+  return new LlmRequestError(message, 'client_error', false);
+}
+
+async function resolveToken(tokenProvider: LlmTokenProvider, errorPrefix: string): Promise<string> {
+  try {
+    return await tokenProvider.getToken();
+  } catch (err) {
+    throw toTokenAcquisitionError(err, errorPrefix);
+  }
+}
+
+/**
+ * The headers actually sent: in entra mode the boundary owns the
+ * `Authorization` header and overrides whatever the caller supplied, so a
+ * stale caller-built credential header can never leak through.
+ */
+async function resolveRequestHeaders<T>(options: LlmRequestOptions<T>): Promise<Record<string, string>> {
+  if (!options.tokenProvider) {
+    return options.headers;
+  }
+  const token = await resolveToken(options.tokenProvider, options.errorPrefix);
+  return { ...options.headers, Authorization: `Bearer ${token}` };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -200,11 +276,13 @@ async function attemptOnce<T>(options: LlmRequestOptions<T>): Promise<T> {
   const timer = setTimeout(() => controller.abort(), options.timeoutMs);
 
   try {
+    const headers = await resolveRequestHeaders(options);
+
     let response: Response;
     try {
       response = await fetch(options.url, {
         method: 'POST',
-        headers: options.headers,
+        headers,
         body: JSON.stringify(options.body),
         signal: controller.signal,
       });
@@ -314,9 +392,22 @@ export async function executeSingleLlmRequest(options: LlmSingleRequestOptions):
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs);
 
+  // Health probes: same entra contract as the retried boundary, but failures
+  // stay plain Errors (this path has no errorPrefix/classification) — the
+  // embedding health probe catches everything and reports `degraded`.
+  let headers = options.headers;
+  if (options.tokenProvider) {
+    try {
+      headers = { ...options.headers, Authorization: `Bearer ${await options.tokenProvider.getToken()}` };
+    } catch (err) {
+      clearTimeout(timeoutId);
+      throw new Error(`Entra token acquisition failed: ${errorMessage(err).slice(0, 200)}`);
+    }
+  }
+
   return fetch(options.url, {
     method: 'POST',
-    headers: options.headers,
+    headers,
     body: JSON.stringify(options.body),
     signal: controller.signal,
   }).finally(() => clearTimeout(timeoutId));

@@ -11,6 +11,7 @@ import {
   resolveLlmRetryConfig,
   LlmRequestError,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 /**
  * Three-way relationship between an existing memory and a new candidate that
@@ -70,6 +71,7 @@ export async function checkEntailment(
   breaker?: CircuitBreaker,
   metrics?: MetricsCollector,
   logger?: EntailmentLogger,
+  tokenProvider?: LlmTokenProvider,
 ): Promise<EntailmentLabel> {
   const timeoutMs = config.pipeline.contradiction_detection.timeout_ms;
   const baseUrl = resolveLlmBaseUrl(config.llm?.base_url);
@@ -77,14 +79,24 @@ export async function checkEntailment(
 
   const start = Date.now();
   try {
-    const apiKey = requireApiKey(config.pipeline.extraction_model_env, { fallbackToOpenAI: true });
+    // add-entra-auth-for-foundry: with llm.auth "entra" the extraction key
+    // env var is not read; the boundary authenticates with the
+    // managed-identity token. Exactly one of apiKey/tokenProvider is set.
+    const apiKey = config.llm?.auth === 'entra'
+      ? undefined
+      : requireApiKey(config.pipeline.extraction_model_env, { fallbackToOpenAI: true });
+    const authTokenProvider = config.llm?.auth === 'entra'
+      ? tokenProvider ?? getEntraTokenProvider(config.entra)
+      : undefined;
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
 
     const label = await executeLlmRequest({
       url: `${baseUrl}/chat/completions`,
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: {
         model: config.pipeline.extraction_model,
         temperature: 0,
@@ -98,6 +110,7 @@ export async function checkEntailment(
       breaker,
       useBreaker: breaker !== undefined,
       errorPrefix: 'Entailment check',
+      tokenProvider: authTokenProvider,
       parseResponse: async response => {
         const raw = await extractChatMessageContent(response, 'Entailment check');
         const normalized = raw.trim().toLowerCase();
@@ -149,6 +162,9 @@ export function warnIfEntailmentDegraded(
   logger: EntailmentLogger,
 ): void {
   if (!config.pipeline.contradiction_detection.enabled) return;
+  // add-entra-auth-for-foundry: entra mode resolves credentials from the
+  // managed identity, not the extraction key env var.
+  if (config.llm?.auth === 'entra') return;
 
   const key = resolveApiKey(config.pipeline.extraction_model_env, { fallbackToOpenAI: true });
   if (!key) {

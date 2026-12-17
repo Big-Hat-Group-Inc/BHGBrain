@@ -101,6 +101,7 @@ describe('OpenAIEmbeddingProvider', () => {
         azure: {
           resource_name: 'test-resource',
           api_key_env: 'AZURE_FOUNDRY_API_KEY',
+          auth: 'api-key',
         },
       },
     };

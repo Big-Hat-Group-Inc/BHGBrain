@@ -212,6 +212,37 @@ Selected via `embedding.provider` in `config.json`:
   Note the per-model dimension constraints enforced by the Zod schema
   (e.g. `text-embedding-3-small` ≤ 1536, `text-embedding-3-large` ≤ 3072).
 
+### Entra (managed identity) auth for Azure AI Foundry
+
+`add-entra-auth-for-foundry` (BIG-1281) lets every model call authenticate
+with a Microsoft Entra token from a managed identity instead of a stored key:
+
+- `embedding.azure.auth: "api-key" | "entra"` (default `"api-key"`) selects the
+  embedding credential mode; in `entra` mode the provider sends
+  `Authorization: Bearer <token>` (no `api-key` header) and `api_key_env` is
+  not read. `llm.auth: "api-key" | "entra"` (default `"api-key"`) does the
+  same for all six chat features at once (they keep targeting `llm.base_url`;
+  on Foundry the feature model must equal the deployment name).
+- Tokens come from one shared, memoized provider (`src/llm/token-provider.ts`,
+  `@azure/identity`'s `ManagedIdentityCredential` with the user-assigned
+  client ID passed explicitly) that caches and refreshes before expiry.
+  `entra.scope` (default `https://cognitiveservices.azure.com/.default`, the
+  scope the Azure-native spike confirmed for `<resource>.openai.azure.com`)
+  and `entra.client_id` (default null = system-assigned) live in the
+  top-level `entra` config section.
+- The token is applied in exactly one place — `executeLlmRequest` /
+  `executeSingleLlmRequest` (`src/llm/client.ts`) resolve it per attempt via
+  the `tokenProvider` option and set the Authorization header themselves.
+  Token-acquisition failures classify like provider errors (429/5xx
+  retryable, other 4xx/no-status not) with a bounded message that never
+  carries a token, key, or authorization header. A missing/failed identity
+  never crashes startup: it surfaces as classified embedding failures and a
+  `degraded` `embedding` health component.
+- `scripts/azure/Deploy-AzureFoundry.ps1 -ManagedIdentityPrincipalId ... -DisableKeyAuth`
+  assigns `Cognitive Services OpenAI User` idempotently, optionally deploys a
+  chat model, switches the account to Entra-only, and writes
+  `embedding.azure.auth: "entra"` via `Set-BhgBrainAzureConfig.ps1 -AuthMode`.
+
 Every `EmbeddingProvider` exposes `provider`/`model`/`dimensions` plus a derived
 `identity` string (`formatEmbeddingIdentity`, `<provider>/<model>@<dimensions>`),
 stamped on every vector-producing write onto both the `memories.embedding_model`

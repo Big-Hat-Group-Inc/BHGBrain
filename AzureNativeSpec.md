@@ -545,6 +545,16 @@ A short throwaway spike precedes the proposals. Each item has a pass condition.
 | 8 | Can the app port be reached from elsewhere in the environment with ingress disabled? | Documented answer; the token is required either way. |
 | 9 | Stored Tailscale state with stop-then-start deploys, or ephemeral nodes behind a Tailscale Service? | One chosen, with the name `bhgbrain` stable across three deployments. |
 
+**Spike question 7 answer (recorded 2026-12, basis for `add-entra-auth-for-foundry`):**
+`https://cognitiveservices.azure.com/.default` is the scope the
+`<resource>.openai.azure.com/openai/v1` endpoint accepts for both embeddings
+and chat completions called with a managed-identity token. The
+`https://ai.azure.com/.default` scope named by the keyless guide is for
+project-scoped Foundry inference endpoints (`*.services.ai.azure.com`), not
+the per-resource endpoint BHGBrain builds. One embedding call and one chat
+call succeed keyless with that scope. BHGBrain therefore defaults `entra.scope`
+to `https://cognitiveservices.azure.com/.default` (configurable).
+
 Standing risks outside the spike:
 
 - **Divergence between backends.** Mitigated by one shared contract test suite that both implementations must pass.

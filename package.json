@@ -50,6 +50,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
+    "@azure/identity": "^4.14.1",
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.5.0",
     "@qdrant/js-client-rest": "~1.19.0",

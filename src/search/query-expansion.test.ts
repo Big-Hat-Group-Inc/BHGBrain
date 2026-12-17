@@ -233,3 +233,35 @@ describe('warnIfQueryExpansionDegraded', () => {
     delete process.env.BHGBRAIN_EXTRACTION_API_KEY;
   });
 });
+
+describe('LLMQueryExpansionProvider entra mode (add-entra-auth-for-foundry)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.BHGBRAIN_EXTRACTION_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  function createEntraConfig(): BrainConfig {
+    return {
+      ...createConfig(),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+    } as unknown as BrainConfig;
+  }
+
+  it('is configured without any key env var and sends the managed-identity token', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => chatResponse(withVariants(['deploy production'])));
+    vi.stubGlobal('fetch', fetchMock);
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const provider = new LLMQueryExpansionProvider(createEntraConfig(), undefined, undefined, undefined, tokenProvider);
+    expect(provider.configured).toBe(true);
+    await expect(provider.generateVariants('how do we deploy', 'paraphrase', 2, 3000)).resolves.toEqual(['deploy production']);
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+});

@@ -242,3 +242,56 @@ describe('warnIfEntailmentDegraded', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 });
+
+describe('checkEntailment entra mode (add-entra-auth-for-foundry)', () => {
+  const originalFetch = global.fetch;
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    delete process.env.TEST_EXTRACTION_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  function makeEntraConfig(): BrainConfig {
+    return {
+      ...makeConfig(),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+    } as unknown as BrainConfig;
+  }
+
+  it('classifies with the managed-identity token and no key env var read', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => jsonResponse({
+      choices: [{ message: { content: 'refine' } }],
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const result = await checkEntailment('existing', 'candidate', makeEntraConfig(), undefined, undefined, undefined, tokenProvider);
+
+    expect(result).toBe('refine');
+    const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit];
+    expect(url).toBe('https://test-resource.openai.azure.com/openai/v1/chat/completions');
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+
+  it('fails open with a BrainError when token acquisition fails', async () => {
+    global.fetch = vi.fn(async () => jsonResponse({ choices: [{ message: { content: 'agree' } }] })) as unknown as typeof fetch;
+    const tokenProvider = {
+      getToken: async () => { throw Object.assign(new Error('IMDS unavailable'), { statusCode: 503 }); },
+    };
+
+    await expect(
+      checkEntailment('existing', 'candidate', makeEntraConfig(), undefined, undefined, undefined, tokenProvider),
+    ).rejects.toBeInstanceOf(BrainError);
+  });
+
+  it('warnIfEntailmentDegraded stays silent in entra mode with no key configured', () => {
+    const logger = { warn: vi.fn() };
+    warnIfEntailmentDegraded(makeEntraConfig(), logger);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+});

@@ -3,6 +3,7 @@ import type { MetricsCollector } from '../health/metrics.js';
 import type { CircuitBreaker } from '../resilience/index.js';
 import { formatEmbeddingIdentity, chunkInputs, classifyEmbeddingError, parseAndValidateEmbeddingsResponse, type EmbeddingProvider } from './index.js';
 import { executeLlmRequest, executeSingleLlmRequest, requireApiKey, type LlmRetryConfig } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 import { embeddingUnavailable } from '../errors/index.js';
 
 function shouldIncludeDimensions(model: string): boolean {
@@ -21,7 +22,10 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
   readonly dimensions: number;
   readonly identity: string;
   private readonly baseUrl: string;
-  private readonly apiKey: string;
+  // api-key mode only; undefined in entra mode (see requestHeaders()).
+  private readonly apiKey: string | undefined;
+  // entra mode only; the boundary turns it into the Authorization header.
+  private readonly tokenProvider: LlmTokenProvider | undefined;
   private readonly requestTimeoutMs: number;
   private readonly maxBatchInputs: number;
   private readonly retry: LlmRetryConfig;
@@ -32,6 +36,7 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
     config: BrainConfig,
     breaker?: CircuitBreaker,
     metrics?: MetricsCollector,
+    tokenProvider?: LlmTokenProvider,
   ) {
     this.model = config.embedding.model;
     this.dimensions = config.embedding.dimensions;
@@ -52,12 +57,22 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
     const resourceName = azureConfig.resource_name;
     this.baseUrl = `https://${resourceName}.openai.azure.com/openai/v1`;
 
-    // Azure retains its derived per-resource endpoint (never the shared
-    // `llm.base_url`) — see design.md Decision #3 — but credential
-    // resolution goes through the same shared helper as every other
-    // feature, no OPENAI_API_KEY fallback (Azure and OpenAI keys are never
-    // interchangeable).
-    this.apiKey = requireApiKey(azureConfig.api_key_env);
+    if (azureConfig.auth === 'entra') {
+      // No API key is required or read in entra mode: the managed identity
+      // supplies the credential (add-entra-auth-for-foundry). Construction
+      // never touches the identity endpoint — token acquisition happens at
+      // request/probe time and surfaces as classified embedding failures /
+      // a degraded `embedding` health component, never a startup crash.
+      // Defaults to the memoized process-wide provider; tests inject a stub.
+      this.tokenProvider = tokenProvider ?? getEntraTokenProvider(config.entra);
+    } else {
+      // Azure retains its derived per-resource endpoint (never the shared
+      // `llm.base_url`) — see design.md Decision #3 — but credential
+      // resolution goes through the same shared helper as every other
+      // feature, no OPENAI_API_KEY fallback (Azure and OpenAI keys are never
+      // interchangeable).
+      this.apiKey = requireApiKey(azureConfig.api_key_env);
+    }
 
     this.breaker = breaker;
     this.metrics = metrics;
@@ -116,10 +131,14 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
   }
 
   private requestHeaders(): Record<string, string> {
-    return {
-      'api-key': this.apiKey,
-      'Content-Type': 'application/json',
-    };
+    // entra mode: the shared request boundary sets `Authorization: Bearer
+    // <token>` from the token provider (per attempt) — only non-credential
+    // headers are built here, so no api-key header is ever sent.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers['api-key'] = this.apiKey;
+    }
+    return headers;
   }
 
   // Wraps the whole logical operation (all retry attempts) in a single breaker
@@ -138,6 +157,7 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
       breaker: this.breaker,
       useBreaker,
       errorPrefix: 'Azure',
+      tokenProvider: this.tokenProvider,
       parseResponse: async response => parseAndValidateEmbeddingsResponse(response, texts.length, this.dimensions, 'Azure'),
     });
   }
@@ -148,6 +168,7 @@ export class AzureFoundryEmbeddingProvider implements EmbeddingProvider {
       headers: this.requestHeaders(),
       body: this.buildRequestBody(texts),
       timeoutMs: this.requestTimeoutMs,
+      tokenProvider: this.tokenProvider,
     });
   }
 }

@@ -9,6 +9,7 @@ import {
   resolveLlmRetryConfig,
   LlmRequestError,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 const MAX_SUMMARY_CHARS = 120;
 
@@ -89,26 +90,38 @@ export class DistillationLLMClient {
     private readonly config: BrainConfig,
     private readonly breaker?: CircuitBreaker,
     private readonly metrics?: MetricsCollector,
+    // add-entra-auth-for-foundry: entra-mode override for tests; production
+    // falls back to the memoized process-wide provider (see distill()).
+    private readonly tokenProvider?: LlmTokenProvider,
   ) {}
 
   async distill(memories: DistillationSourceMemory[]): Promise<DistillationOutput> {
+    // add-entra-auth-for-foundry: with llm.auth "entra" the extraction key
+    // env var is not read; the boundary authenticates with the
+    // managed-identity token. Exactly one of apiKey/tokenProvider is set.
+    const entra = this.config.llm?.auth === 'entra';
     const envVar = this.config.pipeline.extraction_model_env;
-    const apiKey = resolveApiKey(envVar, { fallbackToOpenAI: true });
-    if (!apiKey) {
+    const apiKey = entra ? undefined : resolveApiKey(envVar, { fallbackToOpenAI: true });
+    if (!entra && !apiKey) {
       throw new DistillationLLMError(`Missing environment variable: ${envVar}`, 'no_key');
     }
+    const authTokenProvider = entra
+      ? this.tokenProvider ?? getEntraTokenProvider(this.config.entra)
+      : undefined;
 
     const baseUrl = resolveLlmBaseUrl(this.config.llm?.base_url);
     const retry = resolveLlmRetryConfig(this.config.llm?.retry);
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${apiKey}`;
+    }
 
     const start = Date.now();
     try {
       return await executeLlmRequest({
         url: `${baseUrl}/chat/completions`,
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-        },
+        headers,
         body: {
           model: this.config.pipeline.extraction_model,
           temperature: 0,
@@ -122,6 +135,7 @@ export class DistillationLLMClient {
         breaker: this.breaker,
         useBreaker: this.breaker !== undefined,
         errorPrefix: 'Distillation LLM',
+        tokenProvider: authTokenProvider,
         parseResponse: async response => this.parseDistillationOutput(response),
       });
     } catch (err) {
@@ -171,6 +185,9 @@ export function warnIfDistillationDegraded(
   logger: { warn: (obj: Record<string, unknown>) => void },
 ): void {
   if (!config.retention.distillation.enabled) return;
+  // add-entra-auth-for-foundry: entra mode resolves credentials from the
+  // managed identity, not the extraction key env var.
+  if (config.llm?.auth === 'entra') return;
 
   const key = resolveApiKey(config.pipeline.extraction_model_env, { fallbackToOpenAI: true });
   if (!key) {

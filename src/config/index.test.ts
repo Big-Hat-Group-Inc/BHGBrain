@@ -211,6 +211,84 @@ describe('llm config (unify-llm-client-boundaries)', () => {
   });
 });
 
+describe('entra config (add-entra-auth-for-foundry)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  function writeConfig(raw: unknown): string {
+    const dir = mkdtempSync(join(tmpdir(), 'bhgbrain-config-'));
+    tempDirs.push(dir);
+    const configPath = join(dir, 'config.json');
+    writeFileSync(configPath, JSON.stringify(raw));
+    return configPath;
+  }
+
+  it('defaults llm.auth and embedding.azure.auth to api-key and leaves existing installs unchanged', () => {
+    const config = loadConfig(writeConfig({
+      embedding: {
+        provider: 'azure-foundry',
+        azure: { resource_name: 'test-resource' },
+      },
+    }));
+
+    expect(config.llm.auth).toBe('api-key');
+    expect(config.embedding.azure?.auth).toBe('api-key');
+    expect(config.embedding.azure?.api_key_env).toBe('AZURE_FOUNDRY_API_KEY');
+  });
+
+  it('defaults the entra section to the spike-confirmed scope and a system-assigned identity', () => {
+    const config = loadConfig(writeConfig({}));
+
+    expect(config.entra).toEqual({
+      scope: 'https://cognitiveservices.azure.com/.default',
+      client_id: null,
+    });
+  });
+
+  it('accepts entra auth modes with explicit scope and user-assigned client ID', () => {
+    const config = loadConfig(writeConfig({
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      embedding: {
+        provider: 'azure-foundry',
+        azure: {
+          resource_name: 'test-resource',
+          auth: 'entra',
+        },
+      },
+      entra: {
+        scope: 'https://cognitiveservices.azure.com/.default',
+        client_id: '11111111-2222-3333-4444-555555555555',
+      },
+    }));
+
+    expect(config.llm.auth).toBe('entra');
+    expect(config.embedding.azure?.auth).toBe('entra');
+    expect(config.entra.client_id).toBe('11111111-2222-3333-4444-555555555555');
+  });
+
+  it('rejects unknown auth mode values for llm.auth and embedding.azure.auth', () => {
+    expect(() => loadConfig(writeConfig({ llm: { auth: 'oidc' } }))).toThrow(/llm/);
+    expect(() => loadConfig(writeConfig({
+      embedding: { provider: 'azure-foundry', azure: { resource_name: 'test-resource', auth: 'token' } },
+    }))).toThrow(/embedding/);
+  });
+
+  it('rejects an empty entra scope', () => {
+    expect(() => loadConfig(writeConfig({ entra: { scope: '' } }))).toThrow();
+  });
+});
+
 describe('retention.distillation.llm_timeout_ms config', () => {
   const tempDirs: string[] = [];
 

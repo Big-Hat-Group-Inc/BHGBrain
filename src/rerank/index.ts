@@ -9,6 +9,7 @@ import {
   resolveLlmBaseUrl,
   resolveLlmRetryConfig,
 } from '../llm/client.js';
+import { getEntraTokenProvider, type LlmTokenProvider } from '../llm/token-provider.js';
 
 // A single recall candidate as offered to the rerank provider: only the
 // fields the LLM needs to judge relevance, never the full SearchResult (no
@@ -71,7 +72,10 @@ const RERANK_SYSTEM_PROMPT =
  */
 export class OpenAiRerankProvider implements RerankProvider {
   readonly provider = 'openai';
-  private readonly apiKey: string;
+  // Exactly one of apiKey (api-key mode) / tokenProvider (llm.auth "entra")
+  // is set; entra mode never reads the rerank key env var.
+  private readonly apiKey: string | undefined;
+  private readonly tokenProvider: LlmTokenProvider | undefined;
   private readonly model: string;
   private readonly timeoutMs: number;
   private readonly baseUrl: string;
@@ -81,13 +85,21 @@ export class OpenAiRerankProvider implements RerankProvider {
     config: BrainConfig,
     private readonly breaker?: CircuitBreaker,
     private readonly metrics?: MetricsCollector,
+    tokenProvider?: LlmTokenProvider,
   ) {
     this.model = config.search.rerank.model;
     this.timeoutMs = config.search.rerank.timeout_ms;
-    // No OPENAI_API_KEY fallback — documented, deliberate: reranking is a
-    // separately-keyed opt-in that never silently consumes the embedding or
-    // extraction key/budget (README.md "Environment Variables").
-    this.apiKey = requireApiKey(config.search.rerank.model_env);
+    if (config.llm?.auth === 'entra') {
+      // add-entra-auth-for-foundry: the boundary authenticates with the
+      // managed-identity token; the (deliberately unfallback'd) rerank key
+      // env var is not read.
+      this.tokenProvider = tokenProvider ?? getEntraTokenProvider(config.entra);
+    } else {
+      // No OPENAI_API_KEY fallback — documented, deliberate: reranking is a
+      // separately-keyed opt-in that never silently consumes the embedding or
+      // extraction key/budget (README.md "Environment Variables").
+      this.apiKey = requireApiKey(config.search.rerank.model_env);
+    }
     this.baseUrl = resolveLlmBaseUrl(config.llm?.base_url);
     this.retry = resolveLlmRetryConfig(config.llm?.retry);
   }
@@ -110,12 +122,15 @@ export class OpenAiRerankProvider implements RerankProvider {
   // `parseAndValidate`'s own JSON.parse + schema check of the inner content
   // is unchanged from before this migration.
   private async callChatCompletion(query: string, candidates: RerankCandidate[]): Promise<string> {
+    // Entra mode: no caller-built Authorization header — the boundary sets
+    // the bearer token per attempt from the token provider.
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.apiKey !== undefined) {
+      headers['Authorization'] = `Bearer ${this.apiKey}`;
+    }
     return executeLlmRequest({
       url: `${this.baseUrl}/chat/completions`,
-      headers: {
-        'Authorization': `Bearer ${this.apiKey}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: {
         model: this.model,
         response_format: { type: 'json_object' },
@@ -129,6 +144,7 @@ export class OpenAiRerankProvider implements RerankProvider {
       breaker: this.breaker,
       useBreaker: this.breaker !== undefined,
       errorPrefix: 'Rerank',
+      tokenProvider: this.tokenProvider,
       parseResponse: async response => extractChatMessageContent(response, 'Rerank'),
     });
   }
@@ -187,12 +203,12 @@ export class DegradedRerankProvider implements RerankProvider {
 
 export function createRerankProvider(
   config: BrainConfig,
-  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector },
+  options?: { breaker?: CircuitBreaker; metrics?: MetricsCollector; tokenProvider?: LlmTokenProvider },
 ): RerankProvider {
   switch (config.search.rerank.provider) {
     case 'openai':
       try {
-        return new OpenAiRerankProvider(config, options?.breaker, options?.metrics);
+        return new OpenAiRerankProvider(config, options?.breaker, options?.metrics, options?.tokenProvider);
       } catch (error) {
         if (isMissingCredentialError(error)) {
           return new DegradedRerankProvider(config);
@@ -251,10 +267,11 @@ export function resolveRerankBootstrap(
     breaker: CircuitBreaker;
     metrics?: MetricsCollector;
     logger: { warn: (obj: Record<string, unknown>) => void };
+    tokenProvider?: LlmTokenProvider;
   },
 ): RerankBootstrapResult {
   const rerank = config.search.rerank.enabled
-    ? createRerankProvider(config, { breaker: options.breaker, metrics: options.metrics })
+    ? createRerankProvider(config, { breaker: options.breaker, metrics: options.metrics, tokenProvider: options.tokenProvider })
     : undefined;
   if (rerank) {
     warnIfRerankDegraded(rerank, config, options.logger);

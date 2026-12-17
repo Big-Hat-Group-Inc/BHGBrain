@@ -184,3 +184,62 @@ describe('warnIfDistillationDegraded', () => {
     expect(logger.warn).not.toHaveBeenCalled();
   });
 });
+
+describe('DistillationLLMClient entra mode (add-entra-auth-for-foundry)', () => {
+  let originalFetch: typeof fetch;
+
+  beforeEach(() => {
+    originalFetch = global.fetch;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    delete process.env.BHGBRAIN_EXTRACTION_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+  });
+
+  function entraConfig(): BrainConfig {
+    return {
+      ...config(),
+      llm: {
+        auth: 'entra',
+        base_url: 'https://test-resource.openai.azure.com/openai/v1',
+      },
+      entra: { scope: 'https://cognitiveservices.azure.com/.default', client_id: null },
+      retention: { distillation: { llm_timeout_ms: 10_000 } },
+    } as unknown as BrainConfig;
+  }
+
+  it('distills with the managed-identity token instead of a key (no no_key skip)', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => jsonResponse({
+      choices: [{ message: { content: JSON.stringify({ content: 'We deploy via GitHub Actions.', summary: 'Deploys via Actions' }) } }],
+    }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const tokenProvider = { getToken: vi.fn(async () => 'entra-token') };
+
+    const client = new DistillationLLMClient(entraConfig(), undefined, undefined, tokenProvider);
+    const result = await client.distill(MEMORIES);
+
+    expect(result.content).toBe('We deploy via GitHub Actions.');
+    const [url, init] = fetchMock.mock.calls[0]! as [string, RequestInit];
+    expect(url).toBe('https://test-resource.openai.azure.com/openai/v1/chat/completions');
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+
+  it('surfaces a failed identity as reason llm_error, not no_key', async () => {
+    global.fetch = vi.fn(async () => jsonResponse({ choices: [{ message: { content: '{}' } }] })) as unknown as typeof fetch;
+    const tokenProvider = { getToken: async () => { throw new Error('no managed identity endpoint'); } };
+
+    const client = new DistillationLLMClient(entraConfig(), undefined, undefined, tokenProvider);
+    await expect(client.distill(MEMORIES)).rejects.toMatchObject({ reason: 'llm_error' });
+  });
+
+  it('warnIfDistillationDegraded stays silent in entra mode with no key configured', () => {
+    const logger = { warn: vi.fn() };
+    warnIfDistillationDegraded(
+      { ...config(), llm: { auth: 'entra' }, retention: { distillation: { enabled: true } } } as unknown as BrainConfig,
+      logger,
+    );
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+});

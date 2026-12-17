@@ -138,6 +138,36 @@ describe('executeSingleLlmRequest', () => {
     expect(JSON.parse(init.body as string)).toEqual({ a: 1 });
   });
 
+  it('sets the Authorization header from the token provider (entra mode)', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await executeSingleLlmRequest({
+      url: 'https://example.test/x',
+      headers: { 'Content-Type': 'application/json' },
+      body: { a: 1 },
+      timeoutMs: 1000,
+      tokenProvider: { getToken: async () => 'entra-token' },
+    });
+
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect((init!.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+  });
+
+  it('throws a sanitized error and never reaches fetch when token acquisition fails', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(executeSingleLlmRequest({
+      url: 'https://example.test/x',
+      headers: {},
+      body: {},
+      timeoutMs: 1000,
+      tokenProvider: { getToken: async () => { throw new Error('no managed identity endpoint'); } },
+    })).rejects.toThrow('Entra token acquisition failed: no managed identity endpoint');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('aborts once timeoutMs elapses', async () => {
     vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => {
@@ -329,6 +359,99 @@ describe('executeLlmRequest', () => {
       retry: { maxAttempts: 2, backoffMs: 1, maxBackoffMs: 10 },
     }))).rejects.toMatchObject({ code: 'network_error', retryable: true });
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  describe('with a token provider (entra mode)', () => {
+    it('sets Authorization itself, overriding any caller-supplied credential header', async () => {
+      const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response('ok', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+
+      await executeLlmRequest(baseOptions({
+        headers: { Authorization: 'Bearer stale-caller-key' },
+        tokenProvider: { getToken: async () => 'entra-token' },
+        parseResponse: async r => r.text(),
+      }));
+
+      const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer entra-token');
+    });
+
+    it('resolves a token per attempt so retries pick up refreshed tokens', async () => {
+      let calls = 0;
+      const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => {
+        calls++;
+        if (calls === 1) return new Response('', { status: 503 });
+        return new Response('ok', { status: 200 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      let tokenSeq = 0;
+      const tokenProvider = { getToken: vi.fn(async () => `token-${++tokenSeq}`) };
+
+      await executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async r => r.text(),
+        retry: { maxAttempts: 3, backoffMs: 1, maxBackoffMs: 10 },
+      }));
+
+      expect(tokenProvider.getToken).toHaveBeenCalledTimes(2);
+      const [firstInit, secondInit] = [fetchMock.mock.calls[0]![1], fetchMock.mock.calls[1]![1]] as [RequestInit, RequestInit];
+      expect((firstInit.headers as Record<string, string>)['Authorization']).toBe('Bearer token-1');
+      expect((secondInit.headers as Record<string, string>)['Authorization']).toBe('Bearer token-2');
+    });
+
+    it('classifies a transient Azure token failure as retryable server_error and never reaches fetch', async () => {
+      const fetchMock = vi.fn(async () => new Response('unused', { status: 200 }));
+      vi.stubGlobal('fetch', fetchMock);
+      const transient = Object.assign(new Error('IMDS temporarily unavailable'), { statusCode: 503 });
+      const tokenProvider = { getToken: vi.fn(async () => { throw transient; }) };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 2, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'server_error', retryable: true, status: 503 });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('classifies a permanent Azure token failure (403) as non-retryable client_error', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('unused', { status: 200 })));
+      const permanent = Object.assign(new Error('identity lacks the Cognitive Services OpenAI User role'), { statusCode: 403 });
+      const tokenProvider = { getToken: async () => { throw permanent; } };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 3, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'client_error', retryable: false, status: 403 });
+    });
+
+    it('classifies a shapeless CredentialUnavailableError as non-retryable', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('unused', { status: 200 })));
+      const unavailable = new Error('ManagedIdentityCredential: no managed identity endpoint found');
+      unavailable.name = 'CredentialUnavailableError';
+      const tokenProvider = { getToken: async () => { throw unavailable; } };
+
+      await expect(executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+        retry: { maxAttempts: 3, backoffMs: 1, maxBackoffMs: 10 },
+      }))).rejects.toMatchObject({ code: 'client_error', retryable: false });
+    });
+
+    it('never leaks the token into error messages when the provider rejects the request', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('invalid subscription key', { status: 401 })));
+      const tokenProvider = { getToken: async () => 'super-secret-entra-token' };
+
+      const err: unknown = await executeLlmRequest(baseOptions({
+        tokenProvider,
+        parseResponse: async () => 'unused',
+      })).catch(e => e);
+
+      expect(err).toBeInstanceOf(LlmRequestError);
+      expect((err as LlmRequestError).code).toBe('client_error');
+      expect((err as LlmRequestError).message).not.toContain('super-secret-entra-token');
+      expect((err as LlmRequestError).message).toContain('Test API error 401');
+    });
   });
 });
 
