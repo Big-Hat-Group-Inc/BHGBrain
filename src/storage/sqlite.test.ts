@@ -396,6 +396,25 @@ describe('SqliteStore', () => {
     prepareSpy.mockRestore();
   });
 
+  it('a read marks the payload stale, not the vector unsynced (refresh-vector-payload-after-reads)', () => {
+    const mem = { ...sampleMemory(), id: '550e8400-e29b-41d4-a716-446655440025' };
+    store.insertMemory(mem);
+    expect(store.listStalePayloads(10)).toEqual([]);
+
+    store.recordAccessBatch([{ id: mem.id, access_count: 1, last_accessed: '2026-02-01T00:00:00Z' }]);
+    expect(store.listStalePayloads(10).map(m => m.id)).toEqual([mem.id]);
+    expect(store.countUnsyncedVectors()).toBe(0);
+
+    store.markPayloadsRefreshed([mem.id]);
+    expect(store.listStalePayloads(10)).toEqual([]);
+
+    store.recordAccess(mem.id, 2, '2026-02-02T00:00:00Z');
+    expect(store.listStalePayloads(10)).toHaveLength(1);
+    store.markPayloadsDrifted([mem.id]);
+    expect(store.listStalePayloads(10)).toEqual([]);
+    expect(store.countUnsyncedVectors()).toBe(1);
+  });
+
   it('recordAccessBatch clears expires_at when explicitly passed null', () => {
     const mem = { ...sampleMemory(), id: '550e8400-e29b-41d4-a716-446655440022' };
     store.insertMemory(mem);

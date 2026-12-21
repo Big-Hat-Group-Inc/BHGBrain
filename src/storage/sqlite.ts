@@ -160,6 +160,9 @@ export interface SqliteStorage {
   markVectorsSyncBatch(ids: string[], synced: boolean, options?: { lifecycleToken?: LifecycleOperationToken }): void;
   markAllVectorsSyncState(synced: boolean, options?: { lifecycleToken?: LifecycleOperationToken }): number;
   recordAccessBatch(updates: AccessUpdate[]): void;
+  listStalePayloads(limit: number, afterId?: string): MemoryRecordWithoutEmbedding[];
+  markPayloadsRefreshed(ids: string[]): void;
+  markPayloadsDrifted(ids: string[]): void;
   listExpiredMemories(nowIso: string, tier?: RetentionTier): MemoryRecordWithoutEmbedding[];
   listExpiredMemoriesPage(
     nowIso: string, limit: number, cursor?: string, tier?: RetentionTier,
@@ -286,6 +289,7 @@ CREATE TABLE IF NOT EXISTS memories (
   archived INTEGER NOT NULL DEFAULT 0,
   vector_synced INTEGER NOT NULL DEFAULT 1,
   vector_sync_error TEXT,
+  payload_synced INTEGER NOT NULL DEFAULT 1,
   deletion_pending INTEGER NOT NULL DEFAULT 0,
   pinned INTEGER NOT NULL DEFAULT 0,
   device_id TEXT,
@@ -319,6 +323,9 @@ CREATE INDEX IF NOT EXISTS idx_memories_ns_created ON memories(namespace, create
 CREATE INDEX IF NOT EXISTS idx_memories_ns_coll_created ON memories(namespace, collection, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_memories_stale_accessed ON memories(stale, last_accessed);
 CREATE INDEX IF NOT EXISTS idx_memories_unsynced_created ON memories(vector_synced, created_at, id);
+-- refresh-vector-payload-after-reads: partial, so the once-a-minute "is
+-- anything stale?" question costs nothing on a store where nothing is.
+CREATE INDEX IF NOT EXISTS idx_memories_payload_stale ON memories(id) WHERE payload_synced = 0;
 DROP INDEX IF EXISTS idx_memories_namespace;
 DROP INDEX IF EXISTS idx_memories_collection;
 
@@ -1966,7 +1973,7 @@ export class SqliteStore implements SqliteStorage {
     reviewDue?: string | null,
   ): void {
     if (this.lifecycleOperation) return;
-    const sets = ['access_count = ?', 'last_accessed = ?'];
+    const sets = ['access_count = ?', 'last_accessed = ?', 'payload_synced = 0'];
     const params: SqlParams = [accessCount, lastAccessed];
     if (expiresAt !== undefined) {
       sets.push('expires_at = ?');
@@ -2082,12 +2089,53 @@ export class SqliteStore implements SqliteStorage {
         stmt.run(...params);
       }
       // Access-driven retention/review changes affect Qdrant filtering and
-      // ranking metadata. Search uses this SQLite-only hot path, so leave an
-      // explicit repair marker instead of silently serving stale payloads.
+      // ranking metadata. Search uses this SQLite-only hot path, so only leave
+      // a marker here; `StorageManager.refreshStalePayloads` picks it up in the
+      // background. The vector itself is untouched by a read, so
+      // `vector_synced` (which health reports as drift) stays as it is.
       const ids = updates.map(update => update.id);
       const placeholders = ids.map(() => '?').join(', ');
-      this.execSql(`UPDATE memories SET vector_synced = 0 WHERE id IN (${placeholders})`, ids);
+      this.execSql(`UPDATE memories SET payload_synced = 0 WHERE id IN (${placeholders})`, ids);
     });
+  }
+
+  /**
+   * Memories whose vector payload lags behind this database (see
+   * `recordAccessBatch`), in id order after `afterId`.
+   */
+  listStalePayloads(limit: number, afterId = ''): MemoryRecordWithoutEmbedding[] {
+    return this.queryMemories(
+      `SELECT * FROM memories INDEXED BY idx_memories_payload_stale
+       WHERE payload_synced = 0 AND id > ? AND archived = 0 AND deletion_pending = 0
+       ORDER BY id LIMIT ?`,
+      [afterId, limit],
+    );
+  }
+
+  /** The vector store holds this memory's vector and its current metadata. */
+  markPayloadsRefreshed(ids: string[]): void {
+    this.assertMutableAllowed();
+    if (ids.length === 0) return;
+    const placeholders = ids.map(() => '?').join(', ');
+    this.execSql(
+      `UPDATE memories SET payload_synced = 1, vector_synced = 1, vector_sync_error = NULL
+       WHERE id IN (${placeholders})`,
+      ids,
+    );
+  }
+
+  /**
+   * The vector is missing, or was made from other content: no payload refresh
+   * can mend that, so hand the memory over to vector reconciliation.
+   */
+  markPayloadsDrifted(ids: string[]): void {
+    this.assertMutableAllowed();
+    if (ids.length === 0) return;
+    const placeholders = ids.map(() => '?').join(', ');
+    this.execSql(
+      `UPDATE memories SET payload_synced = 1, vector_synced = 0 WHERE id IN (${placeholders})`,
+      ids,
+    );
   }
 
   listExpiredMemories(nowIso: string, tier?: RetentionTier): MemoryRecordWithoutEmbedding[] {
@@ -3296,12 +3344,25 @@ export class SqliteStore implements SqliteStorage {
       { name: 'derived_from', sql: `ALTER TABLE memories ADD COLUMN derived_from TEXT` },
       { name: 'origin', sql: `ALTER TABLE memories ADD COLUMN origin TEXT` },
       { name: 'confidence', sql: `ALTER TABLE memories ADD COLUMN confidence REAL NOT NULL DEFAULT 1.0` },
+      { name: 'payload_synced', sql: `ALTER TABLE memories ADD COLUMN payload_synced INTEGER NOT NULL DEFAULT 1` },
     ];
 
     for (const column of requiredColumns) {
       if (!existingColumns.has(column.name)) {
         this.db.exec(column.sql);
       }
+    }
+
+    // Before this column existed, every read cleared `vector_synced` instead,
+    // and nothing set it again. Queue those rows once for a payload refresh,
+    // which tells them apart from real vector drift by comparing checksums
+    // with the vector store. Rows without an embedding stamp never had a
+    // vector, so there is no payload of theirs to refresh.
+    if (!existingColumns.has('payload_synced')) {
+      this.db.exec(
+        `UPDATE memories SET payload_synced = 0
+         WHERE vector_synced = 0 AND embedding_model IS NOT NULL AND archived = 0`,
+      );
     }
   }
 

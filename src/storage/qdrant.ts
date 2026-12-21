@@ -327,6 +327,52 @@ export class QdrantStore {
     });
   }
 
+  /**
+   * What the given points say their vector was made from. Points (or a whole
+   * collection) that do not exist are left out.
+   */
+  async getVectorStamps(
+    namespace: string,
+    collection: string,
+    ids: string[],
+  ): Promise<Map<string, { checksum: string | null; embeddingModel: string | null }>> {
+    if (ids.length === 0) return new Map();
+    const text = (value: unknown): string | null => (typeof value === 'string' ? value : null);
+    return this.executeWithBreaker(async () => {
+      try {
+        const points = await this.client.retrieve(this.collectionName(namespace, collection), {
+          ids,
+          with_payload: ['checksum', 'embedding_model'],
+          with_vector: false,
+        });
+        return new Map(points.map(point => [String(point.id), {
+          checksum: text(point.payload?.['checksum']),
+          embeddingModel: text(point.payload?.['embedding_model']),
+        }]));
+      } catch (err) {
+        if (this.isNotFoundError(err)) return new Map();
+        throw err;
+      }
+    });
+  }
+
+  /** `updatePayload` for many points of one collection in a single request. */
+  async updatePayloads(
+    namespace: string,
+    collection: string,
+    items: Array<{ id: string; payload: Record<string, unknown> }>,
+  ): Promise<void> {
+    if (items.length === 0) return;
+    await this.executeWithBreaker(async () => {
+      await this.client.batchUpdate(this.collectionName(namespace, collection), {
+        wait: true,
+        operations: items.map(item => ({
+          set_payload: { payload: { ...item.payload, namespace }, points: [item.id] },
+        })),
+      });
+    });
+  }
+
   async delete(namespace: string, collection: string, id: string): Promise<void> {
     await this.executeWithBreaker(async () => {
       const name = this.collectionName(namespace, collection);

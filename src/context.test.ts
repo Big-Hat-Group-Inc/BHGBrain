@@ -49,7 +49,7 @@ describe('buildToolContext (align-runtime-entrypoint-contracts task 2.1)', () =>
     const config = testConfig(dir);
     const logger = createLogger(config);
 
-    const { ctx, resources, cleanupScheduler, distillationScheduler } = await buildToolContext(config, logger);
+    const { ctx, resources, cleanupScheduler, distillationScheduler, payloadRefreshScheduler } = await buildToolContext(config, logger);
 
     expect(ctx.config).toBe(config);
     expect(ctx.storage).toBeDefined();
@@ -64,6 +64,7 @@ describe('buildToolContext (align-runtime-entrypoint-contracts task 2.1)', () =>
     expect(resources).toBeDefined();
     expect(cleanupScheduler).toBeDefined();
     expect(distillationScheduler).toBeDefined();
+    expect(payloadRefreshScheduler).toBeDefined();
 
     ctx.storage.sqlite.close();
   });

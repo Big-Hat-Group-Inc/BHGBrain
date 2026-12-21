@@ -19,6 +19,8 @@ type MockClient = {
   deleteCollection?: Mock<QdrantClient['deleteCollection']>;
   scroll?: Mock<QdrantClient['scroll']>;
   delete?: Mock<QdrantClient['delete']>;
+  retrieve?: Mock<QdrantClient['retrieve']>;
+  batchUpdate?: Mock<QdrantClient['batchUpdate']>;
 };
 
 function createStore(
@@ -1636,5 +1638,78 @@ describe('QdrantStore against the real client (fix-non-default-collection-writes
     };
     const store = createStore(client);
     await expect(store.delete('global', 'general', '00000000-0000-4000-8000-000000000001')).resolves.toBeUndefined();
+  });
+});
+
+describe('QdrantStore payload refresh calls (refresh-vector-payload-after-reads)', () => {
+  const client = (overrides: Partial<MockClient>): MockClient => ({
+    getCollections: vi.fn<QdrantClient['getCollections']>(),
+    query: vi.fn<QdrantClient['query']>(),
+    ...overrides,
+  });
+
+  it('getVectorStamps asks for the two stamp fields only, and leaves out what is not there', async () => {
+    const retrieve = vi.fn<QdrantClient['retrieve']>(async () => [
+      { id: 'a', payload: { checksum: 'sum-a', embedding_model: 'openai/x@3' } },
+      { id: 'b', payload: {} },
+    ]);
+    const store = createStore(client({ retrieve }));
+    const stamps = await store.getVectorStamps('global', 'work', ['a', 'b', 'c']);
+    expect(retrieve).toHaveBeenCalledWith(expect.stringContaining('work'), {
+      ids: ['a', 'b', 'c'], with_payload: ['checksum', 'embedding_model'], with_vector: false,
+    });
+    expect([...stamps]).toEqual([
+      ['a', { checksum: 'sum-a', embeddingModel: 'openai/x@3' }],
+      ['b', { checksum: null, embeddingModel: null }],
+    ]);
+  });
+
+  it('getVectorStamps finds nothing in a collection that does not exist, but does not hide other failures', async () => {
+    const retrieve = vi.fn<QdrantClient['retrieve']>()
+      .mockRejectedValueOnce(Object.assign(new Error('Not Found'), {
+        status: 404, data: { status: { error: "Not found: Collection `x` doesn't exist!" } },
+      }))
+      .mockRejectedValueOnce(new Error('transport failure'));
+    const store = createStore(client({ retrieve }));
+    await expect(store.getVectorStamps('global', 'work', ['a'])).resolves.toEqual(new Map());
+    await expect(store.getVectorStamps('global', 'work', ['a'])).rejects.toThrow('transport failure');
+  });
+
+  it('updatePayloads sends one request that merges into each point', async () => {
+    const batchUpdate = vi.fn<QdrantClient['batchUpdate']>(async () => []);
+    const store = createStore(client({ batchUpdate }));
+    await store.updatePayloads('global', 'work', [
+      { id: 'a', payload: { expires_at: 1 } },
+      { id: 'b', payload: { expires_at: null } },
+    ]);
+    expect(batchUpdate).toHaveBeenCalledTimes(1);
+    expect(batchUpdate).toHaveBeenCalledWith(expect.stringContaining('work'), {
+      wait: true,
+      operations: [
+        { set_payload: { payload: { expires_at: 1, namespace: 'global' }, points: ['a'] } },
+        { set_payload: { payload: { expires_at: null, namespace: 'global' }, points: ['b'] } },
+      ],
+    });
+  });
+
+  it('asks the server nothing for an empty list', async () => {
+    const retrieve = vi.fn<QdrantClient['retrieve']>();
+    const batchUpdate = vi.fn<QdrantClient['batchUpdate']>();
+    const store = createStore(client({ retrieve, batchUpdate }));
+    expect(await store.getVectorStamps('global', 'work', [])).toEqual(new Map());
+    await store.updatePayloads('global', 'work', []);
+    expect(retrieve).not.toHaveBeenCalled();
+    expect(batchUpdate).not.toHaveBeenCalled();
+  });
+
+  it('both count toward the circuit breaker', async () => {
+    const failing = (): CircuitBreaker => new CircuitBreaker({ failureThreshold: 1, openWindowMs: 60_000, halfOpenProbeCount: 1 });
+    const down = async (): Promise<never> => { throw new Error('transport failure'); };
+    const read = createStore(client({ retrieve: vi.fn<QdrantClient['retrieve']>(down) }), { breaker: failing() });
+    await expect(read.getVectorStamps('global', 'work', ['a'])).rejects.toThrow('transport failure');
+    await expect(read.getVectorStamps('global', 'work', ['a'])).rejects.toThrow('Qdrant circuit breaker is open');
+    const write = createStore(client({ batchUpdate: vi.fn<QdrantClient['batchUpdate']>(down) }), { breaker: failing() });
+    await expect(write.updatePayloads('global', 'work', [{ id: 'a', payload: {} }])).rejects.toThrow('transport failure');
+    await expect(write.updatePayloads('global', 'work', [{ id: 'a', payload: {} }])).rejects.toThrow('Qdrant circuit breaker is open');
   });
 });

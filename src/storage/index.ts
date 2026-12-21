@@ -54,6 +54,20 @@ export interface ReconcileVectorsResult {
   boundReached: boolean;
 }
 
+export interface PayloadRefreshResult {
+  // Payloads brought up to date; no embedding is made for these.
+  refreshed: number;
+  // Handed over to vector reconciliation: the vector is missing, or was made
+  // from other content.
+  drifted: number;
+  // Left for a later pass: changed while being refreshed, or so new that the
+  // vector may still be on its way.
+  deferred: number;
+  // Left for a later pass because the vector store refused or did not answer.
+  failed: number;
+  error: string | null;
+}
+
 export interface DeleteMemoriesResult {
   // Count of memories whose SQLite row was actually removed (vector delete
   // confirmed).
@@ -530,6 +544,88 @@ export class StorageManager {
       memory.id,
       toQdrantPayload(memory),
     );
+  }
+
+  /**
+   * Brings vector payloads up to date with metadata that changed in SQLite
+   * only: the read path extends expiry, promotes tiers and counts accesses
+   * without waiting for the vector store (`recordAccessBatch`), while vector
+   * search filters on the payload's own `expires_at`.
+   *
+   * No embedding is made. A point is touched only if its checksum and
+   * embedding stamp show that its vector belongs to the memory, and the fields
+   * that say so are never written here, so a refresh racing with a content
+   * update cannot make the new vector look like the old one.
+   */
+  async refreshStalePayloads(options?: { batchSize?: number; signal?: AbortSignal }): Promise<PayloadRefreshResult> {
+    const batchSize = options?.batchSize ?? 100;
+    const result: PayloadRefreshResult = { refreshed: 0, drifted: 0, deferred: 0, failed: 0, error: null };
+    const mustStop = (): boolean =>
+      options?.signal?.aborted === true || this.sqlite.isLifecycleOperationInProgress();
+
+    let afterId = '';
+    while (!mustStop()) {
+      const page = this.sqlite.listStalePayloads(batchSize, afterId);
+      if (page.length === 0) break;
+      afterId = page[page.length - 1]!.id;
+
+      const byCollection = new Map<string, MemoryRecordWithoutEmbedding[]>();
+      for (const memory of page) {
+        const key = JSON.stringify([memory.namespace, memory.collection]);
+        const group = byCollection.get(key);
+        if (group) group.push(memory);
+        else byCollection.set(key, [memory]);
+      }
+
+      for (const memories of byCollection.values()) {
+        const { namespace, collection } = memories[0]!;
+        try {
+          const stamps = await this.qdrant.getVectorStamps(namespace, collection, memories.map(m => m.id));
+          if (mustStop()) return result;
+
+          const present: Array<{ memory: MemoryRecordWithoutEmbedding; payload: Record<string, unknown> }> = [];
+          const absent: MemoryRecordWithoutEmbedding[] = [];
+          for (const memory of memories) {
+            if (vectorBelongsTo(memory, stamps.get(memory.id))) {
+              present.push({ memory, payload: toMetadataPayload(memory) });
+            } else {
+              absent.push(memory);
+            }
+          }
+
+          await this.qdrant.updatePayloads(
+            namespace, collection, present.map(({ memory, payload }) => ({ id: memory.id, payload })),
+          );
+          if (mustStop()) return result;
+
+          // Read again, now that nothing is awaited until the marks are set:
+          // what changed meanwhile keeps its marker and goes out next time.
+          const refreshed = present.filter(({ memory, payload }) => {
+            const current = this.sqlite.getMemoryById(memory.id);
+            return current?.checksum === memory.checksum
+              && JSON.stringify(toMetadataPayload(current)) === JSON.stringify(payload);
+          });
+          this.sqlite.markPayloadsRefreshed(refreshed.map(({ memory }) => memory.id));
+
+          // A new memory's row is written before its vector.
+          const settledBefore = Date.now() - VECTOR_WRITE_GRACE_MS;
+          const drifted = absent.filter(memory =>
+            Date.parse(memory.updated_at) < settledBefore
+            && this.sqlite.getMemoryById(memory.id)?.checksum === memory.checksum);
+          this.sqlite.markPayloadsDrifted(drifted.map(memory => memory.id));
+
+          result.refreshed += refreshed.length;
+          result.drifted += drifted.length;
+          result.deferred += memories.length - refreshed.length - drifted.length;
+        } catch (err) {
+          result.failed += memories.length;
+          result.error ??= (err as Error).message;
+        }
+      }
+    }
+
+    if (result.refreshed > 0 || result.drifted > 0) this.sqlite.flushIfDirty();
+    return result;
   }
 
   private markVectorFailure(
@@ -1209,6 +1305,28 @@ function isPermanentVectorFailure(error: unknown): boolean {
   if (status !== undefined) return status >= 400 && status < 500 && status !== 408 && status !== 429;
   const message = typeof candidate.message === 'string' ? candidate.message.toLowerCase() : String(error).toLowerCase();
   return /invalid|malformed|too (long|large)|content policy|unsupported input/.test(message);
+}
+
+// How long a memory may be without its vector before that counts as drift.
+const VECTOR_WRITE_GRACE_MS = 5 * 60_000;
+
+function vectorBelongsTo(
+  memory: Pick<MemoryRecordWithoutEmbedding, 'checksum' | 'vector_synced' | 'embedding_model'>,
+  stamp: { checksum: string | null; embeddingModel: string | null } | undefined,
+): boolean {
+  if (!stamp) return false;
+  // Points written before payloads carried a checksum cannot be compared;
+  // take the database's word for those.
+  if (stamp.checksum === null) return memory.vector_synced;
+  return stamp.checksum === memory.checksum
+    && stamp.embeddingModel === (memory.embedding_model ?? null);
+}
+
+/** The payload without the fields that describe what the vector was made from. */
+function toMetadataPayload(mem: Parameters<typeof toQdrantPayload>[0]): Record<string, unknown> {
+  const payload = toQdrantPayload(mem);
+  for (const field of ['content', 'summary', 'checksum', 'embedding_model']) delete payload[field];
+  return payload;
 }
 
 function toQdrantPayload(

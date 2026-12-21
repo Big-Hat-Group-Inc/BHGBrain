@@ -2718,7 +2718,7 @@ Devuelve un `HealthSnapshot` desde `GET /health`:
 | `retention` | Todos los presupuestos dentro de los límites, sin vectores no sincronizados | Presupuesto excedido O vectores no sincronizados > 0 | — |
 | `capacity` | Tamaño de BD y conteo de memorias ambos por debajo de `warn_at_percent` de sus límites configurados | Alguno cruza `warn_at_percent`, o alcanza su límite duro | — |
 | `vector_reconciliation` | SQLite y Qdrant coinciden (sin metadatos no sincronizados, sin excedente sospechado) | Reconciliando, pendiente, o un excedente vectorial sospechado | — |
-| `schedulers` | Cada trabajo programado configurado (limpieza, destilación) está activado y sin fallo registrado | Un trabajo configurado falló en su última ejecución o no está activado | — |
+| `schedulers` | Cada trabajo programado configurado (limpieza, destilación) y la actualización de los payloads vectoriales está activado y sin fallo registrado | Un trabajo configurado falló en su última ejecución o no está activado | — |
 | `bootstrap_hydration` | Cada colección de Qdrant descubierta está hidratada (o ninguna existe aún) | Al menos una colección falló al hidratarse y espera reintento | — |
 
 **Códigos de estado HTTP (`GET /health`):**

@@ -2696,7 +2696,7 @@ Returns a `HealthSnapshot` from `GET /health`:
 | `retention` | All budgets within limits, no unsynced vectors | Budget exceeded OR unsynced vectors > 0 | - |
 | `capacity` | DB size and memory count both under `warn_at_percent` of their configured limits | Either crosses `warn_at_percent`, or reaches its hard cap | - |
 | `vector_reconciliation` | SQLite and Qdrant agree (no unsynced metadata, no suspected surplus) | Reconciling, pending, or a suspected vector-only surplus | - |
-| `schedulers` | Every configured scheduled job (cleanup, distillation) is armed with no recorded failure | A configured job failed its last run or is not armed | - |
+| `schedulers` | Every configured scheduled job (cleanup, distillation) and the vector-payload refresh is armed with no recorded failure | A configured job failed its last run or is not armed | - |
 | `bootstrap_hydration` | Every discovered Qdrant collection is hydrated (or none exist yet) | At least one collection failed to hydrate and is awaiting retry | - |
 
 **Circuit breakers:** The `circuitBreakers` object reports the state of each external dependency breaker (`closed`, `open`, or `half-open`). When a breaker is `open`, requests to that dependency are short-circuited with a `CircuitOpenError` until the open window elapses and a half-open probe succeeds. Configure thresholds in `resilience.circuit_breaker` (see [Configuration](#configuration)).

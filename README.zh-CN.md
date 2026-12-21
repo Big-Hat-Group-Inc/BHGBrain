@@ -2551,7 +2551,7 @@ bhgbrain health
 | `retention` | 所有预算在限制内，无未同步向量 | 预算超出或未同步向量 > 0 | — |
 | `capacity` | 数据库大小与记忆数量均低于其配置上限的 `warn_at_percent` | 任一项越过 `warn_at_percent`，或达到其硬性上限 | — |
 | `vector_reconciliation` | SQLite 与 Qdrant 一致（无未同步元数据，无可疑盈余） | 正在对齐、待处理、或存在可疑的向量盈余 | — |
-| `schedulers` | 每个已配置的定时任务（清理、蒸馏）均已激活且无记录失败 | 某个已配置任务上次运行失败，或未激活 | — |
+| `schedulers` | 每个已配置的定时任务（清理、蒸馏）以及向量 payload 刷新均已激活且无记录失败 | 某个已配置任务上次运行失败，或未激活 | — |
 | `bootstrap_hydration` | 每个已发现的 Qdrant 集合都已 hydrate（或尚不存在任何集合） | 至少一个集合 hydration 失败，正等待重试 | — |
 
 **HTTP 状态码（`GET /health`）：**
