@@ -3,6 +3,7 @@
 import { loadFileConfig, deriveRuntimeConfig, ensureDataDir, resolveConfigPath } from './config/index.js';
 import type { SqliteStore } from './storage/sqlite.js';
 import type { CleanupScheduler, DistillationScheduler } from './backup/scheduler.js';
+import type { PayloadRefreshScheduler } from './storage/payload-refresh.js';
 import type { BackupService } from './backup/index.js';
 import { createLogger, toLogError } from './health/logger.js';
 import { createHttpServer, applyHttpServerTimeouts, listenAsync } from './transport/http.js';
@@ -18,9 +19,10 @@ interface ShutdownDeps {
   sqlite: SqliteStore;
   cleanupScheduler: CleanupScheduler;
   distillationScheduler: DistillationScheduler;
+  payloadRefreshScheduler: PayloadRefreshScheduler;
   // Cancels BackupService's pending background-reconciliation retry timer
   // (align-runtime-entrypoint-contracts task 3.3) — stopped here, alongside
-  // the two schedulers above, and always before sqlite.close() below, so a
+  // the schedulers above, and always before sqlite.close() below, so a
   // pending retry can never fire against a closed store.
   backupService: BackupService;
   transport: 'http' | 'stdio';
@@ -90,6 +92,7 @@ function createShutdown(deps: ShutdownDeps): (signal: string, opts?: { fatal?: b
       } finally {
         deps.cleanupScheduler.stop();
         deps.distillationScheduler.stop();
+        deps.payloadRefreshScheduler.stop();
         deps.backupService.stop();
         try {
           deps.sqlite.close();
@@ -180,7 +183,7 @@ async function main() {
   // CLI entrypoint (align-runtime-entrypoint-contracts task 2.1) — see
   // src/context.ts for what this builds and why it is not built inline
   // here anymore.
-  const { ctx, resources, cleanupScheduler, distillationScheduler } = await buildToolContext(config, logger);
+  const { ctx, resources, cleanupScheduler, distillationScheduler, payloadRefreshScheduler } = await buildToolContext(config, logger);
   const sqlite = ctx.storage.sqlite;
   const backupService = ctx.backup;
 
@@ -198,6 +201,7 @@ async function main() {
       sqlite,
       cleanupScheduler,
       distillationScheduler,
+      payloadRefreshScheduler,
       backupService,
       transport: 'stdio',
       drain: async () => {
@@ -227,6 +231,7 @@ async function main() {
     // branch below, which waits on a successful listener bind.
     cleanupScheduler.start();
     distillationScheduler.start();
+    payloadRefreshScheduler.start();
   } else {
     // HTTP transport — also serves real MCP (Streamable HTTP) at /mcp
     // alongside the REST convenience endpoints.
@@ -276,6 +281,7 @@ async function main() {
       sqlite,
       cleanupScheduler,
       distillationScheduler,
+      payloadRefreshScheduler,
       backupService,
       transport: 'http',
       drain: async () => {
@@ -301,6 +307,7 @@ async function main() {
     // (task 3.2) — never speculatively before bind is confirmed.
     cleanupScheduler.start();
     distillationScheduler.start();
+    payloadRefreshScheduler.start();
   }
 }
 

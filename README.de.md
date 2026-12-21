@@ -2713,7 +2713,7 @@ Gibt einen `HealthSnapshot` von `GET /health` zurück:
 | `retention` | Alle Budgets innerhalb der Limits, keine nicht synchronisierten Vektoren | Budget überschritten ODER nicht synchronisierte Vektoren > 0 | — |
 | `capacity` | DB-Größe und Speicheranzahl beide unter `warn_at_percent` ihrer konfigurierten Limits | Eine der beiden überschreitet `warn_at_percent`, oder erreicht ihre harte Obergrenze | — |
 | `vector_reconciliation` | SQLite und Qdrant stimmen überein (keine nicht synchronisierten Metadaten, kein vermuteter Überschuss) | Abgleichung läuft, steht aus, oder ein vermuteter Vektor-Überschuss | — |
-| `schedulers` | Jeder konfigurierte geplante Job (Cleanup, Distillation) ist aktiviert und ohne verzeichneten Fehler | Ein konfigurierter Job ist bei seinem letzten Lauf fehlgeschlagen oder ist nicht aktiviert | — |
+| `schedulers` | Jeder konfigurierte geplante Job (Cleanup, Distillation) und die Aktualisierung der Vektor-Payloads ist aktiviert und ohne verzeichneten Fehler | Ein konfigurierter Job ist bei seinem letzten Lauf fehlgeschlagen oder ist nicht aktiviert | — |
 | `bootstrap_hydration` | Jede entdeckte Qdrant-Collection ist hydriert (oder es existiert noch keine) | Mindestens eine Collection konnte nicht hydriert werden und wartet auf Wiederholung | — |
 
 **Circuit-Breaker:** Das `circuitBreakers`-Objekt meldet den Zustand jedes Unterbrechers für externe Abhängigkeiten (`closed`, `open` oder `half-open`). Ist ein Breaker `open`, werden Anfragen an diese Abhängigkeit bis zum Ablauf des Öffnungsfensters und einer erfolgreichen Half-Open-Probe mit einem `CircuitOpenError` kurzgeschlossen. Schwellenwerte werden über `resilience.circuit_breaker` konfiguriert (siehe [Konfiguration](#konfiguration)).

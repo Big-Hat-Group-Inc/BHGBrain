@@ -20,7 +20,7 @@
  * Deliberately excluded — genuinely transport-specific, not part of the
  * shared tool/resource graph: the HTTP listener/Express app, the MCP
  * `Server`/transport, and the shutdown/signal-handling machinery. Starting
- * `cleanupScheduler`/`distillationScheduler` is also left to the caller
+ * `cleanupScheduler`/`distillationScheduler`/`payloadRefreshScheduler` is also left to the caller
  * (`.start()` is not called here) — the CLI is a one-shot process that must
  * never arm an ongoing background timer, and the server itself must not
  * start one before its transport is actually ready (task 3.2).
@@ -42,6 +42,7 @@ import { resolveRerankBootstrap } from './rerank/index.js';
 import { BackupService } from './backup/index.js';
 import { RetentionService } from './backup/retention.js';
 import { CleanupScheduler, DistillationScheduler } from './backup/scheduler.js';
+import { PayloadRefreshScheduler } from './storage/payload-refresh.js';
 import { DistillationService } from './pipeline/distillation.js';
 import { DistillationLLMClient, warnIfDistillationDegraded } from './pipeline/distillation-llm.js';
 import { HealthService } from './health/index.js';
@@ -55,6 +56,7 @@ export interface BuiltToolContext {
   resources: ResourceHandler;
   cleanupScheduler: CleanupScheduler;
   distillationScheduler: DistillationScheduler;
+  payloadRefreshScheduler: PayloadRefreshScheduler;
 }
 
 export interface BuildToolContextOptions {
@@ -248,6 +250,10 @@ export async function buildToolContext(
   const distillationScheduler = new DistillationScheduler(config, distillationService, logger);
   warnIfDistillationDegraded(config, logger);
 
+  // Carries what reads changed in SQLite over to the vector store's payloads.
+  // `.start()` deferred for the same reason as cleanupScheduler above.
+  const payloadRefreshScheduler = new PayloadRefreshScheduler(storage, logger);
+
   const healthService = new HealthService(
     storage, embedding, config, healthBreakers, logger,
     // Omitted entirely (rather than passed as a closure that just returns
@@ -264,6 +270,7 @@ export async function buildToolContext(
         () => [
           ...(config.retention.scheduled_cleanup_enabled ? [cleanupScheduler.getState()] : []),
           ...(config.retention.distillation.enabled ? [distillationScheduler.getState()] : []),
+          payloadRefreshScheduler.getState(),
         ]
       )
       : undefined,
@@ -277,5 +284,5 @@ export async function buildToolContext(
 
   const resources = new ResourceHandler(config, storage, searchService, healthService);
 
-  return { ctx, resources, cleanupScheduler, distillationScheduler };
+  return { ctx, resources, cleanupScheduler, distillationScheduler, payloadRefreshScheduler };
 }
