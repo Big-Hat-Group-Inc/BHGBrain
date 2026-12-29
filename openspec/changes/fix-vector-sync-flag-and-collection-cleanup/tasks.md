@@ -25,7 +25,7 @@
 
 - [x] 5.1 Update `README.md`: repair tool reference (new mode, input row, output shapes, notes), CLI repair block, and the restore vector-reconciliation paragraph (stale-flag verification before `reconciled` is reported). Mirror every edit in `README.de.md`, `README.es.md`, `README.fr.md`, and `README.zh-CN.md`. Verify: all five READMEs agree section-for-section.
 - [x] 5.2 Update `AGENTS.md` where it enumerates repair modes/cancellation behavior. Verify: matches code.
-- [ ] 5.3 Run `npm run lint` and `npm test`; commit; bump the patch version from a clean tree with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
+- [x] 5.3 Run `npm run lint` and `npm test`; commit; bump the patch version from a clean tree with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
 
 ## 6. Manual follow-up after merge (not part of this change)
 
