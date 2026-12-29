@@ -1328,7 +1328,22 @@ export class StorageManager {
             }
           }
 
-          for (const current of confirmedRows) {
+          // Re-read each row after the awaited payload write, immediately
+          // before flipping the flag: a concurrent metadata update can commit
+          // in SQLite and fail its own Qdrant refresh while `updatePayloads`
+          // is in flight, re-marking the row unsynced — flipping from the
+          // stale snapshot would overwrite that and hide the drift (the same
+          // reason the stamp-read re-check above exists and
+          // refreshStalePayloads re-reads after its awaited payload write).
+          for (const row of confirmedRows) {
+            const current = this.sqlite.getMemoryById(row.id);
+            if (!current
+              || current.archived
+              || current.checksum !== row.checksum
+              || (current.embedding_model ?? null) !== (row.embedding_model ?? null)
+              || JSON.stringify(toMetadataPayload(current)) !== JSON.stringify(toMetadataPayload(row))) {
+              continue;
+            }
             this.sqlite.markVectorSync(current.id, true, {
               lifecycleToken: options?.lifecycleToken,
             });

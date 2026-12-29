@@ -813,6 +813,50 @@ describe('StorageManager cross-store consistency', () => {
       expect(qdrant.updatePayloads).not.toHaveBeenCalled();
     });
 
+    it('re-reads each row after the payload write and leaves rows re-marked unsynced during that await unflipped', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // The pass works from page snapshots (copies), not live row references.
+      // `getMemoryById` must also hand out copies — the real SqliteStore maps
+      // a fresh row object per call (`rowToMemory`), while the default mock
+      // returns the live store entry, which would let the in-flight mutation
+      // below rewrite the snapshot the flip guard compares against.
+      const realGet = vi.mocked(sqlite.getMemoryById).getMockImplementation()!;
+      vi.mocked(sqlite.getMemoryById).mockImplementation((id: string) => {
+        const mem = realGet(id);
+        return mem ? { ...mem } : null;
+      });
+      const snapshotA = { ...sqlite.getMemoryById('mem-a')! };
+      const snapshotB = { ...sqlite.getMemoryById('mem-b')! };
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([snapshotA, snapshotB])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+      // Both snapshots confirm, but while the payload write is in flight a
+      // concurrent metadata-only update commits in SQLite and fails its own
+      // Qdrant refresh — that failure path re-marks the row unsynced without
+      // changing the checksum. The flag flip must not overwrite it.
+      qdrant.updatePayloads = vi.fn(async (_namespace: string, _collection: string, _updates: Array<{ id: string; payload: Record<string, unknown> }>) => {
+        sqlite.updateMemory('mem-b', { tags: ['changed'] });
+        sqlite.markVectorSync('mem-b', false);
+      });
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 0, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps a confirmed group unsynced when its payload refresh fails, and still confirms other groups', async () => {
       const sqlite = createMockSqlite();
       const qdrant = createMockQdrant(false);
