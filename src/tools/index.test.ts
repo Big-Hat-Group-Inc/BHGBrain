@@ -248,19 +248,64 @@ describe('repair reconcile mode (BIG-929)', () => {
       remaining: 0,
       bound_reached: false,
     });
-    expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledWith(expect.objectContaining({ batchSize: 50 }));
+    expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledWith(expect.objectContaining({
+      batchSize: 50,
+      timeoutMs: 60_000,
+      maxBatches: 500,
+    }));
     // The rebuild pass runs after verification, so it only sees the leftovers
     // — and it runs bounded (design decision 3: 60 s / 500 batches) with
     // progress wired like the verify pass.
     expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalledWith(expect.objectContaining({
       batchSize: 50,
-      timeoutMs: 60_000,
+      timeoutMs: expect.any(Number),
       maxBatches: 500,
       signal: undefined,
       onProgress: expect.any(Function),
     }));
+    // Both passes share one 60 s budget (BIG-1543), so the rebuild pass gets
+    // whatever the verification pass left rather than a fresh 60 s.
+    expect(storage.reconcileVectorsFromSqlite.mock.calls[0]![0].timeoutMs).toBeLessThanOrEqual(60_000);
     expect(storage.reconcileVectorsFromSqlite.mock.invocationCallOrder[0])
       .toBeGreaterThan(storage.reconcileVectorSyncFlags.mock.invocationCallOrder[0]);
+  });
+
+  it('bounds the verification pass with the shared budget and stays resumable when it is exhausted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      // Verification consumes the entire 60 s budget on a huge backlog
+      // against a slow-but-responsive Qdrant (BIG-1543).
+      storage.reconcileVectorSyncFlags = vi.fn(async () => {
+        vi.setSystemTime(Date.now() + 60_000);
+        return { checked: 50000, confirmed: 49900, failed: 0, remaining: 100, boundReached: true };
+      });
+      let rebuildOpts: { timeoutMs?: number } | undefined;
+      storage.reconcileVectorsFromSqlite = vi.fn(async (opts: { timeoutMs?: number }) => {
+        rebuildOpts = opts;
+        return { reconciled: 0, remaining: 100, failed: 0, permanentFailures: 0, boundReached: true };
+      });
+
+      const result = await handleTool(ctx, 'repair', { mode: 'reconcile' }, 'c1') as ReconcileResult;
+
+      expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledWith(expect.objectContaining({
+        timeoutMs: 60_000,
+        maxBatches: 500,
+      }));
+      // No budget left for the rebuild pass: it must not run unbounded, and
+      // the response reports the true remainder so a later call resumes.
+      expect(rebuildOpts?.timeoutMs).toBe(0);
+      expect(result).toEqual({
+        mode: 'reconcile',
+        dry_run: false,
+        verified: 49900,
+        re_embedded: 0,
+        failed: 0,
+        remaining: 100,
+        bound_reached: true,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not double-count verification read failures retried by the rebuild pass', async () => {

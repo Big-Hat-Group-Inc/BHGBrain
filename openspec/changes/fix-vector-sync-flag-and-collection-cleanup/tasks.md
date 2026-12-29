@@ -36,6 +36,7 @@
 - [x] 6.5 Restore runs the stale-flag verification whenever `driftedCount === 0` (no longer gated on `surplusRemaining`), schedules background reconciliation when unsynced rows remain, names both work streams in the message, and degrades to `pending` via `toPendingVectorReconciliation` when the verification itself throws. Verify: backup tests cover orphan+stale-flags combined, orphan-only convergence, and verification failure after activation.
 - [x] 6.6 `handleRepairReconcile` passes the design's 60 s / 500-batch bounds to `reconcileVectorsFromSqlite` and reports progress cumulatively across both passes (`onProgress` added to the storage pass). Verify: tools tests assert the bounds and the cumulative progress reports.
 - [x] 6.7 `failed` in the reconcile result reports rebuild-pass failures only (verification read failures are retried by the rebuild pass, not double-counted). Verify: tools tests cover both the retried-success and failed-both-passes cases.
+- [x] 6.8 `handleRepairReconcile` bounds the verification pass too (Codex P2, BIG-1543): both passes share one 60 s / 500-batch budget, with the rebuild pass receiving whatever time verification left, so a slow-but-responsive Qdrant cannot hold an MCP/REST request open across the whole backlog. Verify: tools test asserts the verification call's bounds and the resumable partial result when verification exhausts the budget.
 
 ## 7. Manual follow-up after merge (not part of this change)
 

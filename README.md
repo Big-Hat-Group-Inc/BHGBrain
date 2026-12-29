@@ -4532,7 +4532,7 @@ When `device_id` is passed, `device_id_filter` holds that ID and `all_devices` i
 - `verified` counts rows whose existing Qdrant vector was confirmed (checksum and embedding stamp match) and whose `vector_synced` flag was flipped — no embedding provider call was made for them (their current metadata payload is written to the vector point first, so a payload left stale by a failed metadata refresh is refreshed rather than hidden behind the flipped flag).
 - `re_embedded` counts rows whose vector was genuinely missing or drifted and was rebuilt from the SQLite content in the same run.
 - `failed` counts only rows the rebuild pass could not re-embed: rows whose stamp read failed in the verification pass stay unsynced and are retried by the rebuild pass in the same run, so they are never double-counted.
-- The verification pass is bounded (batch size, time, and batch-count caps) and resumable: an interrupted run simply picks up the remaining unsynced rows on the next invocation. The rebuild pass that follows runs under the same bounds (60 s / 500 batches) and reports progress across both passes.
+- The verification pass is bounded (batch size, time, and batch-count caps) and resumable: an interrupted run simply picks up the remaining unsynced rows on the next invocation. Both passes share one 60 s / 500-batch budget — the rebuild pass that follows runs on whatever time the verification pass left — and progress is reported across both passes.
 - Available from the CLI regardless of `security.expose_admin_tools`: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---

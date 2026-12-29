@@ -112,10 +112,16 @@ a non-404 Qdrant failure still throws before the SQLite row is removed, preservi
    verification is also wrapped like drift detection — a failure (e.g. a second
    restore starting during the await) returns `toPendingVectorReconciliation`
    instead of failing the already-activated restore.
-6. **`repair --reconcile` rebuild pass is actually bounded.** The handler passes
-   the design's 60 s / 500-batch bounds to `reconcileVectorsFromSqlite` (which
-   gained `onProgress`), so MCP/REST calls cannot run unbounded and report
-   progress across both passes.
+6. **`repair --reconcile` passes are actually bounded.** The handler passes
+   the design's 60 s / 500-batch bounds to both storage passes: the
+   verification pass (`reconcileVectorSyncFlags`) shares that single budget
+   with the rebuild pass (`reconcileVectorsFromSqlite`, which gained
+   `onProgress`), receiving the full budget and leaving the rebuild whatever
+   time remains — so a slow-but-responsive Qdrant cannot hold an MCP/REST
+   call open across an unbounded backlog before the rebuild's limits ever
+   applied (Codex P2 review, BIG-1543). A budget-exhausted run reports
+   `bound_reached` with the true remaining count and resumes on the next
+   invocation.
 7. **`failed` reports rebuild-pass failures only.** Verification read failures
    stay unsynced and are retried by the rebuild pass in the same call, so adding
    `flags.failed` double-counted rows that failed both passes and reported

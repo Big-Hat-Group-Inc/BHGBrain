@@ -44,10 +44,13 @@ import { ZodError } from 'zod';
 const UNKNOWN_TOOL_METRIC_LABEL = 'invalid_tool';
 
 // fix-vector-sync-flag-and-collection-cleanup (BIG-929) design decision 3:
-// the `repair --reconcile` rebuild pass runs bounded exactly like restore's
+// the `repair --reconcile` passes run bounded exactly like restore's
 // background reconciliation (BackupService.BACKGROUND_RECONCILE_*), so an
 // MCP/REST call cannot run without a limit while a large missing set or a
-// slow embedding provider is processed.
+// slow embedding provider is processed. The verification pass shares this
+// single budget with the rebuild pass (BIG-1543): it only reads stamps, but
+// against a slow-yet-responsive Qdrant it could otherwise scan an unbounded
+// backlog before the rebuild's limits ever applied.
 const RECONCILE_REBUILD_TIMEOUT_MS = 60_000;
 const RECONCILE_REBUILD_MAX_BATCHES = 500;
 
@@ -1553,18 +1556,29 @@ async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCt
   // BIG-929): rows whose vector already exists in Qdrant with a matching
   // checksum/stamp only need their stale `vector_synced` flag flipped — no
   // embedding provider call. Rows still unsynced afterwards genuinely lack
-  // a vector and go through the bounded rebuild pass.
+  // a vector and go through the bounded rebuild pass. Both passes share one
+  // budget (BIG-1543): the rebuild pass gets whatever time the verification
+  // pass left, so when verification exhausts the budget the rebuild returns
+  // immediately with `boundReached` and the true remaining count, and a
+  // later call resumes from the still-unsynced set.
+  const reconcileStartedAt = Date.now();
   const flags = await ctx.storage.reconcileVectorSyncFlags({
     batchSize: input.batch_size,
+    timeoutMs: RECONCILE_REBUILD_TIMEOUT_MS,
+    maxBatches: RECONCILE_REBUILD_MAX_BATCHES,
     signal: options?.signal,
     onProgress: (completed) => {
       logCtx.completedUnits = completed;
       options?.onProgress?.({ completed, total: unsyncedCount });
     },
   });
+  const rebuildTimeoutMs = Math.max(
+    0,
+    RECONCILE_REBUILD_TIMEOUT_MS - (Date.now() - reconcileStartedAt),
+  );
   const result = await ctx.storage.reconcileVectorsFromSqlite({
     batchSize: input.batch_size,
-    timeoutMs: RECONCILE_REBUILD_TIMEOUT_MS,
+    timeoutMs: rebuildTimeoutMs,
     maxBatches: RECONCILE_REBUILD_MAX_BATCHES,
     signal: options?.signal,
     onProgress: (completed) => {
