@@ -963,16 +963,16 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'repair',
     title: 'Repair',
-    description: 'Repair local state from external sources (CLI-only unless `security.expose_admin_tools` is true). `mode: "from-qdrant"` (default) recovers SQLite rows missing from Qdrant payloads; `mode: "re-embed"` migrates vectors stamped with a stale embedding model. `dry_run: true` previews without writing. Returns scan and recovery counts with `dry_run`, `all_devices`, `device_id_filter`, `recovered`, and `errors` (from-qdrant); `active_identity`, `expected_identity`, and `would_re_embed` (re-embed dry run); or `updated`, `failed`, `remaining`, `bound_reached`, and `converged` (re-embed).',
+    description: 'Repair local state from external sources (CLI-only unless `security.expose_admin_tools` is true). `mode: "from-qdrant"` (default) recovers SQLite rows missing from Qdrant payloads; `mode: "re-embed"` migrates vectors stamped with a stale embedding model; `mode: "reconcile"` verifies memories flagged unsynced against Qdrant — confirmed vectors flip the flag without re-embedding, missing ones are re-embedded. `dry_run: true` previews without writing. Returns scan and recovery counts (from-qdrant), identity migration counts (re-embed), or verify/re-embed counts (reconcile).',
     inputSchema: {
       type: 'object' as const,
       properties: {
-        mode: { type: 'string', enum: ['from-qdrant', 're-embed'], description: 'Repair mode. "from-qdrant" recovers missing SQLite rows from Qdrant payloads; "re-embed" migrates vectors stamped with a stale embedding identity to the active one.', default: 'from-qdrant' },
+        mode: { type: 'string', enum: ['from-qdrant', 're-embed', 'reconcile'], description: 'Repair mode. "from-qdrant" recovers missing SQLite rows from Qdrant payloads; "re-embed" migrates vectors stamped with a stale embedding identity to the active one; "reconcile" re-checks unsynced rows against Qdrant and flips stale flags (re-embedding only what is genuinely missing).', default: 'from-qdrant' },
         dry_run: { type: 'boolean', description: 'If true, only report what would change without making changes', default: false },
         device_id: { type: 'string', description: '(from-qdrant only) Filter recovery to only points matching this device_id. Mutually exclusive with all_devices.', pattern: '^[a-zA-Z0-9._-]{1,64}$' },
         all_devices: { type: 'boolean', description: '(from-qdrant only) Explicitly recover points from all devices. Mutually exclusive with device_id. This is also the default behavior when neither field is provided.', default: false },
         include_legacy: { type: 'boolean', description: '(re-embed only) Also re-embed legacy rows with no embedding stamp at all, not just rows stamped with a different model.', default: false },
-        batch_size: { type: 'number', description: '(re-embed only) Memories re-embedded per batch.', minimum: 1, maximum: 500, default: 50 },
+        batch_size: { type: 'number', description: '(re-embed, reconcile) Memories processed per batch.', minimum: 1, maximum: 500, default: 50 },
       },
       additionalProperties: false,
     },
@@ -1021,6 +1021,28 @@ export const MCP_TOOL_DEFINITIONS: McpToolDefinition[] = [
             converged: { type: 'boolean' },
           },
           required: ['mode', 'dry_run', 'active_identity', 'include_legacy', 'updated', 'failed', 'remaining', 'bound_reached', 'converged'],
+        },
+        {
+          title: 'reconcile-dry-run',
+          properties: {
+            mode: { type: 'string', enum: ['reconcile'] },
+            dry_run: { type: 'boolean', enum: [true] },
+            unsynced_vectors: { type: 'number' },
+          },
+          required: ['mode', 'dry_run', 'unsynced_vectors'],
+        },
+        {
+          title: 'reconcile',
+          properties: {
+            mode: { type: 'string', enum: ['reconcile'] },
+            dry_run: { type: 'boolean', enum: [false] },
+            verified: { type: 'number' },
+            re_embedded: { type: 'number' },
+            failed: { type: 'number' },
+            remaining: { type: 'number' },
+            bound_reached: { type: 'boolean' },
+          },
+          required: ['mode', 'dry_run', 'verified', 're_embedded', 'failed', 'remaining', 'bound_reached'],
         },
       ],
     },

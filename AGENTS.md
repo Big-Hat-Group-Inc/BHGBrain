@@ -104,8 +104,10 @@ src/
   logs `mcp_request` (`method`, `era`, `protocol_version`) and increments
   `bhgbrain_mcp_requests_total{era}`.
 - **Cancellation & progress**: `ToolCallOptions` (`src/tools/index.ts`) carries
-  `signal` and `onProgress` alongside `caller`. `import`, `repair` (`from-qdrant` and
-  `re-embed`, via `StorageManager.reembedMismatchedVectors`), `consolidate list`, and
+  `signal` and `onProgress` alongside `caller`. `import`, `repair` (`from-qdrant`,
+  `re-embed`, via `StorageManager.reembedMismatchedVectors`, and `reconcile`, via
+  `StorageManager.reconcileVectorSyncFlags` + `reconcileVectorsFromSqlite`),
+  `consolidate list`, and
   `backup create` check the signal only between batches/pages (never mid-write), log
   `tool_cancelled` with `units_completed`, and emit `notifications/progress` through
   `ctx.mcpReq.notify` when `_meta.progressToken` is present. `backup restore` is not

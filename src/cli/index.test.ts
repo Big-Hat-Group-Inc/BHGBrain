@@ -484,13 +484,32 @@ describe('CLI', () => {
     }
   });
 
+  it('passes caller: cli on repair --reconcile with expose_admin_tools off', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { handleTool } = await import('../tools/index.js');
+    // Earlier restore tests swap in the real implementation; pin the default
+    // mock so this test only asserts the CLI's dispatch.
+    vi.mocked(handleTool).mockImplementation(async (_ctx, name) => ({ ok: true, tool: name }));
+    const context = createMockContext();
+    (context.config as unknown as { security: { expose_admin_tools: boolean } }).security = { expose_admin_tools: false };
+
+    await runProgram(['repair', '--reconcile'], context);
+
+    expect(handleTool).toHaveBeenCalledWith(
+      context, 'repair', {
+        mode: 'reconcile', batch_size: 50, dry_run: false,
+      }, 'unknown', undefined, { caller: 'cli' },
+    );
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it('repair without flags shows error', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const context = createMockContext();
 
     await runProgram(['repair'], context);
 
-    expect(errorSpy).toHaveBeenCalledWith('Please specify a repair source. Available: --from-qdrant, --re-embed');
+    expect(errorSpy).toHaveBeenCalledWith('Please specify a repair source. Available: --from-qdrant, --re-embed, --reconcile');
     expect(process.exitCode).toBe(1);
   });
 });

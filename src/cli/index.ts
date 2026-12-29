@@ -425,9 +425,10 @@ export function createProgram(createContextImpl: typeof createContext = createCo
     .option('--from-qdrant', 'Hydrate local SQLite from Qdrant Cloud payloads')
     .option('--all-devices', 'Hydrate memories from every device, not just the current one (default: current device only)')
     .option('--re-embed', 'Migrate memories whose embedding stamp differs from the active embedding.provider/model to the active identity')
+    .option('--reconcile', 'Verify memories flagged unsynced against Qdrant: confirmed vectors flip the flag without re-embedding, missing ones are re-embedded')
     .option('--include-legacy', 'With --re-embed, also re-embed legacy rows that predate provenance stamping (no stamp at all)')
-    .option('--batch-size <n>', 'With --re-embed, memories re-embedded per batch', '50')
-    .option('--dry-run', 'With --re-embed, report what would change without making changes')
+    .option('--batch-size <n>', 'With --re-embed/--reconcile, memories processed per batch', '50')
+    .option('--dry-run', 'With --re-embed/--reconcile, report what would change without making changes')
     .action(async (opts) => {
       if (opts.reEmbed) {
         const ctx = await createContextImpl();
@@ -443,8 +444,21 @@ export function createProgram(createContextImpl: typeof createContext = createCo
         return;
       }
 
+      if (opts.reconcile) {
+        const ctx = await createContextImpl();
+        console.log('[repair] reconcile: verifying unsynced vector flags against Qdrant...');
+        const result = await handleTool(ctx, 'repair', {
+          mode: 'reconcile',
+          batch_size: parseInt(opts.batchSize, 10),
+          dry_run: Boolean(opts.dryRun),
+        }, 'unknown', undefined, { caller: 'cli' });
+        printToolResult(result);
+        ctx.storage.sqlite.close();
+        return;
+      }
+
       if (!opts.fromQdrant) {
-        console.error('Please specify a repair source. Available: --from-qdrant, --re-embed');
+        console.error('Please specify a repair source. Available: --from-qdrant, --re-embed, --reconcile');
         process.exitCode = 1;
         return;
       }

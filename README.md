@@ -1189,7 +1189,8 @@ The `repair` tool reconstructs a device's local SQLite from Qdrant. Use it after
 
 > **CLI-only by default:** `security.expose_admin_tools` defaults to `false`, so
 > `repair` is not offered to MCP or REST callers. Run it from the command line
-> (`bhgbrain repair --from-qdrant` or `bhgbrain repair --re-embed`), or set
+> (`bhgbrain repair --from-qdrant`, `bhgbrain repair --re-embed`, or
+> `bhgbrain repair --reconcile`), or set
 > `security.expose_admin_tools: true` to enable it over MCP and REST (see
 > [Operator Tool Exposure](#operator-tool-exposure)).
 
@@ -2582,7 +2583,7 @@ so an operator can restore a backup copied from elsewhere.
 
 **Cross-process exclusion:** an exclusive lock file (`<data_dir>/.restore.lock`) is held for the whole restore, and every SQLite mutation (in this process or another) checks for it — an overlapping restore from another CLI invocation or server process, or an ordinary write racing an active restore, fails visibly with a retryable `CONFLICT` (`"Backup restore is already active for this data directory"` or `"Storage lifecycle operation in progress: restore (held by another process)"`) instead of writing to a database image that is about to be renamed away or replaced.
 
-**Vector reconciliation is drift-only, bounded, and bidirectional.** Restore does not unconditionally clear and re-embed the whole corpus: it streams every managed Qdrant collection once (never buffering a whole collection in memory) and compares each point's checksum against the restored SQLite row, marking only memories that are new or whose content changed for re-embedding. It also identifies **vector-only surplus** — Qdrant points with no corresponding row in the restored SQLite image at all, left behind when the backup predates them — and deletes them in bounded batches, scoped to this device's own points (or legacy points that predate device stamping) so another device's legitimate cross-device search fallback is never touched. A surplus point that fails to delete is left as retryable orphan work and keeps `vector_reconciliation` degraded rather than being silently reported healthy, so it can never resurface in recall as a non-expiring payload fallback. When the embedding model/dimensions changed since the backup was created, restore falls back to a full rebuild instead; when Qdrant's existing state simply can't be *read* (a transient outage, not a model change), it conservatively re-embeds the corpus without clearing anything, and is reported as its own `inspection-failed` cause rather than being mislabeled as a model change. Once this check completes, the restore lock is released — `vector_reconciliation.state` is `"reconciled"` immediately if nothing drifted and no surplus remains, or `"reconciling"` if re-embedding the drifted subset continues in a bounded background task (a timeout and batch cap per pass, with automatic retries on transient failures) after the call has already returned. Poll `health://status` (`components.vector_reconciliation`) to watch it finish.
+**Vector reconciliation is drift-only, bounded, and bidirectional.** Restore does not unconditionally clear and re-embed the whole corpus: it streams every managed Qdrant collection once (never buffering a whole collection in memory) and compares each point's checksum against the restored SQLite row, marking only memories that are new or whose content changed for re-embedding. It also identifies **vector-only surplus** — Qdrant points with no corresponding row in the restored SQLite image at all, left behind when the backup predates them — and deletes them in bounded batches, scoped to this device's own points (or legacy points that predate device stamping) so another device's legitimate cross-device search fallback is never touched. A surplus point that fails to delete is left as retryable orphan work and keeps `vector_reconciliation` degraded rather than being silently reported healthy, so it can never resurface in recall as a non-expiring payload fallback. When the embedding model/dimensions changed since the backup was created, restore falls back to a full rebuild instead; when Qdrant's existing state simply can't be *read* (a transient outage, not a model change), it conservatively re-embeds the corpus without clearing anything, and is reported as its own `inspection-failed` cause rather than being mislabeled as a model change. If the restored image still flags memories `vector_synced = 0` even though every checksum matched (stale flags carried inside the backup), restore verifies those rows against Qdrant before reporting — confirmed vectors flip the flag without re-embedding, and only a genuine remainder is handed to the bounded background task. The restore response's `unsynced_vectors` always reflects the rows SQLite actually holds unsynced, never fewer. Once this check completes, the restore lock is released — `vector_reconciliation.state` is `"reconciled"` immediately if nothing drifted, no surplus remains, and no stale flags survived verification, or `"reconciling"` if re-embedding the drifted/missing subset continues in a bounded background task (a timeout and batch cap per pass, with automatic retries on transient failures) after the call has already returned. Poll `health://status` (`components.vector_reconciliation`) to watch it finish.
 
 ---
 
@@ -3020,7 +3021,8 @@ callers:
   an arbitrary path.
 
 The CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
-`bhgbrain repair --from-qdrant`) and direct `BackupService.create()` calls (such as
+`bhgbrain repair --reconcile`, `bhgbrain repair --from-qdrant`) and direct
+`BackupService.create()` calls (such as
 an external cron job running `bhgbrain backup create`) are never gated by this
 setting. To turn operator tools on:
 
@@ -3444,6 +3446,10 @@ bhgbrain repair --re-embed                   # Migrate vectors stamped with a st
 bhgbrain repair --re-embed --dry-run         # Preview how many rows would be re-embedded
 bhgbrain repair --re-embed --include-legacy  # Also sweep up pre-provenance rows (no stamp at all)
 bhgbrain repair --re-embed --batch-size 100  # Tune the per-batch size (default 50)
+
+# Repair (stale vector sync flags — verify against Qdrant, re-embed what's actually missing)
+bhgbrain repair --reconcile                  # Flip vector_synced flags for vectors confirmed in Qdrant (no re-embed), rebuild the rest
+bhgbrain repair --reconcile --dry-run        # Preview how many memories are flagged unsynced
 
 # Category management
 bhgbrain category list                # List all categories
@@ -3997,7 +4003,7 @@ Backup file retention (`backup.retention.max_count`/`max_age_days`) runs automat
   }
 }
 ```
-`vector_reconciliation.state` is `"reconciled"` when no memory's vector actually drifted, no vector-only surplus remains unpruned, and nothing needs re-embedding; `"reconciling"` while a bounded background task re-embeds the drifted/missing subset or unpruned surplus remains as retryable work; `"pending"` if drift/surplus detection itself couldn't complete. See [Restoring from Backup](#restoring-from-backup).
+`vector_reconciliation.state` is `"reconciled"` when no memory's vector actually drifted, no vector-only surplus remains unpruned, nothing needs re-embedding, and no stale `vector_synced` flags remain (see below); `"reconciling"` while a bounded background task re-embeds the drifted/missing subset or unpruned surplus remains as retryable work; `"pending"` if drift/surplus detection itself couldn't complete. See [Restoring from Backup](#restoring-from-backup).
 
 ---
 
@@ -4408,30 +4414,35 @@ Returns `NOT_FOUND` if `id` does not exist.
 
 ---
 
-### `repair` — Rebuild SQLite from Qdrant, or migrate stale embedding stamps
+### `repair` — Recover SQLite rows, migrate stale stamps, or verify unsynced vectors
 
 Repairs local state from external sources. `mode: "from-qdrant"` (default) recovers
 memories from Qdrant into the local SQLite database — used for multi-device setup,
 data loss recovery, or new device onboarding. `mode: "re-embed"` migrates memories
 whose embedding stamp differs from the active `embedding.provider`/`embedding.model`
-— see [Embedding Model Migration](#embedding-model-migration). See also
-[Repair and Recovery](#repair-and-recovery).
+— see [Embedding Model Migration](#embedding-model-migration). `mode: "reconcile"`
+re-checks memories flagged `vector_synced = 0` against Qdrant: rows whose vector
+exists with a matching checksum/embedding stamp get their flag flipped without
+re-embedding, and only genuinely missing vectors are re-embedded — the product path
+that clears stale unsynced flags on a live database (for example after restoring a
+backup whose image carried them). See also [Repair and Recovery](#repair-and-recovery).
 
 > **Operator action:** withheld from MCP and REST callers unless
 > `security.expose_admin_tools: true` is set (default `false`). Run
-> `bhgbrain repair --from-qdrant` or `bhgbrain repair --re-embed` from the command
-> line (see [Operator Tool Exposure](#operator-tool-exposure)).
+> `bhgbrain repair --from-qdrant`, `bhgbrain repair --re-embed`, or
+> `bhgbrain repair --reconcile` from the command line (see
+> [Operator Tool Exposure](#operator-tool-exposure)).
 
 **Input:**
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `mode` | `"from-qdrant" \| "re-embed"` | No | `"from-qdrant"` | Which repair operation to run. |
+| `mode` | `"from-qdrant" \| "re-embed" \| "reconcile"` | No | `"from-qdrant"` | Which repair operation to run. |
 | `dry_run` | `boolean` | No | `false` | When `true`, reports what would change without making changes. |
 | `device_id` | `string` | No | — | (`from-qdrant` only) Filter recovery to memories created by a specific device. Mutually exclusive with `all_devices`. |
 | `all_devices` | `boolean` | No | `false` | (`from-qdrant` only) Explicitly recover memories from every device. Mutually exclusive with `device_id`. This is also the default behavior when neither field is provided. |
 | `include_legacy` | `boolean` | No | `false` | (`re-embed` only) Also re-embed legacy rows with no embedding stamp at all (predating provenance stamping), not just rows stamped with a different model. |
-| `batch_size` | `number` | No | `50` | (`re-embed` only) Memories re-embedded per batch (1-500). |
+| `batch_size` | `number` | No | `50` | (`re-embed`, `reconcile`) Memories processed per batch (1-500). |
 
 **Output (`mode: "from-qdrant"`):**
 
@@ -4492,6 +4503,36 @@ When `device_id` is passed, `device_id_filter` holds that ID and `all_devices` i
 - A per-memory embed/upsert failure is isolated (counted in `failed`, left for a future run) rather than aborting the whole batch.
 - `converged: true` means no stale-stamped rows remain (within the requested `include_legacy` scope); the store's expected identity is updated and the `embedding` health degradation clears immediately, without a restart.
 - Available from the CLI regardless of `security.expose_admin_tools`: `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
+
+**Output (`mode: "reconcile"`, `dry_run: true`):**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": true,
+  "unsynced_vectors": 24
+}
+```
+
+**Output (`mode: "reconcile"`, `dry_run: false`):**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": false,
+  "verified": 22,
+  "re_embedded": 2,
+  "failed": 0,
+  "remaining": 0,
+  "bound_reached": false
+}
+```
+
+**Notes:**
+- `verified` counts rows whose existing Qdrant vector was confirmed (checksum and embedding stamp match) and whose `vector_synced` flag was flipped — no embedding provider call was made for them.
+- `re_embedded` counts rows whose vector was genuinely missing or drifted and was rebuilt from the SQLite content in the same run.
+- The verification pass is bounded (batch size, time, and batch-count caps) and resumable: an interrupted run simply picks up the remaining unsynced rows on the next invocation.
+- Available from the CLI regardless of `security.expose_admin_tools`: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
 

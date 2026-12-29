@@ -1234,13 +1234,17 @@ async function handleCollections(
         );
       }
 
-      let deletedMemoryCount = 0;
-      if (input.force) {
-        const removed = await ctx.storage.deleteCollectionData(namespace, input.name, { logger: ctx.logger });
-        deletedMemoryCount = removed.deleted;
-        for (const memoryId of removed.ids) {
-          ctx.storage.logAudit('FORGET', memoryId, namespace);
-        }
+      // Always drop the vector-side collection too (BIG-929): previously an
+      // empty collection deleted without `force` lost its SQLite row while
+      // its (empty) Qdrant collection survived, and namespace-wide search
+      // kept fanning out to it. `deleteCollectionData` tolerates a missing
+      // Qdrant collection, and a non-not-found Qdrant failure still throws
+      // before the SQLite row is removed, so the collection row is
+      // preserved for a retry exactly as on the forced path.
+      const removed = await ctx.storage.deleteCollectionData(namespace, input.name, { logger: ctx.logger });
+      const deletedMemoryCount = removed.deleted;
+      for (const memoryId of removed.ids) {
+        ctx.storage.logAudit('FORGET', memoryId, namespace);
       }
 
       const deleted = ctx.storage.sqlite.deleteCollection(namespace, input.name);
@@ -1347,6 +1351,9 @@ async function handleRepair(ctx: ToolContext, args: unknown, logCtx: ToolLogCont
   const input = parseInput(RepairInputSchema, args);
   if (input.mode === 're-embed') {
     return handleReembed(ctx, input, logCtx, options);
+  }
+  if (input.mode === 'reconcile') {
+    return handleRepairReconcile(ctx, input, logCtx, options);
   }
   return handleRepairFromQdrant(ctx, input, logCtx, options);
 }
@@ -1508,5 +1515,45 @@ async function handleReembed(ctx: ToolContext, input: RepairInput, logCtx: ToolL
     remaining: result.remaining,
     bound_reached: result.boundReached,
     converged: result.converged,
+  };
+}
+
+async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCtx: ToolLogContext, options?: ToolCallOptions): Promise<unknown> {
+  const unsyncedCount = ctx.storage.sqlite.countUnsyncedVectors();
+
+  if (input.dry_run) {
+    return {
+      mode: 'reconcile',
+      dry_run: true,
+      unsynced_vectors: unsyncedCount,
+    };
+  }
+
+  // Verify-and-flip first (fix-vector-sync-flag-and-collection-cleanup,
+  // BIG-929): rows whose vector already exists in Qdrant with a matching
+  // checksum/stamp only need their stale `vector_synced` flag flipped — no
+  // embedding provider call. Rows still unsynced afterwards genuinely lack
+  // a vector and go through the bounded rebuild pass.
+  const flags = await ctx.storage.reconcileVectorSyncFlags({
+    batchSize: input.batch_size,
+    signal: options?.signal,
+    onProgress: (completed) => {
+      logCtx.completedUnits = completed;
+      options?.onProgress?.({ completed, total: unsyncedCount });
+    },
+  });
+  const result = await ctx.storage.reconcileVectorsFromSqlite({
+    batchSize: input.batch_size,
+    signal: options?.signal,
+  });
+
+  return {
+    mode: 'reconcile',
+    dry_run: false,
+    verified: flags.confirmed,
+    re_embedded: result.reconciled,
+    failed: flags.failed + result.failed,
+    remaining: result.remaining,
+    bound_reached: flags.boundReached || result.boundReached,
   };
 }

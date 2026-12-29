@@ -97,8 +97,9 @@ describe('collections delete semantics', () => {
     );
   });
 
-  it('deletes empty collection without force', async () => {
+  it('deletes empty collection without force and still drops the Qdrant collection', async () => {
     storage.countMemoriesInCollection = vi.fn(() => 0);
+    storage.deleteCollectionData = vi.fn(async () => ({ deleted: 0, ids: [] }));
 
     const result = await handleTool(ctx, 'collections', {
       action: 'delete',
@@ -108,8 +109,26 @@ describe('collections delete semantics', () => {
 
     expect(result.ok).toBe(true);
     expect(result.deleted_memory_count).toBe(0);
-    expect(storage.deleteCollectionData).not.toHaveBeenCalled();
+    // BIG-929: the vector-side collection goes away with the SQLite row even
+    // without force, otherwise namespace-wide search keeps fanning out to it.
+    expect(storage.deleteCollectionData).toHaveBeenCalledWith('global', 'general', { logger: ctx.logger });
     expect(storage.sqlite.deleteCollection).toHaveBeenCalledWith('global', 'general');
+  });
+
+  it('preserves the collection row when vector-side cleanup fails on an empty delete', async () => {
+    storage.countMemoriesInCollection = vi.fn(() => 0);
+    storage.deleteCollectionData = vi.fn(async () => {
+      throw new Error('qdrant unavailable');
+    });
+
+    const result = await handleTool(ctx, 'collections', {
+      action: 'delete',
+      namespace: 'global',
+      name: 'general',
+    }, 'c1') as BrainErrorEnvelope;
+
+    expect(result.error.code).toBe('INTERNAL');
+    expect(storage.sqlite.deleteCollection).not.toHaveBeenCalled();
   });
 
   it('surfaces collection cleanup failures instead of silently succeeding', async () => {
@@ -126,6 +145,94 @@ describe('collections delete semantics', () => {
 
     expect(result.error.code).toBe('INTERNAL');
     expect(storage.sqlite.deleteCollection).not.toHaveBeenCalled();
+  });
+});
+
+type ReconcileDryRunResult = { mode: 'reconcile'; dry_run: true; unsynced_vectors: number };
+type ReconcileResult = {
+  mode: 'reconcile';
+  dry_run: false;
+  verified: number;
+  re_embedded: number;
+  failed: number;
+  remaining: number;
+  bound_reached: boolean;
+};
+
+describe('repair reconcile mode (BIG-929)', () => {
+  let ctx: ToolContext;
+  let storage: StorageManager & {
+    reconcileVectorSyncFlags: ReturnType<typeof vi.fn>;
+    reconcileVectorsFromSqlite: ReturnType<typeof vi.fn>;
+  };
+
+  beforeEach(() => {
+    storage = {
+      sqlite: {
+        countUnsyncedVectors: vi.fn(() => 4),
+      },
+      reconcileVectorSyncFlags: vi.fn(async () => ({ checked: 4, confirmed: 3, failed: 0, remaining: 1, boundReached: false })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 1, remaining: 0, failed: 0, permanentFailures: 0, boundReached: false })),
+    } as unknown as StorageManager & {
+      reconcileVectorSyncFlags: ReturnType<typeof vi.fn>;
+      reconcileVectorsFromSqlite: ReturnType<typeof vi.fn>;
+    };
+
+    ctx = {
+      config: { security: { expose_admin_tools: true } } as ToolContext['config'],
+      storage,
+      embedding: { model: 'm', dimensions: 1 } as EmbeddingProvider,
+      pipeline: {} as WritePipeline,
+      search: {} as SearchService,
+      backup: {} as BackupService,
+      health: {} as HealthService,
+      metrics: { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector,
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger,
+    };
+  });
+
+  it('dry run reports the unsynced count without touching storage passes', async () => {
+    const result = await handleTool(ctx, 'repair', { mode: 'reconcile', dry_run: true }, 'c1') as ReconcileDryRunResult;
+
+    expect(result).toEqual({ mode: 'reconcile', dry_run: true, unsynced_vectors: 4 });
+    expect(storage.reconcileVectorSyncFlags).not.toHaveBeenCalled();
+    expect(storage.reconcileVectorsFromSqlite).not.toHaveBeenCalled();
+  });
+
+  it('verifies-and-flips first, then re-embeds only what is still missing', async () => {
+    const result = await handleTool(ctx, 'repair', { mode: 'reconcile' }, 'c1') as ReconcileResult;
+
+    expect(result).toEqual({
+      mode: 'reconcile',
+      dry_run: false,
+      verified: 3,
+      re_embedded: 1,
+      failed: 0,
+      remaining: 0,
+      bound_reached: false,
+    });
+    expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledWith(expect.objectContaining({ batchSize: 50 }));
+    // The rebuild pass runs after verification, so it only sees the leftovers.
+    expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalledWith(expect.objectContaining({ batchSize: 50 }));
+    expect(storage.reconcileVectorsFromSqlite.mock.invocationCallOrder[0])
+      .toBeGreaterThan(storage.reconcileVectorSyncFlags.mock.invocationCallOrder[0]);
+  });
+
+  it('combines failures and bound_reached across both passes', async () => {
+    storage.reconcileVectorSyncFlags = vi.fn(async () => ({ checked: 4, confirmed: 2, failed: 1, remaining: 2, boundReached: true }));
+    storage.reconcileVectorsFromSqlite = vi.fn(async () => ({ reconciled: 1, remaining: 1, failed: 1, permanentFailures: 0, boundReached: false }));
+
+    const result = await handleTool(ctx, 'repair', { mode: 'reconcile' }, 'c1') as ReconcileResult;
+
+    expect(result).toEqual({
+      mode: 'reconcile',
+      dry_run: false,
+      verified: 2,
+      re_embedded: 1,
+      failed: 2,
+      remaining: 1,
+      bound_reached: true,
+    });
   });
 });
 

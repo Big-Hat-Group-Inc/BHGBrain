@@ -201,10 +201,14 @@ export const RepairInputSchema = z.object({
   // 'from-qdrant' (default): the pre-existing behavior — recover memories
   // missing from SQLite by scrolling Qdrant payloads. 're-embed': the
   // embedding-provenance migration — re-embed memories whose stamp differs
-  // from the active embedding identity. Kept on one tool (rather than a new
-  // one) per the design's "extend repair" decision: it already owns
-  // cross-store reconciliation UX, dry-run convention, and device scoping.
-  mode: z.enum(['from-qdrant', 're-embed']).optional().default('from-qdrant'),
+  // from the active embedding identity. 'reconcile' (BIG-929): verify
+  // memories flagged vector_synced = 0 against Qdrant and flip stale flags
+  // for confirmed vectors (re-embedding only what is genuinely missing) —
+  // the product path that clears stale flags on a live database. Kept on
+  // one tool (rather than a new one) per the design's "extend repair"
+  // decision: it already owns cross-store reconciliation UX, dry-run
+  // convention, and device scoping.
+  mode: z.enum(['from-qdrant', 're-embed', 'reconcile']).optional().default('from-qdrant'),
   dry_run: z.boolean().optional().default(false),
   device_id: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/).optional(),
   all_devices: z.boolean().optional().default(false),

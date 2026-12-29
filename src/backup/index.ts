@@ -586,7 +586,44 @@ export class BackupService {
     // the cross-device Qdrant-payload search fallback even though the
     // restored source of truth (SQLite) has no record of it.
     if (outcome.driftedCount === 0 && surplusRemaining === 0) {
-      this.logger?.info({ event: 'backup_restore_vector_no_drift', mode: outcome.mode });
+      // BIG-929: "no drift" means every restored row's checksum matched a
+      // Qdrant point — but the restored image can still carry stale
+      // `vector_synced = 0` flags (a backup taken while the flags were
+      // stale). Reporting `reconciled` / `unsynced_vectors: 0` over those
+      // rows contradicts the store's real state (health immediately
+      // re-degrades to "unsynced"), so verify the flags against Qdrant
+      // first: confirmed vectors flip without re-embedding; anything still
+      // unconfirmed is handed to the bounded background reconciliation and
+      // reported with the true count.
+      const staleFlags = this.storage.sqlite.countUnsyncedVectors();
+      if (staleFlags > 0) {
+        const flags = await this.storage.reconcileVectorSyncFlags({
+          batchSize: 100,
+          timeoutMs: BackupService.BACKGROUND_RECONCILE_TIMEOUT_MS,
+          maxBatches: BackupService.BACKGROUND_RECONCILE_MAX_BATCHES,
+        });
+        const remaining = this.storage.sqlite.countUnsyncedVectors();
+        this.logger?.info({
+          event: 'backup_restore_vector_stale_flags',
+          checked: flags.checked,
+          confirmed: flags.confirmed,
+          failed: flags.failed,
+          remaining,
+        });
+        if (remaining > 0) {
+          this.scheduleBackgroundReconciliation();
+          return {
+            status: 'degraded',
+            state: 'reconciling',
+            unsynced_vectors: remaining,
+            message: `Restore activated SQLite metadata; drift detection found every vector present in Qdrant, ` +
+              `but ${remaining} memor${remaining === 1 ? 'y is' : 'ies are'} still flagged unsynced in the restored ` +
+              `image and are being reconciled in the background.`,
+          };
+        }
+      } else {
+        this.logger?.info({ event: 'backup_restore_vector_no_drift', mode: outcome.mode });
+      }
       // strengthen-operational-observability task 3.3: clears any cause
       // left over from a prior restore/reconcile — this restore found
       // nothing to reconcile, so a later health poll must not keep
@@ -632,7 +669,11 @@ export class BackupService {
     return {
       status: 'degraded',
       state: 'reconciling',
-      unsynced_vectors: outcome.driftedCount,
+      // BIG-929: report the restored image's actual unsynced set, not just
+      // the subset whose drift was detected this pass — background
+      // reconciliation re-embeds every unsynced row, and the response must
+      // never claim fewer unsynced vectors than SQLite actually holds.
+      unsynced_vectors: this.storage.sqlite.countUnsyncedVectors(),
       message: `Restore activated SQLite metadata; ${[driftMessage, orphanMessage].filter(Boolean).join('; ')}.`,
     };
   }

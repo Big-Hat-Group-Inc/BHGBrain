@@ -54,6 +54,22 @@ export interface ReconcileVectorsResult {
   boundReached: boolean;
 }
 
+export interface VectorSyncFlagsResult {
+  // Unsynced rows examined this pass.
+  checked: number;
+  // Rows whose existing Qdrant vector was confirmed (checksum and embedding
+  // stamp match the SQLite row) and whose flag was flipped without
+  // re-embedding.
+  confirmed: number;
+  // Rows whose stamp check could not be read (a transient Qdrant failure);
+  // left unsynced so a later pass retries them.
+  failed: number;
+  // countUnsyncedVectors() after the pass: rows that still need a vector
+  // rebuild (missing or drifted vectors).
+  remaining: number;
+  boundReached: boolean;
+}
+
 export interface PayloadRefreshResult {
   // Payloads brought up to date; no embedding is made for these.
   refreshed: number;
@@ -1043,6 +1059,8 @@ export class StorageManager {
       // the same unsynced set (it is re-queried from scratch each call).
       timeoutMs?: number;
       maxBatches?: number;
+      /** Checked between batches, after the previous batch's `flushIfDirty()` has committed (fix-vector-sync-flag-and-collection-cleanup). */
+      signal?: AbortSignal;
     },
   ): Promise<ReconcileVectorsResult> {
     const batchSize = options?.batchSize ?? 100;
@@ -1055,6 +1073,7 @@ export class StorageManager {
     let boundReached = false;
 
     while (true) {
+      options?.signal?.throwIfAborted();
       if (options?.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
         boundReached = true;
         break;
@@ -1122,6 +1141,131 @@ export class StorageManager {
       remaining: this.sqlite.countUnsyncedVectors(),
       failed,
       permanentFailures,
+      boundReached,
+    };
+  }
+
+  /**
+   * Verifies stale `vector_synced = 0` flags against Qdrant without
+   * re-embedding (fix-vector-sync-flag-and-collection-cleanup, BIG-929). A
+   * restored image (or one written during an embedding outage) can carry
+   * flags that say "no vector" even though the vector exists in Qdrant and
+   * matches the row — health then reports unsynced memories that `recall`
+   * finds fine, and the only pre-existing product path that touched these
+   * rows was `reconcileVectorsFromSqlite`, which would rebuild (and re-pay
+   * for) vectors that are already correct.
+   *
+   * Each page is grouped by collection and checked with `getVectorStamps`
+   * (the same primitive `refreshStalePayloads` uses); a row whose stamp
+   * confirms the vector belongs gets its flag flipped — no embedding call,
+   * no upsert. Rows with no confirming vector (missing, or stamped from
+   * other content) keep the flag so a later `reconcileVectorsFromSqlite`
+   * pass rebuilds them. Like the other reconciliation passes this is
+   * bounded and resumable: the unsynced set is re-queried on every call,
+   * so an interrupted run simply resumes.
+   *
+   * `getVectorStamps` is feature-detected (mirroring `refreshVectorPayload`)
+   * so legacy/test doubles without the stamp API degrade to "nothing
+   * confirmed" — flags stay unsynced for the rebuild pass — instead of
+   * throwing.
+   */
+  async reconcileVectorSyncFlags(
+    options?: {
+      batchSize?: number;
+      lifecycleToken?: LifecycleOperationToken;
+      timeoutMs?: number;
+      maxBatches?: number;
+      /** Checked between batches, after the previous batch's `flushIfDirty()` has committed. */
+      signal?: AbortSignal;
+      /** Called after each committed batch with the cumulative number of rows examined. */
+      onProgress?: (completed: number) => void;
+    },
+  ): Promise<VectorSyncFlagsResult> {
+    const batchSize = options?.batchSize ?? 100;
+    const startedAt = Date.now();
+    let cursor: string | undefined;
+    let checked = 0;
+    let confirmed = 0;
+    let failed = 0;
+    let batches = 0;
+    let boundReached = false;
+
+    const getStamps = (this.qdrant as QdrantStore & {
+      getVectorStamps?: QdrantStore['getVectorStamps'];
+    }).getVectorStamps?.bind(this.qdrant);
+
+    while (true) {
+      options?.signal?.throwIfAborted();
+      if (options?.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
+        boundReached = true;
+        break;
+      }
+      if (options?.maxBatches !== undefined && batches >= options.maxBatches) {
+        boundReached = true;
+        break;
+      }
+
+      const memories = this.sqlite.listMemoriesNeedingVectorSync(batchSize, cursor);
+      if (memories.length === 0) {
+        break;
+      }
+
+      checked += memories.length;
+
+      if (!getStamps) {
+        // Doubles without the stamp API cannot confirm anything here;
+        // every row stays unsynced for the rebuild pass (the pre-existing
+        // behavior of simply leaving the flags alone).
+        failed += memories.length;
+      } else {
+        const byCollection = new Map<string, MemoryRecordWithoutEmbedding[]>();
+        for (const memory of memories) {
+          const key = JSON.stringify([memory.namespace, memory.collection]);
+          const group = byCollection.get(key);
+          if (group) group.push(memory);
+          else byCollection.set(key, [memory]);
+        }
+
+        for (const group of byCollection.values()) {
+          const { namespace, collection } = group[0]!;
+          let stamps: Map<string, { checksum: string | null; embeddingModel: string | null }>;
+          try {
+            stamps = await getStamps(namespace, collection, group.map(m => m.id));
+          } catch (err) {
+            // A transient read failure must not abort the pass: these rows
+            // stay unsynced (retryable) and the remaining groups are still
+            // checked, matching refreshStalePayloads' per-group isolation.
+            failed += group.length;
+            this.metrics?.incCounter('bhgbrain_vector_flag_check_failed_total', group.length);
+            continue;
+          }
+          for (const memory of group) {
+            if (vectorBelongsTo(memory, stamps.get(memory.id))) {
+              this.sqlite.markVectorSync(memory.id, true, {
+                lifecycleToken: options?.lifecycleToken,
+              });
+              confirmed++;
+            }
+          }
+        }
+      }
+
+      this.sqlite.flushIfDirty();
+      batches++;
+      options?.onProgress?.(checked);
+
+      if (memories.length < batchSize) {
+        break;
+      }
+      const last = memories[memories.length - 1]!;
+      cursor = `${last.created_at}|${last.id}`;
+    }
+
+    return {
+      checked,
+      confirmed,
+      failed,
+      remaining: this.sqlite.countUnsyncedVectors(),
       boundReached,
     };
   }

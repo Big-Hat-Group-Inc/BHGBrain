@@ -1101,8 +1101,9 @@ flowchart TD
 - 迁移到新机器
 
 > **默认仅限 CLI：** `security.expose_admin_tools` 默认为 `false`，因此不会向
-> MCP 或 REST 调用方提供 `repair`。请从命令行运行（`bhgbrain repair --from-qdrant`
-> 或 `bhgbrain repair --re-embed`），或设置 `security.expose_admin_tools: true`
+> MCP 或 REST 调用方提供 `repair`。请从命令行运行（`bhgbrain repair --from-qdrant`、
+> `bhgbrain repair --re-embed` 或 `bhgbrain repair --reconcile`），或设置
+> `security.expose_admin_tools: true`
 > 以通过 MCP 和 REST 启用它（参见[运维工具暴露](#运维工具暴露)）。
 
 ```json
@@ -2443,7 +2444,7 @@ bhgbrain backup restore /home/user/.bhgbrain/backups/2026-03-15T12-00-00-000Z.bh
 
 **跨进程互斥：** 一个独占锁文件（`<data_dir>/.restore.lock`）在整个恢复过程中被持有，每一次 SQLite 写操作（无论在本进程还是另一进程中）都会检查它——来自另一个 CLI 调用或服务器进程的重叠恢复，或与活动恢复竞争的普通写操作，都会以可重试的 `CONFLICT`（`"Backup restore is already active for this data directory"` 或 `"Storage lifecycle operation in progress: restore (held by another process)"`）明确失败，而不会写入即将被改名或替换的数据库镜像。
 
-**向量协调仅针对实际漂移，具有边界限制，且是双向的。** 恢复不会无条件清空并重新嵌入整个语料库：它会以流式方式遍历每个受管理的 Qdrant 集合一次（绝不会将整个集合缓冲到内存中），并将每个点的校验和与恢复的 SQLite 行进行比较，只将新增或内容发生变化的记忆标记为需要重新嵌入。它还会识别**纯向量剩余项**——在恢复的 SQLite 镜像中完全没有对应行的 Qdrant 点，这些点是备份早于它们创建时遗留下来的——并以有边界的批次删除它们，且仅限于本设备自身的点（或早于设备标记功能的旧有数据点），以确保另一台设备合法的跨设备搜索回退永远不会被触及。删除失败的剩余项会作为可重试的孤立工作保留下来，并使 `vector_reconciliation` 保持降级状态，而不是被错误地报告为健康，从而确保它永远不会作为一个永不过期的载荷回退出现在 `recall` 中。当自备份创建以来嵌入模型/维度发生了变化时，恢复会转而执行完整重建；当 Qdrant 的现有状态根本无法*读取*时（一次瞬时故障，而非模型变更），会保守地重新嵌入整个语料库而不清空任何内容，并将其报告为独立的 `inspection-failed` 原因，而不是被错误地归类为模型变更。一旦此项检查完成，恢复锁即被释放——如果没有任何漂移且没有剩余项未清理，`vector_reconciliation.state` 会立即变为 `"reconciled"`；如果漂移子集的重新嵌入在调用已经返回之后，在一个有边界的后台任务（每轮有超时和批次上限，并带有自动重试）中继续进行，或者仍有未清理的剩余项作为可重试的工作，则为 `"reconciling"`。可轮询 `health://status`（`components.vector_reconciliation`）以观察其完成情况。
+**向量协调仅针对实际漂移，具有边界限制，且是双向的。** 恢复不会无条件清空并重新嵌入整个语料库：它会以流式方式遍历每个受管理的 Qdrant 集合一次（绝不会将整个集合缓冲到内存中），并将每个点的校验和与恢复的 SQLite 行进行比较，只将新增或内容发生变化的记忆标记为需要重新嵌入。它还会识别**纯向量剩余项**——在恢复的 SQLite 镜像中完全没有对应行的 Qdrant 点，这些点是备份早于它们创建时遗留下来的——并以有边界的批次删除它们，且仅限于本设备自身的点（或早于设备标记功能的旧有数据点），以确保另一台设备合法的跨设备搜索回退永远不会被触及。删除失败的剩余项会作为可重试的孤立工作保留下来，并使 `vector_reconciliation` 保持降级状态，而不是被错误地报告为健康，从而确保它永远不会作为一个永不过期的载荷回退出现在 `recall` 中。当自备份创建以来嵌入模型/维度发生了变化时，恢复会转而执行完整重建；当 Qdrant 的现有状态根本无法*读取*时（一次瞬时故障，而非模型变更），会保守地重新嵌入整个语料库而不清空任何内容，并将其报告为独立的 `inspection-failed` 原因，而不是被错误地归类为模型变更。如果恢复的镜像在所有校验和都匹配的情况下仍将记忆标记为 `vector_synced = 0`（备份所携带的过期标记），恢复会在报告之前先针对 Qdrant 校验这些行：已确认的向量直接翻转标记而无需重新嵌入，只有真正的剩余部分才会交给有边界的后台任务。恢复响应中的 `unsynced_vectors` 始终反映 SQLite 实际持有的未同步行数，绝不会少报。一旦此项检查完成，恢复锁即被释放——如果没有任何漂移、没有剩余项未清理、且校验没有留下过期标记，`vector_reconciliation.state` 会立即变为 `"reconciled"`；如果漂移或缺失子集的重新嵌入在调用已经返回之后，在一个有边界的后台任务（每轮有超时和批次上限，并带有自动重试）中继续进行，或者仍有未清理的剩余项作为可重试的工作，则为 `"reconciling"`。可轮询 `health://status`（`components.vector_reconciliation`）以观察其完成情况。
 
 ---
 
@@ -2660,10 +2661,10 @@ MCP 服务器和一个无状态的 SDK 传输实例，并被独立应答。服�
 以便运维人员了解 `2025` 时代客户端何时已经迁移。
 
 **取消与进度：** 当客户端断开连接（HTTP socket 关闭或 stdio 管道结束）或发送
-`notifications/cancelled` 时，正在执行的 `import`、`repair`（`from-qdrant` 和
-`re-embed`）、`consolidate list` 和 `backup create` 调用会在下一个安全点停止 ——
+`notifications/cancelled` 时，正在执行的 `import`、`repair`（`from-qdrant`、
+`re-embed` 和 `reconcile`）、`consolidate list` 和 `backup create` 调用会在下一个安全点停止 ——
 即在批次或分页之间，绝不在双存储写入中途停止。已提交的工作仍可读取和搜索，之后再次运行
-`repair` 会完成被停止的 `re-embed` 或 `from-qdrant` 任务。`backup restore` 一旦开始激活
+`repair` 会完成被停止的 `re-embed`、`reconcile` 或 `from-qdrant` 任务。`backup restore` 一旦开始激活
 就不会被中断。被停止的调用会记录 `tool_cancelled`，包含 `tool`、`duration_ms` 和
 `units_completed`，并在 `bhgbrain_tool_calls_total` 中记录 `status="cancelled"`。
 `POST /tool/:name` 将相同的取消信号绑定到 HTTP 响应的 `close` 事件；CLI 不传递信号。
@@ -2836,7 +2837,8 @@ REST 调用方暴露会替换或重写已存储数据的运维操作：
   [从备份恢复](#从备份恢复)）；只有 CLI 才能从任意路径恢复。
 
 CLI（`bhgbrain backup restore <path>`、`bhgbrain repair --re-embed`、
-`bhgbrain repair --from-qdrant`）以及直接调用 `BackupService.create()`（例如外部
+`bhgbrain repair --reconcile`、`bhgbrain repair --from-qdrant`）以及直接
+调用 `BackupService.create()`（例如外部
 cron 任务运行 `bhgbrain backup create`）不受此设置限制。开启运维工具的方法：
 
 ```json
@@ -3238,6 +3240,10 @@ bhgbrain repair --re-embed                   # 迁移带有过期嵌入标记的
 bhgbrain repair --re-embed --dry-run         # 预览将有多少行会被重新嵌入
 bhgbrain repair --re-embed --include-legacy  # 同时纳入完全没有标记的行
 bhgbrain repair --re-embed --batch-size 100  # 调整批次大小（默认 50）
+
+# 修复（过期的 vector_synced 标记——对照 Qdrant 校验，仅重新嵌入真正缺失的向量）
+bhgbrain repair --reconcile                  # 为在 Qdrant 中确认的向量翻转 vector_synced 标记（不重新嵌入），重建其余部分
+bhgbrain repair --reconcile --dry-run        # 预览有多少记忆被标记为未同步
 
 # 类别管理
 bhgbrain category list                # 列出所有类别
@@ -3762,7 +3768,7 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
   }
 }
 ```
-当没有向量真正发生漂移、没有纯向量剩余项未清理、且无需任何重新嵌入时，`vector_reconciliation.state` 为 `"reconciled"`；当一个有边界的后台任务正在重新嵌入漂移或缺失的子集，或仍有未清理的剩余项作为可重试工作时，为 `"reconciling"`；如果漂移/剩余项检测本身未能完成，则为 `"pending"`。参见[从备份恢复](#从备份恢复)。
+当没有向量真正发生漂移、没有纯向量剩余项未清理、无需任何重新嵌入、且没有残留过期的 `vector_synced` 标记时（见上文），`vector_reconciliation.state` 为 `"reconciled"`；当一个有边界的后台任务正在重新嵌入漂移或缺失的子集，或仍有未清理的剩余项作为可重试工作时，为 `"reconciling"`；如果漂移/剩余项检测本身未能完成，则为 `"pending"`。参见[从备份恢复](#从备份恢复)。
 
 ---
 
@@ -4135,27 +4141,30 @@ MCP 和 REST 调用方只能使用 `create` 和 `list`；除非设置
 
 ---
 
-### `repair`——从 Qdrant 重建 SQLite，或迁移过期的嵌入标记
+### `repair`——恢复 SQLite 行、迁移过期嵌入标记，或校验未同步向量
 
 从外部来源修复本地状态。`mode: "from-qdrant"`（默认）从 Qdrant 恢复记忆到本地
 SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接入。`mode: "re-embed"`
 迁移那些嵌入标记与当前 `embedding.provider`/`embedding.model` 不一致的记忆——参见
-[嵌入模型迁移](#嵌入模型迁移)。另参见[修复与恢复](#修复与恢复)。
+[嵌入模型迁移](#嵌入模型迁移)。`mode: "reconcile"` 会针对 Qdrant 重新校验被标记为
+`vector_synced = 0` 的记忆：向量已存在且校验和/嵌入标记匹配的行会直接翻转标记而无需
+重新嵌入，只有真正缺失的向量才会被重新嵌入——这是在运行中的数据库上清理过期未同步
+标记的产品化路径（例如从带有这些标记的备份镜像恢复之后）。另参见[修复与恢复](#修复与恢复)。
 
 > **运维操作：** 除非设置 `security.expose_admin_tools: true`（默认 `false`），
-> 否则对 MCP 和 REST 调用方隐藏。请在命令行运行 `bhgbrain repair --from-qdrant`
-> 或 `bhgbrain repair --re-embed`（参见[运维工具暴露](#运维工具暴露)）。
+> 否则对 MCP 和 REST 调用方隐藏。请在命令行运行 `bhgbrain repair --from-qdrant`、
+> `bhgbrain repair --re-embed` 或 `bhgbrain repair --reconcile`（参见[运维工具暴露](#运维工具暴露)）。
 
 **输入：**
 
 | 参数 | 类型 | 是否必需 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `mode` | `"from-qdrant" \| "re-embed"` | 否 | `"from-qdrant"` | 要执行的修复操作。 |
+| `mode` | `"from-qdrant" \| "re-embed" \| "reconcile"` | 否 | `"from-qdrant"` | 要执行的修复操作。 |
 | `dry_run` | `boolean` | 否 | `false` | 为 `true` 时，报告将发生的变化但不做任何更改。 |
 | `device_id` | `string` | 否 | — | （仅 `from-qdrant`）过滤恢复范围到由特定设备创建的记忆。与 `all_devices` 互斥。 |
 | `all_devices` | `boolean` | 否 | `false` | （仅 `from-qdrant`）显式恢复所有设备的记忆。与 `device_id` 互斥。这也是两个字段都未提供时的默认行为。 |
 | `include_legacy` | `boolean` | 否 | `false` | （仅 `re-embed`）同时重新嵌入完全没有嵌入标记的旧行，而不仅仅是标记为不同模型的行。 |
-| `batch_size` | `number` | 否 | `50` | （仅 `re-embed`）每批重新嵌入的记忆数（1-500）。 |
+| `batch_size` | `number` | 否 | `50` | （`re-embed`、`reconcile`）每批处理的记忆数（1-500）。 |
 
 **输出（`mode: "from-qdrant"`）：**
 
@@ -4216,6 +4225,36 @@ SQLite 数据库——用于多设备设置、数据丢失恢复或新设备接�
 - 单条记忆的 embed/upsert 失败会被隔离（计入 `failed`，留待后续运行处理），而不会中止整个批次。
 - `converged: true` 表示（在请求的 `include_legacy` 范围内）已不再有标记过期的行；存储层的期望身份会随之更新，`embedding` 健康降级会立即解除，无需重启。
 - 无论 `security.expose_admin_tools` 如何设置，均可通过 CLI 使用：`bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`。
+
+**输出（`mode: "reconcile"`，`dry_run: true`）：**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": true,
+  "unsynced_vectors": 24
+}
+```
+
+**输出（`mode: "reconcile"`，`dry_run: false`）：**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": false,
+  "verified": 22,
+  "re_embedded": 2,
+  "failed": 0,
+  "remaining": 0,
+  "bound_reached": false
+}
+```
+
+**说明：**
+- `verified` 统计的是那些在 Qdrant 中已存在的向量得到确认（校验和与嵌入标记均匹配）、并因此翻转了 `vector_synced` 标记的行——这些行没有产生任何嵌入提供商调用。
+- `re_embedded` 统计的是向量确实缺失或已漂移、并在同一轮运行中基于 SQLite 内容重建的行。
+- 校验轮次是有边界的（批次大小、时间与批次数量上限），且可断点续传：被中断的运行会在下次调用时简单地从剩余的未同步行继续。
+- 无论 `security.expose_admin_tools` 如何设置，均可通过 CLI 使用：`bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`。
 
 ---
 
