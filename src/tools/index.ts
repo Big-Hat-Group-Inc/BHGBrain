@@ -50,9 +50,16 @@ const UNKNOWN_TOOL_METRIC_LABEL = 'invalid_tool';
 // slow embedding provider is processed. The verification pass shares this
 // single budget with the rebuild pass (BIG-1543): it only reads stamps, but
 // against a slow-yet-responsive Qdrant it could otherwise scan an unbounded
-// backlog before the rebuild's limits ever applied.
+// backlog before the rebuild's limits ever applied. It may use at most half
+// of it (BIG-1544): without that reserve, verification could consume the
+// whole budget and hand the rebuild pass `timeoutMs: 0`, which rebuilds
+// nothing — genuinely missing vectors would keep their unsynced flag, and
+// every `repair --reconcile` call would repeat the same verification work
+// indefinitely instead of ever rebuilding.
 const RECONCILE_REBUILD_TIMEOUT_MS = 60_000;
 const RECONCILE_REBUILD_MAX_BATCHES = 500;
+const RECONCILE_VERIFY_TIMEOUT_MS = RECONCILE_REBUILD_TIMEOUT_MS / 2;
+const RECONCILE_VERIFY_MAX_BATCHES = RECONCILE_REBUILD_MAX_BATCHES / 2;
 
 // Fixed slack reserved out of `defaults.max_response_chars` for a result
 // object's own envelope — the `results`/`truncated`/`degraded` keys, array
@@ -1557,15 +1564,16 @@ async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCt
   // checksum/stamp only need their stale `vector_synced` flag flipped — no
   // embedding provider call. Rows still unsynced afterwards genuinely lack
   // a vector and go through the bounded rebuild pass. Both passes share one
-  // budget (BIG-1543): the rebuild pass gets whatever time the verification
-  // pass left, so when verification exhausts the budget the rebuild returns
-  // immediately with `boundReached` and the true remaining count, and a
-  // later call resumes from the still-unsynced set.
+  // budget (BIG-1543), and verification is capped at half of it (BIG-1544)
+  // so the rebuild pass always receives a slice: rows the verification pass
+  // could not confirm get rebuilt in the same run instead of leaving the
+  // whole budget to stamp reads that will re-run identically on the next
+  // call.
   const reconcileStartedAt = Date.now();
   const flags = await ctx.storage.reconcileVectorSyncFlags({
     batchSize: input.batch_size,
-    timeoutMs: RECONCILE_REBUILD_TIMEOUT_MS,
-    maxBatches: RECONCILE_REBUILD_MAX_BATCHES,
+    timeoutMs: RECONCILE_VERIFY_TIMEOUT_MS,
+    maxBatches: RECONCILE_VERIFY_MAX_BATCHES,
     signal: options?.signal,
     onProgress: (completed) => {
       logCtx.completedUnits = completed;

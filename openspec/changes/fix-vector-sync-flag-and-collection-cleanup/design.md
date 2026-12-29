@@ -116,12 +116,15 @@ a non-404 Qdrant failure still throws before the SQLite row is removed, preservi
    the design's 60 s / 500-batch bounds to both storage passes: the
    verification pass (`reconcileVectorSyncFlags`) shares that single budget
    with the rebuild pass (`reconcileVectorsFromSqlite`, which gained
-   `onProgress`), receiving the full budget and leaving the rebuild whatever
-   time remains — so a slow-but-responsive Qdrant cannot hold an MCP/REST
-   call open across an unbounded backlog before the rebuild's limits ever
-   applied (Codex P2 review, BIG-1543). A budget-exhausted run reports
-   `bound_reached` with the true remaining count and resumes on the next
-   invocation.
+   `onProgress`), and is itself capped at half of it (30 s / 250 batches) so
+   the rebuild pass always receives at least the reserved half — a slow-but-
+   responsive Qdrant cannot hold an MCP/REST call open across an unbounded
+   backlog before the rebuild's limits ever applied (Codex P2 review,
+   BIG-1543), and it can no longer starve the rebuild pass entirely, which
+   would have left genuinely missing vectors un-rebuilt while every call
+   repeated the same verification work (Codex P2 review, BIG-1544). A
+   budget-exhausted run reports `bound_reached` with the true remaining count
+   and resumes on the next invocation.
 7. **`failed` reports rebuild-pass failures only.** Verification read failures
    stay unsynced and are retried by the rebuild pass in the same call, so adding
    `flags.failed` double-counted rows that failed both passes and reported
