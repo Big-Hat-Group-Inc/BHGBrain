@@ -1204,7 +1204,8 @@ La herramienta `repair` reconstruye el SQLite local de un dispositivo desde Qdra
 
 > **Solo CLI por defecto:** `security.expose_admin_tools` es `false` por defecto, por lo
 > que `repair` no se ofrece a llamadores MCP o REST. Ejecútalo desde la línea de
-> comandos (`bhgbrain repair --from-qdrant` o `bhgbrain repair --re-embed`), o
+> comandos (`bhgbrain repair --from-qdrant`, `bhgbrain repair --re-embed` o
+> `bhgbrain repair --reconcile`), o
 > establece `security.expose_admin_tools: true` para habilitarlo vía MCP y REST (ver
 > [Exposición de Herramientas de Operador](#exposición-de-herramientas-de-operador)).
 
@@ -2604,7 +2605,7 @@ otro lugar.
 
 **Exclusión entre procesos:** un archivo de bloqueo exclusivo (`<data_dir>/.restore.lock`) se mantiene durante toda la restauración, y cada mutación de SQLite (en este proceso o en otro) lo comprueba — una restauración superpuesta desde otra invocación de la CLI o proceso de servidor, o una escritura ordinaria que compite con una restauración activa, falla de forma visible con un `CONFLICT` reintentable (`"Backup restore is already active for this data directory"` o `"Storage lifecycle operation in progress: restore (held by another process)"`) en lugar de escribir en una imagen de base de datos que está a punto de ser renombrada o reemplazada.
 
-**La reconciliación de vectores es solo por drift, está acotada y es bidireccional.** La restauración no vacía y reincrusta incondicionalmente todo el corpus: recorre en streaming cada colección de Qdrant gestionada una vez (sin almacenar nunca una colección entera en memoria) y compara el checksum de cada punto con la fila de SQLite restaurada, marcando para reincrustación solo las memorias nuevas o cuyo contenido cambió. También identifica el **excedente exclusivo de vectores** — puntos de Qdrant sin ninguna fila correspondiente en la imagen de SQLite restaurada, que quedan atrás cuando la copia de seguridad es anterior a ellos — y los elimina en lotes acotados, restringidos a los propios puntos de este dispositivo (o puntos heredados anteriores al marcado por dispositivo) para que el respaldo de búsqueda entre dispositivos legítimo de otro dispositivo nunca se toque. Un punto excedente cuya eliminación falla se deja como trabajo huérfano reintentable y mantiene `vector_reconciliation` degradado en lugar de reportarse falsamente como saludable, de modo que nunca puede reaparecer en `recall` como un respaldo de payload que no expira. Cuando el modelo/dimensiones de embedding cambiaron desde que se creó la copia de seguridad, la restauración recurre a una reconstrucción completa; cuando el estado de Qdrant simplemente no se puede *leer* (una interrupción transitoria, no un cambio de modelo), reincrusta el corpus de forma conservadora sin borrar nada, y se reporta como su propia causa `inspection-failed` en lugar de etiquetarse erróneamente como un cambio de modelo. Una vez que termina esta comprobación, se libera el bloqueo de restauración — `vector_reconciliation.state` es `"reconciled"` de inmediato si nada cambió y no queda excedente sin depurar, o `"reconciling"` si la reincrustación del subconjunto con drift continúa en una tarea de fondo acotada (un timeout y un límite de lotes por pasada, con reintentos automáticos) o queda excedente sin depurar como trabajo reintentable, después de que la llamada ya haya devuelto la respuesta. Consulta `health://status` (`components.vector_reconciliation`) para ver cuándo termina.
+**La reconciliación de vectores es solo por drift, está acotada y es bidireccional.** La restauración no vacía y reincrusta incondicionalmente todo el corpus: recorre en streaming cada colección de Qdrant gestionada una vez (sin almacenar nunca una colección entera en memoria) y compara el checksum de cada punto con la fila de SQLite restaurada, marcando para reincrustación solo las memorias nuevas o cuyo contenido cambió. También identifica el **excedente exclusivo de vectores** — puntos de Qdrant sin ninguna fila correspondiente en la imagen de SQLite restaurada, que quedan atrás cuando la copia de seguridad es anterior a ellos — y los elimina en lotes acotados, restringidos a los propios puntos de este dispositivo (o puntos heredados anteriores al marcado por dispositivo) para que el respaldo de búsqueda entre dispositivos legítimo de otro dispositivo nunca se toque. Un punto excedente cuya eliminación falla se deja como trabajo huérfano reintentable y mantiene `vector_reconciliation` degradado en lugar de reportarse falsamente como saludable, de modo que nunca puede reaparecer en `recall` como un respaldo de payload que no expira. Cuando el modelo/dimensiones de embedding cambiaron desde que se creó la copia de seguridad, la restauración recurre a una reconstrucción completa; cuando el estado de Qdrant simplemente no se puede *leer* (una interrupción transitoria, no un cambio de modelo), reincrusta el corpus de forma conservadora sin borrar nada, y se reporta como su propia causa `inspection-failed` en lugar de etiquetarse erróneamente como un cambio de modelo. Si la imagen restaurada sigue marcando memorias como `vector_synced = 0` aunque todos los checksums coincidan (marcas obsoletas que la copia traía), la restauración verifica esas filas contra Qdrant antes de reportar: los vectores confirmados recuperan su marca sin reincrustación, y solo un resto genuino pasa a la tarea de fondo acotada. El `unsynced_vectors` de la respuesta de restauración siempre refleja las filas que SQLite realmente mantiene sin sincronizar, nunca menos. Una vez que termina esta comprobación, se libera el bloqueo de restauración — `vector_reconciliation.state` es `"reconciled"` de inmediato si nada cambió, no queda excedente sin depurar y la verificación no dejó marcas obsoletas, o `"reconciling"` si la reincrustación del subconjunto con drift o faltante continúa en una tarea de fondo acotada (un timeout y un límite de lotes por pasada, con reintentos automáticos) o queda excedente sin depurar como trabajo reintentable, después de que la llamada ya haya devuelto la respuesta. Consulta `health://status` (`components.vector_reconciliation`) para ver cuándo termina.
 
 ---
 
@@ -2866,10 +2867,10 @@ de la era `2025` han migrado.
 
 **Cancelación y progreso:** cuando un cliente se desconecta (socket HTTP cerrado o pipe
 de stdio terminado) o envía `notifications/cancelled`, las llamadas en curso a `import`,
-`repair` (tanto `from-qdrant` como `re-embed`), `consolidate list` y `backup create` se
+`repair` (`from-qdrant`, `re-embed` y `reconcile`), `consolidate list` y `backup create` se
 detienen en su siguiente punto seguro — entre lotes o páginas, nunca a mitad de una
 escritura en ambos almacenes. El trabajo ya confirmado permanece legible y consultable, y
-un `repair` posterior completa una ejecución de `re-embed` o `from-qdrant` detenida.
+un `repair` posterior completa una ejecución de `re-embed`, `reconcile` o `from-qdrant` detenida.
 `backup restore` no se interrumpe una vez iniciada la activación. Una llamada detenida
 registra `tool_cancelled` con `tool`, `duration_ms` y `units_completed`, y registra
 `status="cancelled"` en `bhgbrain_tool_calls_total`. `POST /tool/:name` vincula la misma
@@ -3063,7 +3064,8 @@ operador que reemplazan o reescriben datos almacenados se exponen a llamadores M
   solo la CLI puede restaurar desde una ruta arbitraria.
 
 La CLI (`bhgbrain backup restore <path>`, `bhgbrain repair --re-embed`,
-`bhgbrain repair --from-qdrant`) y las llamadas directas a `BackupService.create()`
+`bhgbrain repair --reconcile`, `bhgbrain repair --from-qdrant`) y las llamadas directas a
+`BackupService.create()`
 (como un trabajo cron externo que ejecuta `bhgbrain backup create`) nunca se ven
 afectadas por este ajuste. Para habilitar las herramientas de operador:
 
@@ -3502,6 +3504,10 @@ bhgbrain repair --re-embed                   # Migrar vectores con marca de embe
 bhgbrain repair --re-embed --dry-run         # Previsualizar cuántas filas se re-embeberían
 bhgbrain repair --re-embed --include-legacy  # Incluir también filas sin marca alguna
 bhgbrain repair --re-embed --batch-size 100  # Ajustar el tamaño de lote (por defecto 50)
+
+# Reparación (marcas vector_synced obsoletas — verificar contra Qdrant, reincrustar solo lo que falta)
+bhgbrain repair --reconcile                  # Activar la marca vector_synced de vectores confirmados en Qdrant (sin reincrustar), reconstruir el resto
+bhgbrain repair --reconcile --dry-run        # Previsualizar cuántas memorias están marcadas como no sincronizadas
 
 # Gestión de categorías
 bhgbrain category list                # Listar todas las categorías
@@ -4067,7 +4073,7 @@ La retención de archivos de copia de seguridad (`backup.retention.max_count`/`m
   }
 }
 ```
-`vector_reconciliation.state` es `"reconciled"` cuando ningún vector tuvo drift real, no queda excedente exclusivo de vectores sin depurar, y nada necesita reincrustarse; `"reconciling"` mientras una tarea de fondo acotada reincrusta el subconjunto con drift o faltante, o queda excedente sin depurar como trabajo reintentable; `"pending"` si la propia detección de drift/excedente no pudo completarse. Ver [Restauración desde una Copia de Seguridad](#restauración-desde-una-copia-de-seguridad).
+`vector_reconciliation.state` es `"reconciled"` cuando ningún vector tuvo drift real, no queda excedente exclusivo de vectores sin depurar, nada necesita reincrustarse y no quedan marcas `vector_synced` obsoletas (ver más arriba); `"reconciling"` mientras una tarea de fondo acotada reincrusta el subconjunto con drift o faltante, o queda excedente sin depurar como trabajo reintentable; `"pending"` si la propia detección de drift/excedente no pudo completarse. Ver [Restauración desde una Copia de Seguridad](#restauración-desde-una-copia-de-seguridad).
 
 ---
 
@@ -4454,31 +4460,37 @@ existe.
 
 ---
 
-### `repair` — Reconstruir SQLite desde Qdrant, o migrar marcas de embedding obsoletas
+### `repair` — Recuperar filas de SQLite, migrar marcas obsoletas o verificar vectores sin sincronizar
 
 Repara el estado local desde fuentes externas. `mode: "from-qdrant"` (predeterminado)
 recupera memorias desde Qdrant a la base de datos SQLite local — se usa para
 configuración multi-dispositivo, recuperación de pérdida de datos o incorporación de
 nuevos dispositivos. `mode: "re-embed"` migra memorias cuya marca de embedding
 difiere del `embedding.provider`/`embedding.model` activo — ver
-[Migración de Modelo de Embedding](#migración-de-modelo-de-embedding). Ver también
+[Migración de Modelo de Embedding](#migración-de-modelo-de-embedding). `mode: "reconcile"`
+vuelve a comprobar contra Qdrant las memorias marcadas como `vector_synced = 0`: las filas
+cuyo vector existe con checksum/marca coincidentes recuperan su marca sin reincrustación, y
+solo los vectores realmente ausentes se reincrustan — la ruta del producto que limpia
+marcadas sin sincronizar obsoletas en una base de datos en vivo (por ejemplo, tras
+restaurar una copia cuya imagen las traía). Ver también
 [Reparación y Recuperación](#reparación-y-recuperación).
 
 > **Acción de operador:** oculta para llamadores MCP y REST salvo que
 > `security.expose_admin_tools: true` esté configurado (`false` por defecto). Ejecuta
-> `bhgbrain repair --from-qdrant` o `bhgbrain repair --re-embed` desde la línea de
-> comandos (ver [Exposición de Herramientas de Operador](#exposición-de-herramientas-de-operador)).
+> `bhgbrain repair --from-qdrant`, `bhgbrain repair --re-embed` o
+> `bhgbrain repair --reconcile` desde la línea de comandos (ver
+> [Exposición de Herramientas de Operador](#exposición-de-herramientas-de-operador)).
 
 **Entrada:**
 
 | Parámetro | Tipo | Requerido | Predeterminado | Descripción |
 |---|---|---|---|---|
-| `mode` | `"from-qdrant" \| "re-embed"` | No | `"from-qdrant"` | Qué operación de reparación ejecutar. |
+| `mode` | `"from-qdrant" \| "re-embed" \| "reconcile"` | No | `"from-qdrant"` | Qué operación de reparación ejecutar. |
 | `dry_run` | `boolean` | No | `false` | Cuando es `true`, reporta lo que cambiaría sin hacer cambios. |
 | `device_id` | `string` | No | — | (solo `from-qdrant`) Filtrar la recuperación a memorias creadas por un dispositivo específico. Mutuamente excluyente con `all_devices`. |
 | `all_devices` | `boolean` | No | `false` | (solo `from-qdrant`) Recuperar explícitamente memorias de todos los dispositivos. Mutuamente excluyente con `device_id`. Este es también el comportamiento predeterminado cuando no se proporciona ninguno de los dos campos. |
 | `include_legacy` | `boolean` | No | `false` | (solo `re-embed`) Incluir también filas heredadas sin marca de embedding alguna, no solo filas con un modelo distinto. |
-| `batch_size` | `number` | No | `50` | (solo `re-embed`) Memorias re-embebidas por lote (1-500). |
+| `batch_size` | `number` | No | `50` | (`re-embed`, `reconcile`) Memorias procesadas por lote (1-500). |
 
 **Salida (`mode: "from-qdrant"`):**
 
@@ -4539,6 +4551,37 @@ Cuando se pasa `device_id`, `device_id_filter` contiene ese ID y `all_devices` e
 - Un fallo de embed/upsert por memoria se aísla (se cuenta en `failed`, se deja para una ejecución futura) en lugar de abortar todo el lote.
 - `converged: true` significa que no quedan filas con marca obsoleta (dentro del alcance de `include_legacy` solicitado); la identidad esperada del almacén se actualiza y la degradación de salud `embedding` se resuelve de inmediato, sin reinicio.
 - Disponible desde la CLI independientemente de `security.expose_admin_tools`: `bhgbrain repair --re-embed [--include-legacy] [--batch-size <n>] [--dry-run]`.
+
+**Salida (`mode: "reconcile"`, `dry_run: true`):**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": true,
+  "unsynced_vectors": 24
+}
+```
+
+**Salida (`mode: "reconcile"`, `dry_run: false`):**
+
+```json
+{
+  "mode": "reconcile",
+  "dry_run": false,
+  "verified": 22,
+  "re_embedded": 2,
+  "failed": 0,
+  "remaining": 0,
+  "bound_reached": false
+}
+```
+
+**Notas:**
+- `verified` cuenta las filas cuyo vector existente en Qdrant fue confirmado (checksum y marca de embedding coincidentes) y cuya marca `vector_synced` se activó — sin ninguna llamada al proveedor de embeddings por ellas (antes de activar la marca también se escribe el payload de metadatos actual del punto, de modo que un payload quedado obsoleto por una actualización de metadatos fallida se actualiza en lugar de quedar oculto tras la marca).
+- `re_embedded` cuenta las filas cuyo vector faltaba realmente o tenía drift, y se reconstruyó a partir del contenido de SQLite en la misma ejecución.
+- `failed` cuenta solo las filas que la pasada de reconstrucción no pudo re-embeber: las filas cuya lectura de marcas falló en la verificación permanecen sin sincronizar y son reintentadas por la pasada de reconstrucción en la misma ejecución, así que nunca se cuentan dos veces.
+- La pasada de verificación está acotada (tamaño de lote, tiempo y tope de lotes) y es reanudable: una ejecución interrumpida simplemente retoma las filas sin sincronizar restantes en la siguiente invocación. Ambas pasadas comparten un único presupuesto de 60 s, pero la pasada de verificación puede usar como máximo la mitad — la pasada de reconstrucción posterior recibe siempre al menos 30 s, de modo que las filas que realmente necesitan reconstrucción se reconstruyen en la misma ejecución en lugar de gastar todo el presupuesto en lecturas de sellos que se repiten idénticamente en la siguiente llamada. El progreso se informa a lo largo de ambas pasadas.
+- Disponible desde la CLI independientemente de `security.expose_admin_tools`: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
 
@@ -4926,7 +4969,7 @@ La copia de seguridad se almacena en el directorio de datos (`%LOCALAPPDATA%\BHG
 
 ### Semántica de Eliminación de Colecciones
 
-`collections.delete` rechaza las colecciones no vacías por defecto. Usa `force: true` para anular esto:
+`collections.delete` rechaza las colecciones no vacías por defecto — y aquí «no vacía» cuenta cada fila no archivada, incluidas las filas expiradas o `deletion_pending` a la espera de la limpieza de retención, que una eliminación sin `force` de otro modo borraría definitivamente antes de que la retención pudiera archivarlas. Usa `force: true` para anularlo. Una eliminación sin `force` también vuelve a comprobar después de eliminar la colección de Qdrant: las filas que llegaron durante ese paso se conservan (marcadas como no sincronizadas) y la eliminación se rechaza, exactamente como con una colección no vacía:
 
 ```json
 {

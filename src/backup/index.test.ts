@@ -272,6 +272,283 @@ describe('BackupService restore activation', () => {
     rmSync(tempDir, { recursive: true, force: true });
   });
 
+  // BIG-929: a restored image can carry stale `vector_synced = 0` flags even
+  // though every vector matches Qdrant (a backup taken while the flags were
+  // stale — the bhgbrain-vm incident). The no-drift path must verify those
+  // flags against Qdrant before claiming 'reconciled', and must never report
+  // unsynced_vectors: 0 while SQLite still has unsynced rows.
+  it('verifies and flips stale unsynced flags on the no-drift path before reporting reconciled', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-stale-flags');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 7 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 7),
+        // First read (stale-flag discovery): 3 unsynced rows; after the
+        // verification pass flips their flags: 0.
+        countUnsyncedVectors: vi.fn()
+          .mockReturnValueOnce(3)
+          .mockReturnValue(0),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+      reconcileVectorSyncFlags: vi.fn(async () => ({ checked: 3, confirmed: 3, failed: 0, remaining: 0, boundReached: false })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 0, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage, logger);
+
+    const result = await service.restore(backupPath);
+
+    expect(result).toEqual({
+      memory_count: 7,
+      metadata_activated: true,
+      vector_reconciliation: {
+        status: 'healthy',
+        state: 'reconciled',
+        unsynced_vectors: 0,
+      },
+    });
+    expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledTimes(1);
+    expect(logger.info).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'backup_restore_vector_stale_flags',
+      confirmed: 3,
+      remaining: 0,
+    }));
+    // Verification alone converged the store: no re-embed pass was scheduled.
+    expect(storage.reconcileVectorsFromSqlite).not.toHaveBeenCalled();
+    expect(storage.setBackgroundReconciliationActive).not.toHaveBeenCalled();
+    expect(storage.sqlite.setVectorDriftState).toHaveBeenCalledWith(null);
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('keeps the no-drift path degraded with the true count when some stale flags cannot be confirmed', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-stale-flags-remainder');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 7 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 7),
+        // 5 stale flags discovered; 3 confirmed in Qdrant, 2 genuinely missing.
+        countUnsyncedVectors: vi.fn()
+          .mockReturnValueOnce(5)
+          .mockReturnValue(2),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+      reconcileVectorSyncFlags: vi.fn(async () => ({ checked: 5, confirmed: 3, failed: 0, remaining: 2, boundReached: false })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 2, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage, logger);
+
+    const result = await service.restore(backupPath);
+
+    expect(result.vector_reconciliation).toEqual({
+      status: 'degraded',
+      state: 'reconciling',
+      unsynced_vectors: 2,
+      message: 'Restore activated SQLite metadata; drift detection found every vector present ' +
+        'in Qdrant, but 2 memories are still flagged unsynced in the restored image and are ' +
+        'being reconciled in the background.',
+    });
+    expect(storage.setBackgroundReconciliationActive).toHaveBeenCalledWith(true);
+
+    await flushMicrotasks();
+    expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalled();
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // BIG-929 review: the stale-flag verification must run whenever drift
+  // detection found no drift, whatever the surplus-orphan state — a failed
+  // orphan prune must not skip the check and leave unsynced rows with
+  // nothing working on them.
+  it('still verifies stale flags when an unpruned orphan surplus remains, and schedules reconciliation for the remainder', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-stale-flags-plus-orphan');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 7 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 7),
+        // 3 stale flags discovered; only 1 confirms, 2 remain unsynced.
+        countUnsyncedVectors: vi.fn()
+          .mockReturnValueOnce(3)
+          .mockReturnValue(2),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0, surplusPruned: 0, surplusRemaining: 2 })),
+      reconcileVectorSyncFlags: vi.fn(async () => ({ checked: 3, confirmed: 1, failed: 0, remaining: 2, boundReached: false })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 2, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage, logger);
+
+    const result = await service.restore(backupPath);
+
+    expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledTimes(1);
+    expect(result.vector_reconciliation).toEqual({
+      status: 'degraded',
+      state: 'reconciling',
+      unsynced_vectors: 2,
+      // The message names both work streams: an unsynced set with nothing
+      // working on it would leave the caller waiting for progress that
+      // never comes.
+      message: 'Restore activated SQLite metadata; drift detection found every vector present ' +
+        'in Qdrant, but 2 memories are still flagged unsynced in the restored image and are ' +
+        'being reconciled in the background; 2 vector-only orphan point(s) from a previous ' +
+        'state could not be pruned and remain retryable work.',
+    });
+    expect(storage.setBackgroundReconciliationActive).toHaveBeenCalledWith(true);
+
+    await flushMicrotasks();
+    expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalled();
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('reports an orphan-only retryable state when stale flags converge despite an unpruned surplus', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-stale-flags-converged-orphan');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 7 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 7),
+        countUnsyncedVectors: vi.fn()
+          .mockReturnValueOnce(3)
+          .mockReturnValue(0),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0, surplusPruned: 0, surplusRemaining: 2 })),
+      reconcileVectorSyncFlags: vi.fn(async () => ({ checked: 3, confirmed: 3, failed: 0, remaining: 0, boundReached: false })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 0, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage);
+
+    const result = await service.restore(backupPath);
+
+    expect(result.vector_reconciliation).toEqual({
+      status: 'degraded',
+      state: 'reconciling',
+      unsynced_vectors: 0,
+      message: 'Restore activated SQLite metadata; 2 vector-only orphan point(s) from a ' +
+        'previous state could not be pruned and remain retryable work.',
+    });
+    // Nothing unsynced remains, so no re-embed is scheduled — the orphan
+    // work is a Qdrant-side delete retry.
+    expect(storage.setBackgroundReconciliationActive).not.toHaveBeenCalled();
+    expect(storage.reconcileVectorsFromSqlite).not.toHaveBeenCalled();
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  // BIG-929 review: the inline flag verification runs after the lifecycle
+  // lock is released, so a concurrent lifecycle operation (a second restore)
+  // can make its flag writes throw. That failure must degrade the vector
+  // reconciliation report — never surface as "Backup restore failed" over an
+  // already-active restored database, and never silently drop the unsynced set.
+  it('reports pending vector reconciliation when the stale-flag verification fails after activation', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-stale-flags-verify-fails');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 7 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 7),
+        countUnsyncedVectors: vi.fn(() => 3),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'no-drift', driftedCount: 0 })),
+      reconcileVectorSyncFlags: vi.fn(async () => { throw new Error('Storage lifecycle operation restore in progress'); }),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 0, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage, logger);
+
+    const result = await service.restore(backupPath);
+
+    expect(result.memory_count).toBe(7);
+    expect(result.metadata_activated).toBe(true);
+    expect(result.vector_reconciliation).toEqual({
+      status: 'degraded',
+      state: 'pending',
+      unsynced_vectors: 3,
+      message: 'Storage lifecycle operation restore in progress',
+    });
+    expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'backup_restore_vector_stale_flags_pending',
+    }));
+
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('reports the full unsynced set, not just the drifted subset, when drift is detected', async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
+    const payload = Buffer.from('db-bytes-drift-plus-stale-flags');
+    const backupPath = makeBackupFile(tempDir, payload, { memory_count: 9 });
+
+    const storage = {
+      sqlite: {
+        beginLifecycleOperation: vi.fn(),
+        endLifecycleOperation: vi.fn(), setVectorDriftState: vi.fn(),
+        getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
+        countMemories: vi.fn(() => 9),
+        // 4 drift-detected rows plus 2 pre-existing stale flags.
+        countUnsyncedVectors: vi.fn(() => 6),
+      },
+      activateSqliteImage: vi.fn(async () => {}),
+      detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'partial-drift', driftedCount: 4 })),
+      reconcileVectorsFromSqlite: vi.fn(async () => ({ reconciled: 6, remaining: 0, boundReached: false })),
+      setBackgroundReconciliationActive: vi.fn(),
+    } as unknown as StorageManager;
+
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() } as unknown as pino.Logger;
+    const config = createConfig(tempDir);
+    const service = new BackupService(config, storage, logger);
+
+    const result = await service.restore(backupPath);
+
+    expect(result.vector_reconciliation.unsynced_vectors).toBe(6);
+
+    await flushMicrotasks();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
   it('releases the restore lock before background reconciliation runs and reports reconciling', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'bhgbrain-backup-test-'));
     const payload = Buffer.from('db-bytes-drift');
@@ -285,7 +562,9 @@ describe('BackupService restore activation', () => {
         setVectorDriftState: vi.fn(),
         getDatabasePath: vi.fn(() => join(tempDir, 'brain.db')),
         countMemories: vi.fn(() => 5),
-        countUnsyncedVectors: vi.fn(() => 0),
+        // The restored image's real unsynced count (drifted subset included);
+        // the response must report this, not just the drift-detected subset.
+        countUnsyncedVectors: vi.fn(() => 2),
       },
       activateSqliteImage: vi.fn(async () => {}),
       detectAndMarkVectorDrift: vi.fn(async () => ({ mode: 'partial-drift', driftedCount: 2 })),
@@ -308,6 +587,8 @@ describe('BackupService restore activation', () => {
       vector_reconciliation: {
         status: 'degraded',
         state: 'reconciling',
+        // BIG-929: reports the restored image's actual unsynced count, which
+        // the drifted subset alone would under-report.
         unsynced_vectors: 2,
         message: 'Restore activated SQLite metadata; vector reconciliation for the drifted subset is continuing in the background.',
       },

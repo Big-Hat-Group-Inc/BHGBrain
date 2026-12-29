@@ -54,6 +54,22 @@ export interface ReconcileVectorsResult {
   boundReached: boolean;
 }
 
+export interface VectorSyncFlagsResult {
+  // Unsynced rows examined this pass.
+  checked: number;
+  // Rows whose existing Qdrant vector was confirmed (checksum and embedding
+  // stamp match the SQLite row) and whose flag was flipped without
+  // re-embedding.
+  confirmed: number;
+  // Rows whose stamp check could not be read (a transient Qdrant failure);
+  // left unsynced so a later pass retries them.
+  failed: number;
+  // countUnsyncedVectors() after the pass: rows that still need a vector
+  // rebuild (missing or drifted vectors).
+  remaining: number;
+  boundReached: boolean;
+}
+
 export interface PayloadRefreshResult {
   // Payloads brought up to date; no embedding is made for these.
   refreshed: number;
@@ -656,7 +672,19 @@ export class StorageManager {
   async deleteCollectionData(
     namespace: string,
     collection: string,
-    options?: { logger?: { warn: (obj: Record<string, unknown>) => void } },
+    options?: {
+      logger?: { warn: (obj: Record<string, unknown>) => void };
+      // Unforced `collections delete` guard (BIG-929): the handler's
+      // emptiness check and this delete are separated by the awaited Qdrant
+      // delete, so a `remember` racing into the collection during the await
+      // would otherwise be hard-deleted even though the caller never passed
+      // force. When set, the rows are re-listed after the await; if any
+      // appeared, they (and the collection row) are kept, they are marked
+      // unsynced — their vectors just went away with the Qdrant collection,
+      // so the residual cleanup must stay visible to repair/health — and
+      // the call refuses with CONFLICT exactly as a non-empty guard does.
+      refuseIfRowsAppeared?: boolean;
+    },
   ): Promise<{ deleted: number; ids: string[] }> {
     const ids = this.sqlite.listMemoryIdsInCollection(namespace, collection);
     try {
@@ -681,6 +709,23 @@ export class StorageManager {
         error: (err as Error).message,
       });
       throw internal(`Qdrant collection delete failed, vector cleanup incomplete: ${(err as Error).message}`);
+    }
+    if (options?.refuseIfRowsAppeared) {
+      const appeared = this.sqlite.listMemoryIdsInCollection(namespace, collection);
+      if (appeared.length > 0) {
+        this.sqlite.markVectorsSyncBatch(appeared, false);
+        this.sqlite.flushIfDirty();
+        options?.logger?.warn({
+          event: 'collection_delete_rows_appeared',
+          namespace,
+          collection,
+          memory_ids: appeared,
+        });
+        throw conflict(
+          `Collection "${collection}" gained ${appeared.length} memor${appeared.length === 1 ? 'y' : 'ies'} ` +
+          `while it was being deleted. Retry with force=true to delete all collection data.`,
+        );
+      }
     }
     const removed = this.sqlite.deleteMemoriesInCollection(namespace, collection);
     if (removed.deleted > 0) {
@@ -1043,6 +1088,10 @@ export class StorageManager {
       // the same unsynced set (it is re-queried from scratch each call).
       timeoutMs?: number;
       maxBatches?: number;
+      /** Checked between batches, after the previous batch's `flushIfDirty()` has committed (fix-vector-sync-flag-and-collection-cleanup). */
+      signal?: AbortSignal;
+      /** Called after each committed batch with the cumulative number of rows processed. */
+      onProgress?: (completed: number) => void;
     },
   ): Promise<ReconcileVectorsResult> {
     const batchSize = options?.batchSize ?? 100;
@@ -1052,9 +1101,11 @@ export class StorageManager {
     let failed = 0;
     let permanentFailures = 0;
     let batches = 0;
+    let processed = 0;
     let boundReached = false;
 
     while (true) {
+      options?.signal?.throwIfAborted();
       if (options?.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
         boundReached = true;
         break;
@@ -1109,6 +1160,8 @@ export class StorageManager {
 
       this.sqlite.flushIfDirty();
       batches++;
+      processed += memories.length;
+      options?.onProgress?.(processed);
 
       if (memories.length < batchSize) {
         break;
@@ -1122,6 +1175,213 @@ export class StorageManager {
       remaining: this.sqlite.countUnsyncedVectors(),
       failed,
       permanentFailures,
+      boundReached,
+    };
+  }
+
+  /**
+   * Verifies stale `vector_synced = 0` flags against Qdrant without
+   * re-embedding (fix-vector-sync-flag-and-collection-cleanup, BIG-929). A
+   * restored image (or one written during an embedding outage) can carry
+   * flags that say "no vector" even though the vector exists in Qdrant and
+   * matches the row — health then reports unsynced memories that `recall`
+   * finds fine, and the only pre-existing product path that touched these
+   * rows was `reconcileVectorsFromSqlite`, which would rebuild (and re-pay
+   * for) vectors that are already correct.
+   *
+   * Each page is grouped by collection and checked with `getVectorStamps`
+   * (the same primitive `refreshStalePayloads` uses); a row whose stamp
+   * confirms the vector belongs gets its current metadata payload written
+   * (Qdrant payloads can lag a metadata-only update that failed its refresh)
+   * and its flag flipped — no embedding call and no vector upsert. Rows with
+   * no confirming vector (missing, or stamped from other content) keep the
+   * flag so a later `reconcileVectorsFromSqlite` pass rebuilds them. Like
+   * the other reconciliation passes this is bounded and resumable: the
+   * unsynced set is re-queried on every call, so an interrupted run simply
+   * resumes.
+   *
+   * `getVectorStamps` is feature-detected (mirroring `refreshVectorPayload`)
+   * so legacy/test doubles without the stamp API degrade to "nothing
+   * confirmed" — flags stay unsynced for the rebuild pass — instead of
+   * throwing.
+   */
+  async reconcileVectorSyncFlags(
+    options?: {
+      batchSize?: number;
+      lifecycleToken?: LifecycleOperationToken;
+      timeoutMs?: number;
+      maxBatches?: number;
+      /** Checked between batches, after the previous batch's `flushIfDirty()` has committed. */
+      signal?: AbortSignal;
+      /** Called after each committed batch with the cumulative number of rows examined. */
+      onProgress?: (completed: number) => void;
+    },
+  ): Promise<VectorSyncFlagsResult> {
+    const batchSize = options?.batchSize ?? 100;
+    const startedAt = Date.now();
+    let cursor: string | undefined;
+    let checked = 0;
+    let confirmed = 0;
+    let failed = 0;
+    let batches = 0;
+    let boundReached = false;
+
+    const getStamps = (this.qdrant as QdrantStore & {
+      getVectorStamps?: QdrantStore['getVectorStamps'];
+    }).getVectorStamps?.bind(this.qdrant);
+
+    while (true) {
+      options?.signal?.throwIfAborted();
+      if (options?.timeoutMs !== undefined && Date.now() - startedAt >= options.timeoutMs) {
+        boundReached = true;
+        break;
+      }
+      if (options?.maxBatches !== undefined && batches >= options.maxBatches) {
+        boundReached = true;
+        break;
+      }
+
+      const memories = this.sqlite.listMemoriesNeedingVectorSync(batchSize, cursor);
+      if (memories.length === 0) {
+        break;
+      }
+
+      checked += memories.length;
+
+      if (!getStamps) {
+        // Doubles without the stamp API cannot confirm anything here;
+        // every row stays unsynced for the rebuild pass (the pre-existing
+        // behavior of simply leaving the flags alone).
+        failed += memories.length;
+      } else {
+        const byCollection = new Map<string, MemoryRecordWithoutEmbedding[]>();
+        for (const memory of memories) {
+          const key = JSON.stringify([memory.namespace, memory.collection]);
+          const group = byCollection.get(key);
+          if (group) group.push(memory);
+          else byCollection.set(key, [memory]);
+        }
+
+        for (const group of byCollection.values()) {
+          const { namespace, collection } = group[0]!;
+          let stamps: Map<string, { checksum: string | null; embeddingModel: string | null }>;
+          try {
+            stamps = await getStamps(namespace, collection, group.map(m => m.id));
+          } catch (err) {
+            // A transient read failure must not abort the pass: these rows
+            // stay unsynced (retryable) and the remaining groups are still
+            // checked, matching refreshStalePayloads' per-group isolation.
+            failed += group.length;
+            this.metrics?.incCounter('bhgbrain_vector_flag_check_failed_total', group.length);
+            continue;
+          }
+
+          // Re-read each confirming row after the awaited stamp read — this
+          // pass runs on a live database (restore even runs it after the
+          // lifecycle lock is released), and a concurrent write during the
+          // await may have changed the row or re-marked it unsynced; a flag
+          // flip from the stale snapshot would hide that (the same reason
+          // refreshStalePayloads re-reads before marking). Only a row whose
+          // checksum, embedding stamp and metadata are all unchanged is
+          // confirmed; anything else keeps its marker for a later pass.
+          const confirmedRows: MemoryRecordWithoutEmbedding[] = [];
+          for (const memory of group) {
+            if (!vectorBelongsTo(memory, stamps.get(memory.id))) continue;
+            const current = this.sqlite.getMemoryById(memory.id);
+            if (!current
+              || current.archived
+              || current.checksum !== memory.checksum
+              || (current.embedding_model ?? null) !== (memory.embedding_model ?? null)
+              || JSON.stringify(toMetadataPayload(current)) !== JSON.stringify(toMetadataPayload(memory))) {
+              continue;
+            }
+            confirmedRows.push(current);
+          }
+          if (confirmedRows.length === 0) continue;
+
+          // The vector belongs to the row, but the point's payload can still
+          // lag SQLite metadata — `updateMemory`'s metadata-only failure
+          // path marks the row unsynced without clearing `payload_synced`,
+          // and flipping the flag here would otherwise strand the stale
+          // Qdrant payload with no drift marker anywhere. Write the current
+          // metadata payload first (the rebuild pass's full upsert would
+          // have refreshed it anyway). Doubles without the batch payload
+          // API — mirroring the `getVectorStamps` feature detection — flip
+          // the flag alone, the pre-existing behavior.
+          const updatePayloads = (this.qdrant as QdrantStore & {
+            updatePayloads?: QdrantStore['updatePayloads'];
+          }).updatePayloads?.bind(this.qdrant);
+          if (updatePayloads) {
+            try {
+              await updatePayloads(
+                namespace,
+                collection,
+                confirmedRows.map(current => ({ id: current.id, payload: toMetadataPayload(current) })),
+              );
+            } catch (err) {
+              // Same isolation as a stamp-read failure: these rows stay
+              // unsynced (retryable) and the rebuild pass's upsert carries
+              // the fresh payload.
+              failed += confirmedRows.length;
+              this.metrics?.incCounter('bhgbrain_vector_flag_check_failed_total', confirmedRows.length);
+              continue;
+            }
+          }
+
+          // Re-read each row after the awaited payload write, immediately
+          // before flipping the flag: a concurrent metadata update can commit
+          // in SQLite and fail its own Qdrant refresh while `updatePayloads`
+          // is in flight, re-marking the row unsynced — flipping from the
+          // stale snapshot would overwrite that and hide the drift (the same
+          // reason the stamp-read re-check above exists and
+          // refreshStalePayloads re-reads after its awaited payload write).
+          // A concurrent *successful* `updateMemory(..., vector)` is worse:
+          // it upserts the new content and marks the row synced, but this
+          // pass's older payload can apply after that upsert and overwrite
+          // the new tags/expiry in Qdrant. Merely skipping the changed row
+          // then leaves `vector_synced = true` with a stale payload, so
+          // neither this pass nor the rebuild pass ever revisits it. Restore
+          // the repair marker for surviving changed rows (deleted rows need
+          // nothing; archived rows are handled by the archive path) so a
+          // later pass re-verifies the stamp and rewrites the payload.
+          for (const row of confirmedRows) {
+            const current = this.sqlite.getMemoryById(row.id);
+            if (!current
+              || current.archived
+              || current.checksum !== row.checksum
+              || (current.embedding_model ?? null) !== (row.embedding_model ?? null)
+              || JSON.stringify(toMetadataPayload(current)) !== JSON.stringify(toMetadataPayload(row))) {
+              if (current && !current.archived) {
+                this.sqlite.markVectorSync(current.id, false, {
+                  lifecycleToken: options?.lifecycleToken,
+                });
+              }
+              continue;
+            }
+            this.sqlite.markVectorSync(current.id, true, {
+              lifecycleToken: options?.lifecycleToken,
+            });
+            confirmed++;
+          }
+        }
+      }
+
+      this.sqlite.flushIfDirty();
+      batches++;
+      options?.onProgress?.(checked);
+
+      if (memories.length < batchSize) {
+        break;
+      }
+      const last = memories[memories.length - 1]!;
+      cursor = `${last.created_at}|${last.id}`;
+    }
+
+    return {
+      checked,
+      confirmed,
+      failed,
+      remaining: this.sqlite.countUnsyncedVectors(),
       boundReached,
     };
   }

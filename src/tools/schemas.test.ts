@@ -513,6 +513,11 @@ const TOOL_ACTION_CLASSIFICATION: Record<string, Record<string, ActionClassifica
       refs: ['src/tools/index.ts:1427-1462', 'src/storage/index.ts:1051-1138'],
       reason: 'Recomputes vectors from unchanged SQLite content and re-stamps embedding_model; vectors are a rebuildable projection.',
     },
+    'reconcile': {
+      class: 'reversible',
+      refs: ['src/tools/index.ts:1541-1588', 'src/storage/index.ts:1208-1357'],
+      reason: 'Flips stale vector_synced flags for vectors already confirmed in Qdrant (no content change) and rebuilds missing vectors from unchanged SQLite content; vectors are a rebuildable projection.',
+    },
   },
   consolidate: {
     list: {
@@ -611,7 +616,9 @@ describe('tool safety annotations derived from the code classification (separate
 //   vs remove { removed, from_id, to_id, relation }.
 // - repair: from-qdrant (dry_run true/false share one shape, optional
 //   skipped_device_filter/errors) vs re-embed dry_run ({ ..., would_re_embed })
-//   vs re-embed apply ({ ..., updated, failed, remaining, bound_reached, converged }).
+//   vs re-embed apply ({ ..., updated, failed, remaining, bound_reached, converged })
+//   vs reconcile dry_run ({ mode, dry_run, unsynced_vectors }) vs reconcile
+//   apply ({ mode, dry_run, verified, re_embedded, failed, remaining, bound_reached }).
 // - consolidate: list { clusters, cursor } vs merge { target_id, merged, failed, failures }.
 // ---------------------------------------------------------------------------
 
@@ -694,6 +701,19 @@ class InMemoryQdrantStub {
     for (const [key, point] of this.points) {
       if (point.namespace === namespace && point.collection === collection) this.points.delete(key);
     }
+  }
+
+  async getVectorStamps(namespace: string, collection: string, ids: string[]): Promise<Map<string, { checksum: string | null; embeddingModel: string | null }>> {
+    const stamps = new Map<string, { checksum: string | null; embeddingModel: string | null }>();
+    for (const id of ids) {
+      const point = this.points.get(`${namespace}/${collection}/${id}`);
+      if (!point) continue;
+      stamps.set(id, {
+        checksum: typeof point.payload['checksum'] === 'string' ? point.payload['checksum'] as string : null,
+        embeddingModel: typeof point.payload['embedding_model'] === 'string' ? point.payload['embedding_model'] as string : null,
+      });
+    }
+    return stamps;
   }
 
   async clearManagedCollections(): Promise<number> {
@@ -1172,6 +1192,24 @@ const TOOL_RESULT_VARIANTS: Record<string, ToolResultVariant[]> = {
         return {};
       },
       args: { mode: 're-embed', dry_run: false },
+    },
+    {
+      name: 'reconcile-dry-run',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'Memory whose vector sync flag is stale');
+        ctx.storage.sqlite.markVectorSync(id, false);
+        return {};
+      },
+      args: { mode: 'reconcile', dry_run: true },
+    },
+    {
+      name: 'reconcile',
+      setup: async ctx => {
+        const id = await seedRemember(ctx, 'Memory whose vector sync flag is stale');
+        ctx.storage.sqlite.markVectorSync(id, false);
+        return {};
+      },
+      args: { mode: 'reconcile', dry_run: false },
     },
   ],
   consolidate: [

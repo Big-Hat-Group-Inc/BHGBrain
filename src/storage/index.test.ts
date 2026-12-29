@@ -32,6 +32,8 @@ type MockQdrantStore = QdrantStore & {
   clearManagedCollections: ReturnType<typeof vi.fn>;
   listAllCollections: ReturnType<typeof vi.fn>;
   scrollAll: ReturnType<typeof vi.fn>;
+  getVectorStamps: ReturnType<typeof vi.fn>;
+  updatePayloads: ReturnType<typeof vi.fn>;
 };
 
 function createMockSqlite(): MockSqliteStore {
@@ -197,6 +199,8 @@ function createMockQdrant(shouldFail = false): MockQdrantStore {
     clearManagedCollections: vi.fn(async () => 0),
     listAllCollections: vi.fn(async () => []),
     scrollAll: vi.fn(async (_name: string) => [] as Array<{ id: string; payload: Record<string, unknown> }>),
+    getVectorStamps: vi.fn(async (_namespace: string, _collection: string, _ids: string[]) => new Map()),
+    updatePayloads: vi.fn(async (_namespace: string, _collection: string, _updates: Array<{ id: string; payload: Record<string, unknown> }>) => {}),
     // Delegates to whatever `store.scrollAll` currently resolves to (looked
     // up live, not closed over, so a test that replaces the whole
     // `scrollAll` property — not just its resolved value — is still
@@ -672,6 +676,379 @@ describe('StorageManager cross-store consistency', () => {
       expect(result.reconciled).toBe(0);
       expect(result.boundReached).toBe(true);
       expect(qdrant.upsert).not.toHaveBeenCalled();
+    });
+
+    it('stops reconciling when the signal aborts, after the in-flight batch committed', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const controller = new AbortController();
+      const embedBatchMock = vi.fn(async (texts: string[]) => {
+        controller.abort();
+        return texts.map(() => [1, 2, 3]);
+      });
+      const embedding: EmbeddingProvider = { ...createMockEmbedding(), embedBatch: embedBatchMock };
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk2' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!])
+        .mockReturnValue([sqlite.getMemoryById('mem-b')!]);
+
+      await expect(
+        storage.reconcileVectorsFromSqlite({ batchSize: 1, signal: controller.signal }),
+      ).rejects.toThrow(/abort/i);
+      // The first batch completed and was flushed before the abort was seen.
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+    });
+
+    it('reports cumulative processed rows through onProgress after each committed batch', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk2' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([
+          sqlite.getMemoryById('mem-a')!,
+          sqlite.getMemoryById('mem-b')!,
+        ])
+        .mockReturnValueOnce([]);
+
+      const reports: number[] = [];
+      const result = await storage.reconcileVectorsFromSqlite({
+        batchSize: 2,
+        onProgress: (completed) => reports.push(completed),
+      });
+
+      expect(result.reconciled).toBe(2);
+      expect(reports).toEqual([2]);
+    });
+  });
+
+  describe('vector sync flag verification (BIG-929)', () => {
+    it('flips stale flags for confirmed vectors without embedding or upserting', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!, sqlite.getMemoryById('mem-b')!])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 2, failed: 0, remaining: 0, boundReached: false });
+      // Verification never pays for an embedding or overwrites a valid vector.
+      expect(embedding.embedBatch).not.toHaveBeenCalled();
+      expect(embedding.embed).not.toHaveBeenCalled();
+      expect(qdrant.upsert).not.toHaveBeenCalled();
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(true);
+      // ...but it does bring the point's metadata payload up to date before
+      // flipping the flag: a metadata-only update that failed its payload
+      // refresh flags the row unsynced without clearing payload_synced, so
+      // the payload can lag even though the vector itself is confirmed.
+      expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
+      expect(qdrant.updatePayloads).toHaveBeenCalledWith('global', 'general', [
+        expect.objectContaining({ id: 'mem-a' }),
+        expect.objectContaining({ id: 'mem-b' }),
+      ]);
+      const writtenPayloads = qdrant.updatePayloads.mock.calls[0]![2] as Array<{ id: string; payload: Record<string, unknown> }>;
+      for (const { payload } of writtenPayloads) {
+        expect(payload).toMatchObject({ tags: ['a'], importance: 0.5 });
+        // The payload refresh must never touch the fields that describe what
+        // the vector was made from (mirrors refreshStalePayloads).
+        expect(payload).not.toHaveProperty('content');
+        expect(payload).not.toHaveProperty('checksum');
+        expect(payload).not.toHaveProperty('embedding_model');
+      }
+      // The payload refresh lands before the flag flip: a failure between
+      // them must not leave a flipped flag over a stale payload.
+      expect(qdrant.updatePayloads.mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(sqlite.markVectorSync).mock.invocationCallOrder[0]!);
+    });
+
+    it('re-reads the row after the stamp read and leaves rows changed during the await unsynced', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // The pass works from page snapshots (copies), not live row references.
+      const snapshotA = { ...sqlite.getMemoryById('mem-a')! };
+      const snapshotB = { ...sqlite.getMemoryById('mem-b')! };
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([snapshotA, snapshotB])
+        .mockReturnValueOnce([]);
+      // Concurrent writes land while the stamp read is in flight: mem-a's
+      // content changed (new checksum), mem-b's metadata changed only. The
+      // stamps confirm the old snapshots, but neither row may be flipped.
+      qdrant.getVectorStamps = vi.fn(async (_namespace: string, _collection: string, _ids: string[]) => {
+        sqlite.updateMemory('mem-a', { checksum: 'chk-NEW' });
+        sqlite.updateMemory('mem-b', { tags: ['changed'] });
+        return new Map([
+          ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+          ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+        ]);
+      });
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 0, failed: 0, remaining: 2, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(false);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(qdrant.updatePayloads).not.toHaveBeenCalled();
+    });
+
+    it('re-reads each row after the payload write and leaves rows re-marked unsynced during that await unflipped', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // The pass works from page snapshots (copies), not live row references.
+      // `getMemoryById` must also hand out copies — the real SqliteStore maps
+      // a fresh row object per call (`rowToMemory`), while the default mock
+      // returns the live store entry, which would let the in-flight mutation
+      // below rewrite the snapshot the flip guard compares against.
+      const realGet = vi.mocked(sqlite.getMemoryById).getMockImplementation()!;
+      vi.mocked(sqlite.getMemoryById).mockImplementation((id: string) => {
+        const mem = realGet(id);
+        return mem ? { ...mem } : null;
+      });
+      const snapshotA = { ...sqlite.getMemoryById('mem-a')! };
+      const snapshotB = { ...sqlite.getMemoryById('mem-b')! };
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([snapshotA, snapshotB])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+      // Both snapshots confirm, but while the payload write is in flight a
+      // concurrent metadata-only update commits in SQLite and fails its own
+      // Qdrant refresh — that failure path re-marks the row unsynced without
+      // changing the checksum. The flag flip must not overwrite it.
+      qdrant.updatePayloads = vi.fn(async (_namespace: string, _collection: string, _updates: Array<{ id: string; payload: Record<string, unknown> }>) => {
+        sqlite.updateMemory('mem-b', { tags: ['changed'] });
+        sqlite.markVectorSync('mem-b', false);
+      });
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 0, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
+    });
+
+    it('restores the unsynced marker when a concurrent vector write marks a changed row synced during the payload write', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // Copies from `getMemoryById`, as above — the pass works from snapshots.
+      const realGet = vi.mocked(sqlite.getMemoryById).getMockImplementation()!;
+      vi.mocked(sqlite.getMemoryById).mockImplementation((id: string) => {
+        const mem = realGet(id);
+        return mem ? { ...mem } : null;
+      });
+      const snapshotA = { ...sqlite.getMemoryById('mem-a')! };
+      const snapshotB = { ...sqlite.getMemoryById('mem-b')! };
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([snapshotA, snapshotB])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+      // While this pass's payload write (built from the old snapshot) is in
+      // flight, a concurrent updateMemory(..., vector) succeeds: it upserts
+      // the new content and metadata and marks the row synced. When the older
+      // payload request applies afterward it overwrites the new Qdrant
+      // metadata; if the pass merely skipped the changed row, the synced flag
+      // would hide the stale payload from every later pass. The marker must
+      // be re-established so a subsequent pass re-verifies and heals it.
+      qdrant.updatePayloads = vi.fn(async (_namespace: string, _collection: string, _updates: Array<{ id: string; payload: Record<string, unknown> }>) => {
+        sqlite.updateMemory('mem-b', { tags: ['changed'] });
+        sqlite.markVectorSync('mem-b', true);
+      });
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 0, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a confirmed group unsynced when its payload refresh fails, and still confirms other groups', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const metrics = { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector;
+      const storage = new StorageManager(sqlite, qdrant, embedding, metrics);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-c', vector_synced: false, collection: 'other', checksum: 'chk-c', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!, sqlite.getMemoryById('mem-c')!])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps
+        .mockResolvedValueOnce(new Map([['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }]]))
+        .mockResolvedValueOnce(new Map([['mem-c', { checksum: 'chk-c', embeddingModel: 'openai/test@3' }]]));
+      qdrant.updatePayloads
+        .mockRejectedValueOnce(new Error('Qdrant unavailable'))
+        .mockResolvedValueOnce(undefined);
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      // The failed group's rows stay unsynced (retryable — the rebuild
+      // pass's full upsert carries the fresh payload); the other group still
+      // confirms, with the same per-group isolation as a stamp-read failure.
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 1, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(false);
+      expect(sqlite.getMemoryById('mem-c')?.vector_synced).toBe(true);
+      expect(metrics.incCounter).toHaveBeenCalledWith('bhgbrain_vector_flag_check_failed_total', 1);
+    });
+
+    it('flips the flag without a payload write when the Qdrant double lacks the batch payload API', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      delete (qdrant as Partial<MockQdrantStore>).updatePayloads;
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+      ]));
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 1 });
+
+      expect(result).toEqual({ checked: 1, confirmed: 1, failed: 0, remaining: 0, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+    });
+
+    it('leaves rows with missing or drifted vectors unsynced for the rebuild pass', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      // Checksum drifted since the vector was written.
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // No point at all.
+      sqlite.insertMemory({ ...baseMem, id: 'mem-c', vector_synced: false, content: 'content-c', checksum: 'chk-c', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([
+          sqlite.getMemoryById('mem-a')!,
+          sqlite.getMemoryById('mem-b')!,
+          sqlite.getMemoryById('mem-c')!,
+        ])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-OTHER', embeddingModel: 'openai/test@3' }],
+      ]));
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 3 });
+
+      expect(result).toEqual({ checked: 3, confirmed: 1, failed: 0, remaining: 2, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(sqlite.getMemoryById('mem-c')?.vector_synced).toBe(false);
+      expect(embedding.embedBatch).not.toHaveBeenCalled();
+    });
+
+    it('isolates a stamp-read failure to its collection group and keeps verifying the rest', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const metrics = { incCounter: vi.fn(), recordHistogram: vi.fn(), setGauge: vi.fn() } as unknown as MetricsCollector;
+      const storage = new StorageManager(sqlite, qdrant, embedding, metrics);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-c', vector_synced: false, collection: 'other', checksum: 'chk-c', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!, sqlite.getMemoryById('mem-c')!])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps
+        // Group iteration order follows first appearance: 'general' (mem-a)
+        // is checked first and confirms, 'other' (mem-c) fails to read.
+        .mockResolvedValueOnce(new Map([['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }]]))
+        .mockRejectedValueOnce(new Error('Qdrant unavailable'));
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 1, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-c')?.vector_synced).toBe(false);
+      expect(metrics.incCounter).toHaveBeenCalledWith('bhgbrain_vector_flag_check_failed_total', 1);
+    });
+
+    it('stops at the batch cap and reports boundReached so a caller can resume later', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!])
+        .mockReturnValue([sqlite.getMemoryById('mem-b')!]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 1, maxBatches: 1 });
+
+      expect(result.confirmed).toBe(1);
+      expect(result.boundReached).toBe(true);
+      expect(result.remaining).toBe(1);
+      expect(qdrant.getVectorStamps).toHaveBeenCalledTimes(1);
+    });
+
+    it('confirms nothing when the Qdrant double lacks the stamp API, leaving flags for the rebuild pass', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      delete (qdrant as Partial<MockQdrantStore>).getVectorStamps;
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a' });
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([sqlite.getMemoryById('mem-a')!])
+        .mockReturnValueOnce([]);
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 1 });
+
+      expect(result).toEqual({ checked: 1, confirmed: 0, failed: 1, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(false);
     });
   });
 
@@ -1294,6 +1671,54 @@ describe('StorageManager cross-store consistency', () => {
       const result = await storage.deleteCollectionData('global', 'general');
 
       expect(result).toEqual({ deleted: 1, ids: ['mem-1'] });
+      expect(sqlite.markVectorsSyncBatch).not.toHaveBeenCalled();
+    });
+
+    it('refuses when rows appear during the awaited Qdrant delete on an unforced-style delete', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-new', vector_synced: true });
+      // Guard listing: the collection is empty. The second listing — after
+      // the awaited Qdrant delete — sees the row a racing `remember` landed.
+      let listing = 0;
+      sqlite.listMemoryIdsInCollection = vi.fn(() => (listing++ === 0 ? [] : ['mem-new']));
+      sqlite.deleteMemoriesInCollection = vi.fn(() => ({ deleted: 0, ids: [] }));
+      const logger = { warn: vi.fn() };
+
+      await expect(
+        storage.deleteCollectionData('global', 'general', { logger, refuseIfRowsAppeared: true }),
+      ).rejects.toThrow(/gained 1 memory while it was being deleted/);
+
+      // The racing row survives and the SQLite row delete never runs; the
+      // row is marked unsynced because its vector went away with the Qdrant
+      // collection, keeping the residual cleanup visible to repair/health.
+      expect(sqlite.deleteMemoriesInCollection).not.toHaveBeenCalled();
+      expect(sqlite.getMemoryById('mem-new')).not.toBeNull();
+      expect(sqlite.getMemoryById('mem-new')?.vector_synced).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(expect.objectContaining({
+        event: 'collection_delete_rows_appeared',
+        namespace: 'global',
+        collection: 'general',
+        memory_ids: ['mem-new'],
+      }));
+    });
+
+    it('deletes normally on an unforced-style delete when the post-await recheck finds no new rows', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.listMemoryIdsInCollection = vi.fn(() => []);
+      sqlite.deleteMemoriesInCollection = vi.fn(() => ({ deleted: 0, ids: [] }));
+
+      const result = await storage.deleteCollectionData('global', 'general', { refuseIfRowsAppeared: true });
+
+      expect(result).toEqual({ deleted: 0, ids: [] });
+      expect(sqlite.deleteMemoriesInCollection).toHaveBeenCalledWith('global', 'general');
       expect(sqlite.markVectorsSyncBatch).not.toHaveBeenCalled();
     });
   });

@@ -43,6 +43,24 @@ import { ZodError } from 'zod';
 // registry is bounded this way.
 const UNKNOWN_TOOL_METRIC_LABEL = 'invalid_tool';
 
+// fix-vector-sync-flag-and-collection-cleanup (BIG-929) design decision 3:
+// the `repair --reconcile` passes run bounded exactly like restore's
+// background reconciliation (BackupService.BACKGROUND_RECONCILE_*), so an
+// MCP/REST call cannot run without a limit while a large missing set or a
+// slow embedding provider is processed. The verification pass shares this
+// single budget with the rebuild pass (BIG-1543): it only reads stamps, but
+// against a slow-yet-responsive Qdrant it could otherwise scan an unbounded
+// backlog before the rebuild's limits ever applied. It may use at most half
+// of it (BIG-1544): without that reserve, verification could consume the
+// whole budget and hand the rebuild pass `timeoutMs: 0`, which rebuilds
+// nothing — genuinely missing vectors would keep their unsynced flag, and
+// every `repair --reconcile` call would repeat the same verification work
+// indefinitely instead of ever rebuilding.
+const RECONCILE_REBUILD_TIMEOUT_MS = 60_000;
+const RECONCILE_REBUILD_MAX_BATCHES = 500;
+const RECONCILE_VERIFY_TIMEOUT_MS = RECONCILE_REBUILD_TIMEOUT_MS / 2;
+const RECONCILE_VERIFY_MAX_BATCHES = RECONCILE_REBUILD_MAX_BATCHES / 2;
+
 // Fixed slack reserved out of `defaults.max_response_chars` for a result
 // object's own envelope — the `results`/`truncated`/`degraded` keys, array
 // brackets, and surrounding braces — so the *whole* returned object stays
@@ -1226,21 +1244,37 @@ async function handleCollections(
       const exists = ctx.storage.sqlite.getCollection(namespace, input.name);
       if (!exists) throw notFound(`Collection "${input.name}" not found`);
 
-      const memoryCount = ctx.storage.countMemoriesInCollection(namespace, input.name);
-      if (memoryCount > 0 && !input.force) {
+      // The guard must use the same row set `deleteCollectionData` removes:
+      // `listMemoryIdsInCollection` covers every non-archived row (including
+      // expired and deletion_pending ones), while a live count excludes them
+      // — a collection holding only not-yet-cleaned expired memories is not
+      // empty for deletion purposes and must not be hard-deleted without
+      // `force`.
+      const memoryIds = ctx.storage.sqlite.listMemoryIdsInCollection(namespace, input.name);
+      if (memoryIds.length > 0 && !input.force) {
         throw conflict(
-          `Collection "${input.name}" is not empty (${memoryCount} memories). ` +
+          `Collection "${input.name}" is not empty (${memoryIds.length} memories). ` +
           `Retry with force=true to delete all collection data.`,
         );
       }
 
-      let deletedMemoryCount = 0;
-      if (input.force) {
-        const removed = await ctx.storage.deleteCollectionData(namespace, input.name, { logger: ctx.logger });
-        deletedMemoryCount = removed.deleted;
-        for (const memoryId of removed.ids) {
-          ctx.storage.logAudit('FORGET', memoryId, namespace);
-        }
+      // Always drop the vector-side collection too (BIG-929): previously an
+      // empty collection deleted without `force` lost its SQLite row while
+      // its (empty) Qdrant collection survived, and namespace-wide search
+      // kept fanning out to it. `deleteCollectionData` tolerates a missing
+      // Qdrant collection, and a non-not-found Qdrant failure still throws
+      // before the SQLite row is removed, so the collection row is
+      // preserved for a retry exactly as on the forced path. An unforced
+      // delete also rechecks inside `deleteCollectionData` after the awaited
+      // Qdrant delete: rows a racing `remember` inserted meanwhile keep
+      // their SQLite rows (marked unsynced) and the delete is refused.
+      const removed = await ctx.storage.deleteCollectionData(namespace, input.name, {
+        logger: ctx.logger,
+        refuseIfRowsAppeared: !input.force,
+      });
+      const deletedMemoryCount = removed.deleted;
+      for (const memoryId of removed.ids) {
+        ctx.storage.logAudit('FORGET', memoryId, namespace);
       }
 
       const deleted = ctx.storage.sqlite.deleteCollection(namespace, input.name);
@@ -1347,6 +1381,9 @@ async function handleRepair(ctx: ToolContext, args: unknown, logCtx: ToolLogCont
   const input = parseInput(RepairInputSchema, args);
   if (input.mode === 're-embed') {
     return handleReembed(ctx, input, logCtx, options);
+  }
+  if (input.mode === 'reconcile') {
+    return handleRepairReconcile(ctx, input, logCtx, options);
   }
   return handleRepairFromQdrant(ctx, input, logCtx, options);
 }
@@ -1508,5 +1545,67 @@ async function handleReembed(ctx: ToolContext, input: RepairInput, logCtx: ToolL
     remaining: result.remaining,
     bound_reached: result.boundReached,
     converged: result.converged,
+  };
+}
+
+async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCtx: ToolLogContext, options?: ToolCallOptions): Promise<unknown> {
+  const unsyncedCount = ctx.storage.sqlite.countUnsyncedVectors();
+
+  if (input.dry_run) {
+    return {
+      mode: 'reconcile',
+      dry_run: true,
+      unsynced_vectors: unsyncedCount,
+    };
+  }
+
+  // Verify-and-flip first (fix-vector-sync-flag-and-collection-cleanup,
+  // BIG-929): rows whose vector already exists in Qdrant with a matching
+  // checksum/stamp only need their stale `vector_synced` flag flipped — no
+  // embedding provider call. Rows still unsynced afterwards genuinely lack
+  // a vector and go through the bounded rebuild pass. Both passes share one
+  // budget (BIG-1543), and verification is capped at half of it (BIG-1544)
+  // so the rebuild pass always receives a slice: rows the verification pass
+  // could not confirm get rebuilt in the same run instead of leaving the
+  // whole budget to stamp reads that will re-run identically on the next
+  // call.
+  const reconcileStartedAt = Date.now();
+  const flags = await ctx.storage.reconcileVectorSyncFlags({
+    batchSize: input.batch_size,
+    timeoutMs: RECONCILE_VERIFY_TIMEOUT_MS,
+    maxBatches: RECONCILE_VERIFY_MAX_BATCHES,
+    signal: options?.signal,
+    onProgress: (completed) => {
+      logCtx.completedUnits = completed;
+      options?.onProgress?.({ completed, total: unsyncedCount });
+    },
+  });
+  const rebuildTimeoutMs = Math.max(
+    0,
+    RECONCILE_REBUILD_TIMEOUT_MS - (Date.now() - reconcileStartedAt),
+  );
+  const result = await ctx.storage.reconcileVectorsFromSqlite({
+    batchSize: input.batch_size,
+    timeoutMs: rebuildTimeoutMs,
+    maxBatches: RECONCILE_REBUILD_MAX_BATCHES,
+    signal: options?.signal,
+    onProgress: (completed) => {
+      logCtx.completedUnits = flags.checked + completed;
+      options?.onProgress?.({ completed: flags.checked + completed, total: unsyncedCount });
+    },
+  });
+
+  return {
+    mode: 'reconcile',
+    dry_run: false,
+    verified: flags.confirmed,
+    re_embedded: result.reconciled,
+    // Rows whose stamp read failed stay unsynced and are retried by the
+    // rebuild pass above, so its `failed` already covers them — adding
+    // `flags.failed` here would report a rebuilt row as failed (or count a
+    // row that failed both passes twice).
+    failed: result.failed,
+    remaining: result.remaining,
+    bound_reached: flags.boundReached || result.boundReached,
   };
 }
