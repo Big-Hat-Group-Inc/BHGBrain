@@ -857,6 +857,49 @@ describe('StorageManager cross-store consistency', () => {
       expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
     });
 
+    it('restores the unsynced marker when a concurrent vector write marks a changed row synced during the payload write', async () => {
+      const sqlite = createMockSqlite();
+      const qdrant = createMockQdrant(false);
+      const embedding = createMockEmbedding();
+      const storage = new StorageManager(sqlite, qdrant, embedding);
+
+      sqlite.insertMemory({ ...baseMem, id: 'mem-a', vector_synced: false, checksum: 'chk-a', embedding_model: 'openai/test@3' });
+      sqlite.insertMemory({ ...baseMem, id: 'mem-b', vector_synced: false, content: 'content-b', checksum: 'chk-b', embedding_model: 'openai/test@3' });
+      // Copies from `getMemoryById`, as above — the pass works from snapshots.
+      const realGet = vi.mocked(sqlite.getMemoryById).getMockImplementation()!;
+      vi.mocked(sqlite.getMemoryById).mockImplementation((id: string) => {
+        const mem = realGet(id);
+        return mem ? { ...mem } : null;
+      });
+      const snapshotA = { ...sqlite.getMemoryById('mem-a')! };
+      const snapshotB = { ...sqlite.getMemoryById('mem-b')! };
+      sqlite.listMemoriesNeedingVectorSync
+        .mockReturnValueOnce([snapshotA, snapshotB])
+        .mockReturnValueOnce([]);
+      qdrant.getVectorStamps.mockResolvedValue(new Map([
+        ['mem-a', { checksum: 'chk-a', embeddingModel: 'openai/test@3' }],
+        ['mem-b', { checksum: 'chk-b', embeddingModel: 'openai/test@3' }],
+      ]));
+      // While this pass's payload write (built from the old snapshot) is in
+      // flight, a concurrent updateMemory(..., vector) succeeds: it upserts
+      // the new content and metadata and marks the row synced. When the older
+      // payload request applies afterward it overwrites the new Qdrant
+      // metadata; if the pass merely skipped the changed row, the synced flag
+      // would hide the stale payload from every later pass. The marker must
+      // be re-established so a subsequent pass re-verifies and heals it.
+      qdrant.updatePayloads = vi.fn(async (_namespace: string, _collection: string, _updates: Array<{ id: string; payload: Record<string, unknown> }>) => {
+        sqlite.updateMemory('mem-b', { tags: ['changed'] });
+        sqlite.markVectorSync('mem-b', true);
+      });
+
+      const result = await storage.reconcileVectorSyncFlags({ batchSize: 2 });
+
+      expect(result).toEqual({ checked: 2, confirmed: 1, failed: 0, remaining: 1, boundReached: false });
+      expect(sqlite.getMemoryById('mem-a')?.vector_synced).toBe(true);
+      expect(sqlite.getMemoryById('mem-b')?.vector_synced).toBe(false);
+      expect(qdrant.updatePayloads).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps a confirmed group unsynced when its payload refresh fails, and still confirms other groups', async () => {
       const sqlite = createMockSqlite();
       const qdrant = createMockQdrant(false);

@@ -104,7 +104,12 @@ a non-404 Qdrant failure still throws before the SQLite row is removed, preservi
    clearing `payload_synced`, so checksum/stamp can match while the Qdrant payload
    is stale. Confirmed rows now get `updatePayloads` with the current metadata
    payload (feature-detected, per-group failure isolation) before the flag flips;
-   a refresh failure leaves the group unsynced for the rebuild pass.
+   a refresh failure leaves the group unsynced for the rebuild pass. The
+   post-write re-read then restores the unsynced marker for surviving rows that
+   changed during that await: a concurrent successful vector write can mark the
+   row synced while this pass's older payload overwrites newer Qdrant metadata,
+   and merely skipping it left `vector_synced = 1` with a stale payload no later
+   pass would repair (Codex P2 review, BIG-1545).
 5. **Restore runs the stale-flag check whenever `driftedCount === 0`.** The
    `surplusRemaining === 0` gate was dropped: a failed orphan prune no longer
    skips flag verification or leaves `reconciling` with nothing working the

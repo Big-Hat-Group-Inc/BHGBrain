@@ -1335,6 +1335,15 @@ export class StorageManager {
           // stale snapshot would overwrite that and hide the drift (the same
           // reason the stamp-read re-check above exists and
           // refreshStalePayloads re-reads after its awaited payload write).
+          // A concurrent *successful* `updateMemory(..., vector)` is worse:
+          // it upserts the new content and marks the row synced, but this
+          // pass's older payload can apply after that upsert and overwrite
+          // the new tags/expiry in Qdrant. Merely skipping the changed row
+          // then leaves `vector_synced = true` with a stale payload, so
+          // neither this pass nor the rebuild pass ever revisits it. Restore
+          // the repair marker for surviving changed rows (deleted rows need
+          // nothing; archived rows are handled by the archive path) so a
+          // later pass re-verifies the stamp and rewrites the payload.
           for (const row of confirmedRows) {
             const current = this.sqlite.getMemoryById(row.id);
             if (!current
@@ -1342,6 +1351,11 @@ export class StorageManager {
               || current.checksum !== row.checksum
               || (current.embedding_model ?? null) !== (row.embedding_model ?? null)
               || JSON.stringify(toMetadataPayload(current)) !== JSON.stringify(toMetadataPayload(row))) {
+              if (current && !current.archived) {
+                this.sqlite.markVectorSync(current.id, false, {
+                  lifecycleToken: options?.lifecycleToken,
+                });
+              }
               continue;
             }
             this.sqlite.markVectorSync(current.id, true, {

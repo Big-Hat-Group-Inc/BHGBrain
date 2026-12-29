@@ -33,7 +33,7 @@ Deleting a collection SHALL drop its Qdrant collection whether or not the collec
 - **AND** the SQLite collection row is preserved so the cleanup can be retried
 
 ### Requirement: Stale vector sync flags SHALL have an operator verification path
-A product path SHALL re-check memories flagged `vector_synced = 0` against Qdrant and flip the flag — without re-embedding — for rows whose vector exists and matches the SQLite row's checksum and embedding stamp; rows without a confirming vector SHALL remain unsynced for a rebuild pass. The pass SHALL re-read each row after the Qdrant stamp read and confirm only rows whose checksum, embedding stamp and metadata are unchanged (a concurrent write keeps its own marker), and SHALL write the row's current metadata payload before flipping the flag so a payload that drifted without a marker is refreshed rather than hidden.
+A product path SHALL re-check memories flagged `vector_synced = 0` against Qdrant and flip the flag — without re-embedding — for rows whose vector exists and matches the SQLite row's checksum and embedding stamp; rows without a confirming vector SHALL remain unsynced for a rebuild pass. The pass SHALL re-read each row after the Qdrant stamp read and confirm only rows whose checksum, embedding stamp and metadata are unchanged (a concurrent write keeps its own marker), and SHALL write the row's current metadata payload before flipping the flag so a payload that drifted without a marker is refreshed rather than hidden. The pass SHALL re-read each row again after the awaited payload write, and any surviving row that changed during that await SHALL have its unsynced marker restored: a concurrent successful vector write can mark the row synced while this pass's older payload overwrites newer Qdrant metadata, and without the restored marker no later pass would repair the stale payload.
 
 #### Scenario: Repair reconcile clears stale flags on a live database
 - **WHEN** a live database has memories flagged `vector_synced = 0` whose vectors exist in Qdrant with matching checksum and embedding stamp
@@ -46,3 +46,8 @@ A product path SHALL re-check memories flagged `vector_synced = 0` against Qdran
 - **WHEN** a row's checksum, embedding stamp, or metadata changes between the pass's snapshot and its post-read re-read
 - **THEN** the flag is not flipped for that row
 - **AND** the row keeps its unsynced marker for a later pass or the rebuild pass
+
+#### Scenario: A concurrent vector write marks a changed row synced during the payload write
+- **WHEN** a concurrent successful vector write commits during the awaited metadata-payload write and marks the row `vector_synced = 1`, so the pass's older payload can overwrite newer Qdrant metadata
+- **THEN** the pass does not flip the flag from its stale snapshot
+- **AND** the row's unsynced marker is restored so a later pass re-verifies the stamp and repairs the stale payload
