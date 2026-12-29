@@ -80,3 +80,43 @@ after the non-empty-without-force conflict check, `deleteCollectionData` runs fo
 delete. It already tolerates a missing Qdrant collection (`isNotFoundError` → no-op), and
 a non-404 Qdrant failure still throws before the SQLite row is removed, preserving the
 "fail into a detectable state" property for both empty and forced deletes.
+
+## Review adjustments (second-pass review, pre-merge)
+
+1. **The non-empty guard uses the row set the delete removes.** The guard switched
+   from `countMemoriesInCollection` (live rows only — excludes expired and
+   `deletion_pending`) to `listMemoryIdsInCollection(...).length` (every
+   `archived = 0` row, the exact set `deleteMemoriesInCollection` removes), so a
+   collection holding only not-yet-cleaned expired/pending memories is refused
+   without `force` instead of hard-deleting rows retention would have archived.
+2. **Unforced deletes recheck after the awaited Qdrant delete.** The emptiness
+   check and the row delete are separated by that await; `deleteCollectionData`
+   gained `refuseIfRowsAppeared`, which re-lists the collection after the await
+   and, when rows appeared, keeps them and the collection row, marks the new rows
+   unsynced (their vectors went away with the Qdrant collection), and refuses with
+   CONFLICT. Forced deletes keep wiping the live set without a recheck.
+3. **Confirmed flags flip only after a post-await re-read.** `reconcileVectorSyncFlags`
+   re-reads each confirming row after `getVectorStamps` (mirroring
+   `refreshStalePayloads`) and flips only rows whose checksum, embedding stamp and
+   metadata are unchanged — a concurrent write keeps its own marker.
+4. **Confirmation writes the current metadata payload first.** A metadata-only
+   `updateMemory` whose payload refresh failed marks the row unsynced without
+   clearing `payload_synced`, so checksum/stamp can match while the Qdrant payload
+   is stale. Confirmed rows now get `updatePayloads` with the current metadata
+   payload (feature-detected, per-group failure isolation) before the flag flips;
+   a refresh failure leaves the group unsynced for the rebuild pass.
+5. **Restore runs the stale-flag check whenever `driftedCount === 0`.** The
+   `surplusRemaining === 0` gate was dropped: a failed orphan prune no longer
+   skips flag verification or leaves `reconciling` with nothing working the
+   unsynced set; the remainder message names both work streams. The inline
+   verification is also wrapped like drift detection — a failure (e.g. a second
+   restore starting during the await) returns `toPendingVectorReconciliation`
+   instead of failing the already-activated restore.
+6. **`repair --reconcile` rebuild pass is actually bounded.** The handler passes
+   the design's 60 s / 500-batch bounds to `reconcileVectorsFromSqlite` (which
+   gained `onProgress`), so MCP/REST calls cannot run unbounded and report
+   progress across both passes.
+7. **`failed` reports rebuild-pass failures only.** Verification read failures
+   stay unsynced and are retried by the rebuild pass in the same call, so adding
+   `flags.failed` double-counted rows that failed both passes and reported
+   rebuilt rows as failures.

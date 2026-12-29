@@ -4591,9 +4591,10 @@ Lorsque `device_id` est fourni, `device_id_filter` contient cet ID et `all_devic
 ```
 
 **Notes :**
-- `verified` compte les lignes dont le vecteur existant dans Qdrant a été confirmé (somme de contrôle et estampille d'embedding correspondantes) et dont le marqueur `vector_synced` a été activé — sans aucun appel au fournisseur d'embedding pour elles.
+- `verified` compte les lignes dont le vecteur existant dans Qdrant a été confirmé (somme de contrôle et estampille d'embedding correspondantes) et dont le marqueur `vector_synced` a été activé — sans aucun appel au fournisseur d'embedding pour elles (avant l'activation du marqueur, la charge utile de métadonnées actuelle du point est également écrite, de sorte qu'une charge utile devenue obsolète après une mise à jour de métadonnées échouée est rafraîchie plutôt que masquée derrière le marqueur).
 - `re_embedded` compte les lignes dont le vecteur manquait réellement ou avait dérivé, et qui ont été reconstruites depuis le contenu SQLite au cours de la même exécution.
-- La passe de vérification est bornée (taille de lot, durée et plafond de lots) et reprenable : une exécution interrompue reprend simplement les lignes non synchronisées restantes lors de l'invocation suivante.
+- `failed` ne compte que les lignes que la passe de reconstruction n'a pas pu ré-integrer : les lignes dont la lecture des estampilles a échoué lors de la vérification restent non synchronisées et sont réessayées par la passe de reconstruction dans la même exécution — elles ne sont donc jamais comptées deux fois.
+- La passe de vérification est bornée (taille de lot, durée et plafond de lots) et reprenable : une exécution interrompue reprend simplement les lignes non synchronisées restantes lors de l'invocation suivante. La passe de reconstruction qui suit s'exécute avec les mêmes bornes (60 s / 500 lots) et fait état de la progression sur les deux passes.
 - Disponible depuis la CLI quelle que soit la valeur de `security.expose_admin_tools` : `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
@@ -4986,7 +4987,7 @@ La sauvegarde est stockée dans le répertoire de données (`%LOCALAPPDATA%\BHGB
 
 ### Sémantique de suppression des collections
 
-`collections.delete` rejette par défaut les collections non vides. Utilisez `force: true` pour passer outre :
+`collections.delete` rejette par défaut les collections non vides — et « non vide » compte ici chaque ligne non archivée, y compris les lignes expirées ou `deletion_pending` en attente de nettoyage par la rétention, qu'une suppression sans `force` supprimerait définitivement avant que la rétention puisse les archiver. Utilisez `force: true` pour passer outre. Une suppression sans `force` revérifie également après avoir supprimé la collection Qdrant : les lignes arrivées pendant cette étape sont conservées (marquées non synchronisées) et la suppression est refusée, exactement comme pour une collection non vide :
 
 ```json
 {

@@ -43,6 +43,14 @@ import { ZodError } from 'zod';
 // registry is bounded this way.
 const UNKNOWN_TOOL_METRIC_LABEL = 'invalid_tool';
 
+// fix-vector-sync-flag-and-collection-cleanup (BIG-929) design decision 3:
+// the `repair --reconcile` rebuild pass runs bounded exactly like restore's
+// background reconciliation (BackupService.BACKGROUND_RECONCILE_*), so an
+// MCP/REST call cannot run without a limit while a large missing set or a
+// slow embedding provider is processed.
+const RECONCILE_REBUILD_TIMEOUT_MS = 60_000;
+const RECONCILE_REBUILD_MAX_BATCHES = 500;
+
 // Fixed slack reserved out of `defaults.max_response_chars` for a result
 // object's own envelope — the `results`/`truncated`/`degraded` keys, array
 // brackets, and surrounding braces — so the *whole* returned object stays
@@ -1226,10 +1234,16 @@ async function handleCollections(
       const exists = ctx.storage.sqlite.getCollection(namespace, input.name);
       if (!exists) throw notFound(`Collection "${input.name}" not found`);
 
-      const memoryCount = ctx.storage.countMemoriesInCollection(namespace, input.name);
-      if (memoryCount > 0 && !input.force) {
+      // The guard must use the same row set `deleteCollectionData` removes:
+      // `listMemoryIdsInCollection` covers every non-archived row (including
+      // expired and deletion_pending ones), while a live count excludes them
+      // — a collection holding only not-yet-cleaned expired memories is not
+      // empty for deletion purposes and must not be hard-deleted without
+      // `force`.
+      const memoryIds = ctx.storage.sqlite.listMemoryIdsInCollection(namespace, input.name);
+      if (memoryIds.length > 0 && !input.force) {
         throw conflict(
-          `Collection "${input.name}" is not empty (${memoryCount} memories). ` +
+          `Collection "${input.name}" is not empty (${memoryIds.length} memories). ` +
           `Retry with force=true to delete all collection data.`,
         );
       }
@@ -1240,8 +1254,14 @@ async function handleCollections(
       // kept fanning out to it. `deleteCollectionData` tolerates a missing
       // Qdrant collection, and a non-not-found Qdrant failure still throws
       // before the SQLite row is removed, so the collection row is
-      // preserved for a retry exactly as on the forced path.
-      const removed = await ctx.storage.deleteCollectionData(namespace, input.name, { logger: ctx.logger });
+      // preserved for a retry exactly as on the forced path. An unforced
+      // delete also rechecks inside `deleteCollectionData` after the awaited
+      // Qdrant delete: rows a racing `remember` inserted meanwhile keep
+      // their SQLite rows (marked unsynced) and the delete is refused.
+      const removed = await ctx.storage.deleteCollectionData(namespace, input.name, {
+        logger: ctx.logger,
+        refuseIfRowsAppeared: !input.force,
+      });
       const deletedMemoryCount = removed.deleted;
       for (const memoryId of removed.ids) {
         ctx.storage.logAudit('FORGET', memoryId, namespace);
@@ -1544,7 +1564,13 @@ async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCt
   });
   const result = await ctx.storage.reconcileVectorsFromSqlite({
     batchSize: input.batch_size,
+    timeoutMs: RECONCILE_REBUILD_TIMEOUT_MS,
+    maxBatches: RECONCILE_REBUILD_MAX_BATCHES,
     signal: options?.signal,
+    onProgress: (completed) => {
+      logCtx.completedUnits = flags.checked + completed;
+      options?.onProgress?.({ completed: flags.checked + completed, total: unsyncedCount });
+    },
   });
 
   return {
@@ -1552,7 +1578,11 @@ async function handleRepairReconcile(ctx: ToolContext, input: RepairInput, logCt
     dry_run: false,
     verified: flags.confirmed,
     re_embedded: result.reconciled,
-    failed: flags.failed + result.failed,
+    // Rows whose stamp read failed stay unsynced and are retried by the
+    // rebuild pass above, so its `failed` already covers them — adding
+    // `flags.failed` here would report a rebuilt row as failed (or count a
+    // row that failed both passes twice).
+    failed: result.failed,
     remaining: result.remaining,
     bound_reached: flags.boundReached || result.boundReached,
   };

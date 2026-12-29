@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { handleTool, type ToolContext } from './index.js';
 import { buildMcpServer } from '../transport/mcp-server.js';
 import type { ResourceHandler } from '../resources/index.js';
-import { embeddingUnavailable, internal } from '../errors/index.js';
+import { embeddingUnavailable, internal, conflict } from '../errors/index.js';
 import type { StorageManager } from '../storage/index.js';
 import type { EmbeddingProvider } from '../embedding/index.js';
 import type { WritePipeline } from '../pipeline/index.js';
@@ -21,7 +21,6 @@ type CollectionDeleteResult = { ok: true; deleted_memory_count: number };
 type ToolResult = CollectionDeleteResult | BrainErrorEnvelope;
 type TestStorage = StorageManager & {
   deleteCollectionData: ReturnType<typeof vi.fn>;
-  countMemoriesInCollection: ReturnType<typeof vi.fn>;
   logAudit: ReturnType<typeof vi.fn>;
 };
 
@@ -39,8 +38,10 @@ describe('collections delete semantics', () => {
         deleteCollection: vi.fn(() => true),
         countMemories: vi.fn(() => 0),
         listCategories: vi.fn(() => []),
+        // Guard set: every non-archived row — the exact set
+        // `deleteCollectionData` removes, expired/deletion_pending included.
+        listMemoryIdsInCollection: vi.fn(() => ['a', 'b', 'c']),
       },
-      countMemoriesInCollection: vi.fn(() => 3),
       deleteCollectionData: vi.fn(async () => ({ deleted: 3, ids: ['a', 'b', 'c'] })),
       logAudit: vi.fn(),
     } as unknown as TestStorage;
@@ -75,7 +76,7 @@ describe('collections delete semantics', () => {
 
     expect(result.ok).toBe(true);
     expect(result.deleted_memory_count).toBe(3);
-    expect(storage.deleteCollectionData).toHaveBeenCalledWith('global', 'general', { logger: ctx.logger });
+    expect(storage.deleteCollectionData).toHaveBeenCalledWith('global', 'general', { logger: ctx.logger, refuseIfRowsAppeared: false });
     expect(storage.sqlite.deleteCollection).toHaveBeenCalledWith('global', 'general');
     expect(storage.logAudit).toHaveBeenCalledTimes(3);
     expect(ctx.metrics.setGauge).toHaveBeenCalled();
@@ -98,7 +99,7 @@ describe('collections delete semantics', () => {
   });
 
   it('deletes empty collection without force and still drops the Qdrant collection', async () => {
-    storage.countMemoriesInCollection = vi.fn(() => 0);
+    (storage.sqlite.listMemoryIdsInCollection as ReturnType<typeof vi.fn>).mockReturnValue([]);
     storage.deleteCollectionData = vi.fn(async () => ({ deleted: 0, ids: [] }));
 
     const result = await handleTool(ctx, 'collections', {
@@ -111,12 +112,48 @@ describe('collections delete semantics', () => {
     expect(result.deleted_memory_count).toBe(0);
     // BIG-929: the vector-side collection goes away with the SQLite row even
     // without force, otherwise namespace-wide search keeps fanning out to it.
-    expect(storage.deleteCollectionData).toHaveBeenCalledWith('global', 'general', { logger: ctx.logger });
+    expect(storage.deleteCollectionData).toHaveBeenCalledWith('global', 'general', { logger: ctx.logger, refuseIfRowsAppeared: true });
     expect(storage.sqlite.deleteCollection).toHaveBeenCalledWith('global', 'general');
   });
 
+  it('treats a collection holding only expired or deletion-pending rows as non-empty without force', async () => {
+    // `countMemoriesInCollection` (a live count) would report 0 here, but the
+    // guard must use the full non-archived row set — the rows an unforced
+    // delete would otherwise hard-delete before retention can archive them.
+    (storage.sqlite.listMemoryIdsInCollection as ReturnType<typeof vi.fn>).mockReturnValue(['expired-1']);
+
+    const result = await handleTool(ctx, 'collections', {
+      action: 'delete',
+      namespace: 'global',
+      name: 'general',
+    }, 'c1') as BrainErrorEnvelope;
+
+    expect(result.error.code).toBe('CONFLICT');
+    expect(result.error.message).toMatch(/not empty \(1 memories\)/);
+    expect(storage.deleteCollectionData).not.toHaveBeenCalled();
+    expect(storage.sqlite.deleteCollection).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unforced delete when rows appear during the awaited Qdrant delete', async () => {
+    (storage.sqlite.listMemoryIdsInCollection as ReturnType<typeof vi.fn>).mockReturnValue([]);
+    storage.deleteCollectionData = vi.fn(async () => {
+      throw conflict('Collection "general" gained 1 memory while it was being deleted. Retry with force=true to delete all collection data.');
+    });
+
+    const result = await handleTool(ctx, 'collections', {
+      action: 'delete',
+      namespace: 'global',
+      name: 'general',
+    }, 'c1') as BrainErrorEnvelope;
+
+    // The caller never passed force: the racing row is kept (the storage
+    // layer marks it unsynced) and the collection row is preserved.
+    expect(result.error.code).toBe('CONFLICT');
+    expect(storage.sqlite.deleteCollection).not.toHaveBeenCalled();
+  });
+
   it('preserves the collection row when vector-side cleanup fails on an empty delete', async () => {
-    storage.countMemoriesInCollection = vi.fn(() => 0);
+    (storage.sqlite.listMemoryIdsInCollection as ReturnType<typeof vi.fn>).mockReturnValue([]);
     storage.deleteCollectionData = vi.fn(async () => {
       throw new Error('qdrant unavailable');
     });
@@ -212,13 +249,25 @@ describe('repair reconcile mode (BIG-929)', () => {
       bound_reached: false,
     });
     expect(storage.reconcileVectorSyncFlags).toHaveBeenCalledWith(expect.objectContaining({ batchSize: 50 }));
-    // The rebuild pass runs after verification, so it only sees the leftovers.
-    expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalledWith(expect.objectContaining({ batchSize: 50 }));
+    // The rebuild pass runs after verification, so it only sees the leftovers
+    // — and it runs bounded (design decision 3: 60 s / 500 batches) with
+    // progress wired like the verify pass.
+    expect(storage.reconcileVectorsFromSqlite).toHaveBeenCalledWith(expect.objectContaining({
+      batchSize: 50,
+      timeoutMs: 60_000,
+      maxBatches: 500,
+      signal: undefined,
+      onProgress: expect.any(Function),
+    }));
     expect(storage.reconcileVectorsFromSqlite.mock.invocationCallOrder[0])
       .toBeGreaterThan(storage.reconcileVectorSyncFlags.mock.invocationCallOrder[0]);
   });
 
-  it('combines failures and bound_reached across both passes', async () => {
+  it('does not double-count verification read failures retried by the rebuild pass', async () => {
+    // One row's stamp read failed (flags.failed: 1); the rebuild pass retried
+    // every leftover and itself failed one row. The verification failure must
+    // not be added on top — it either converged in the rebuild (not failed at
+    // all) or is the very row result.failed already counts.
     storage.reconcileVectorSyncFlags = vi.fn(async () => ({ checked: 4, confirmed: 2, failed: 1, remaining: 2, boundReached: true }));
     storage.reconcileVectorsFromSqlite = vi.fn(async () => ({ reconciled: 1, remaining: 1, failed: 1, permanentFailures: 0, boundReached: false }));
 
@@ -229,10 +278,51 @@ describe('repair reconcile mode (BIG-929)', () => {
       dry_run: false,
       verified: 2,
       re_embedded: 1,
-      failed: 2,
+      failed: 1,
       remaining: 1,
       bound_reached: true,
     });
+  });
+
+  it('reports a converged run without failures when verification read errors are retried successfully', async () => {
+    storage.reconcileVectorSyncFlags = vi.fn(async () => ({ checked: 4, confirmed: 3, failed: 1, remaining: 1, boundReached: false }));
+    storage.reconcileVectorsFromSqlite = vi.fn(async () => ({ reconciled: 1, remaining: 0, failed: 0, permanentFailures: 0, boundReached: false }));
+
+    const result = await handleTool(ctx, 'repair', { mode: 'reconcile' }, 'c1') as ReconcileResult;
+
+    expect(result).toEqual({
+      mode: 'reconcile',
+      dry_run: false,
+      verified: 3,
+      re_embedded: 1,
+      failed: 0,
+      remaining: 0,
+      bound_reached: false,
+    });
+  });
+
+  it('reports rebuild progress cumulatively across both passes', async () => {
+    storage.reconcileVectorSyncFlags = vi.fn(async (opts: { onProgress?: (completed: number) => void }) => {
+      opts.onProgress?.(3);
+      return { checked: 3, confirmed: 3, failed: 0, remaining: 0, boundReached: false };
+    });
+    let rebuildOnProgress: ((completed: number) => void) | undefined;
+    storage.reconcileVectorsFromSqlite = vi.fn(async (opts: { onProgress?: (completed: number) => void }) => {
+      rebuildOnProgress = opts.onProgress;
+      return { reconciled: 0, remaining: 0, failed: 0, permanentFailures: 0, boundReached: false };
+    });
+
+    const progressReports: Array<{ completed: number; total?: number }> = [];
+    await handleTool(ctx, 'repair', { mode: 'reconcile' }, 'c1', undefined, {
+      onProgress: (p) => progressReports.push(p),
+    });
+
+    // The verify pass reported 3 checked; rebuild progress continues from there.
+    rebuildOnProgress?.(2);
+    expect(progressReports).toEqual([
+      { completed: 3, total: 4 },
+      { completed: 5, total: 4 },
+    ]);
   });
 });
 
@@ -2159,8 +2249,8 @@ describe('notifyResourceListChanged hook (complete-mcp-protocol-surface task 5.3
           getCategory: vi.fn(() => ({ name: 'x', slot: 'custom', content: 'c', revision: 1 })),
           setCategory: vi.fn(() => ({ name: 'x', slot: 'custom', revision: 1 })),
           deleteCategory: vi.fn(() => true),
+          listMemoryIdsInCollection: vi.fn(() => []),
         },
-        countMemoriesInCollection: vi.fn(() => 0),
         deleteCollectionData: vi.fn(async () => ({ deleted: 0, ids: [] })),
         logAudit: vi.fn(),
       } as unknown as StorageManager,
@@ -2233,7 +2323,7 @@ describe('notifyResourceListChanged hook (complete-mcp-protocol-surface task 5.3
   it('does not fire when a collections delete fails (non-empty, no force)', async () => {
     const notify = vi.fn();
     const ctx = createCtx(notify);
-    (ctx.storage.countMemoriesInCollection as ReturnType<typeof vi.fn>).mockReturnValue(3);
+    (ctx.storage.sqlite.listMemoryIdsInCollection as ReturnType<typeof vi.fn>).mockReturnValue(['a', 'b', 'c']);
 
     const result = await handleTool(ctx, 'collections', { action: 'delete', namespace: 'global', name: 'general' }, 'c1') as BrainErrorEnvelope;
 

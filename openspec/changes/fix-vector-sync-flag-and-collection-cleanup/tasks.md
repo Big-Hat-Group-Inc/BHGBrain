@@ -27,6 +27,16 @@
 - [x] 5.2 Update `AGENTS.md` where it enumerates repair modes/cancellation behavior. Verify: matches code.
 - [x] 5.3 Run `npm run lint` and `npm test`; commit; bump the patch version from a clean tree with `npm version patch --no-git-tag-version`. Verify: `package.json` and `package-lock.json` agree.
 
-## 6. Manual follow-up after merge (not part of this change)
+## 6. Second-pass review fixes (pre-merge)
 
-- [ ] 6.1 Remove the four leftover empty probe collections from `bhgbrain-vm` (`bhgbrain_global_diagnostic`, `bhgbrain_diagnostic-ns_general`, `bhgbrain_test.xdiagnostic_general`, `bhgbrain_test.xbootstrap-probe_identity`) — descoped per the issue's scope note; requires live VM access. Verify: `listAllCollections` no longer names them.
+- [x] 6.1 Collection-delete guard uses `listMemoryIdsInCollection(...).length` — the full non-archived set the delete removes — so expired/deletion_pending rows make a collection non-empty without `force`. Verify: tools test covers the expired/pending-only refusal.
+- [x] 6.2 `deleteCollectionData` gained `refuseIfRowsAppeared`: after the awaited Qdrant delete, rows that appeared are kept (marked unsynced) and the delete refuses with CONFLICT; wired for unforced deletes only. Verify: storage tests cover both the refusal and the clean recheck.
+- [x] 6.3 `reconcileVectorSyncFlags` re-reads each confirming row after the stamp read and flips only rows whose checksum, embedding stamp and metadata are unchanged. Verify: storage test mutates rows during the await and asserts no flip.
+- [x] 6.4 Confirmed rows get their current metadata payload via feature-detected `updatePayloads` before the flag flips; a refresh failure leaves the group unsynced with per-group isolation. Verify: storage tests cover the write, the failure isolation, and the no-`updatePayloads` fallback.
+- [x] 6.5 Restore runs the stale-flag verification whenever `driftedCount === 0` (no longer gated on `surplusRemaining`), schedules background reconciliation when unsynced rows remain, names both work streams in the message, and degrades to `pending` via `toPendingVectorReconciliation` when the verification itself throws. Verify: backup tests cover orphan+stale-flags combined, orphan-only convergence, and verification failure after activation.
+- [x] 6.6 `handleRepairReconcile` passes the design's 60 s / 500-batch bounds to `reconcileVectorsFromSqlite` and reports progress cumulatively across both passes (`onProgress` added to the storage pass). Verify: tools tests assert the bounds and the cumulative progress reports.
+- [x] 6.7 `failed` in the reconcile result reports rebuild-pass failures only (verification read failures are retried by the rebuild pass, not double-counted). Verify: tools tests cover both the retried-success and failed-both-passes cases.
+
+## 7. Manual follow-up after merge (not part of this change)
+
+- [ ] 7.1 Remove the four leftover empty probe collections from `bhgbrain-vm` (`bhgbrain_global_diagnostic`, `bhgbrain_diagnostic-ns_general`, `bhgbrain_test.xdiagnostic_general`, `bhgbrain_test.xbootstrap-probe_identity`) — descoped per the issue's scope note; requires live VM access. Verify: `listAllCollections` no longer names them.

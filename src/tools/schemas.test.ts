@@ -515,7 +515,7 @@ const TOOL_ACTION_CLASSIFICATION: Record<string, Record<string, ActionClassifica
     },
     'reconcile': {
       class: 'reversible',
-      refs: ['src/tools/index.ts:1521-1559', 'src/storage/index.ts:1172-1272'],
+      refs: ['src/tools/index.ts:1541-1588', 'src/storage/index.ts:1208-1357'],
       reason: 'Flips stale vector_synced flags for vectors already confirmed in Qdrant (no content change) and rebuilds missing vectors from unchanged SQLite content; vectors are a rebuildable projection.',
     },
   },

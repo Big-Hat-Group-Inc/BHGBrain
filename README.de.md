@@ -4589,9 +4589,10 @@ Bei Angabe von `device_id` enthält `device_id_filter` diese ID und `all_devices
 ```
 
 **Hinweise:**
-- `verified` zählt Zeilen, deren bestehender Qdrant-Vektor bestätigt wurde (Prüfsumme und Embedding-Stempel stimmen überein) und deren `vector_synced`-Flag gesetzt wurde — für sie wurde kein Embedding-Provider-Aufruf getätigt.
+- `verified` zählt Zeilen, deren bestehender Qdrant-Vektor bestätigt wurde (Prüfsumme und Embedding-Stempel stimmen überein) und deren `vector_synced`-Flag gesetzt wurde — für sie wurde kein Embedding-Provider-Aufruf getätigt (vor dem Setzen des Flags wird außerdem der aktuelle Metadaten-Payload des Punkts geschrieben, damit ein durch eine fehlgeschlagene Metadaten-Aktualisierung veralteter Payload aktualisiert statt hinter dem gesetzten Flag verborgen wird).
 - `re_embedded` zählt Zeilen, deren Vektor wirklich fehlte oder abweichte und im selben Lauf aus dem SQLite-Inhalt neu aufgebaut wurde.
-- Der Verifizierungsdurchlauf ist begrenzt (Batch-Größe, Zeit und Batch-Obergrenze) und wiederaufnehmbar: Ein unterbrochener Lauf setzt beim nächsten Aufruf einfach die verbleibenden unsynchronisierten Zeilen fort.
+- `failed` zählt nur Zeilen, die die Wiederaufbau-Passage nicht erneut einbetten konnte: Zeilen, deren Stempel-Lesevorgang in der Verifizierung fehlschlug, bleiben unsynchronisiert und werden im selben Lauf von der Wiederaufbau-Passage erneut versucht — sie werden niemals doppelt gezählt.
+- Der Verifizierungsdurchlauf ist begrenzt (Batch-Größe, Zeit und Batch-Obergrenze) und wiederaufnehmbar: Ein unterbrochener Lauf setzt beim nächsten Aufruf einfach die verbleibenden unsynchronisierten Zeilen fort. Die anschließende Wiederaufbau-Passage läuft mit denselben Grenzen (60 s / 500 Batches) und meldet den Fortschritt über beide Passagen hinweg.
 - Unabhängig von `security.expose_admin_tools` über die CLI verfügbar: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
@@ -4981,7 +4982,7 @@ Die Sicherung wird im Datenverzeichnis gespeichert (`%LOCALAPPDATA%\BHGBrain\` u
 
 ### Löschsemantik für Sammlungen
 
-`collections.delete` lehnt nicht leere Sammlungen standardmäßig ab. Verwenden Sie `force: true`, um zu überschreiben:
+`collections.delete` lehnt nicht leere Sammlungen standardmäßig ab — wobei „nicht leer" jede nicht archivierte Zeile mitzählt, einschließlich abgelaufener oder auf Löschung wartender (`deletion_pending`) Zeilen, die ein Löschvorgang ohne `force` sonst vor der Archivierung durch die Retention hart löschen würde. Verwenden Sie `force: true`, um zu überschreiben. Ein Löschvorgang ohne `force` prüft außerdem erneut, nachdem die Qdrant-Sammlung entfernt wurde: Zeilen, die währenddessen hinzukamen, bleiben erhalten (als nicht synchronisiert markiert), und die Löschung wird abgelehnt — genau wie bei einer nicht leeren Sammlung:
 
 ```json
 {

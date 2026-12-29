@@ -4529,9 +4529,10 @@ When `device_id` is passed, `device_id_filter` holds that ID and `all_devices` i
 ```
 
 **Notes:**
-- `verified` counts rows whose existing Qdrant vector was confirmed (checksum and embedding stamp match) and whose `vector_synced` flag was flipped — no embedding provider call was made for them.
+- `verified` counts rows whose existing Qdrant vector was confirmed (checksum and embedding stamp match) and whose `vector_synced` flag was flipped — no embedding provider call was made for them (their current metadata payload is written to the vector point first, so a payload left stale by a failed metadata refresh is refreshed rather than hidden behind the flipped flag).
 - `re_embedded` counts rows whose vector was genuinely missing or drifted and was rebuilt from the SQLite content in the same run.
-- The verification pass is bounded (batch size, time, and batch-count caps) and resumable: an interrupted run simply picks up the remaining unsynced rows on the next invocation.
+- `failed` counts only rows the rebuild pass could not re-embed: rows whose stamp read failed in the verification pass stay unsynced and are retried by the rebuild pass in the same run, so they are never double-counted.
+- The verification pass is bounded (batch size, time, and batch-count caps) and resumable: an interrupted run simply picks up the remaining unsynced rows on the next invocation. The rebuild pass that follows runs under the same bounds (60 s / 500 batches) and reports progress across both passes.
 - Available from the CLI regardless of `security.expose_admin_tools`: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
@@ -4952,7 +4953,7 @@ The backup is stored in the data directory (`%LOCALAPPDATA%\BHGBrain\` on Window
 
 ### Collections Delete Semantics
 
-`collections.delete` rejects non-empty collections by default. Use `force: true` to override:
+`collections.delete` rejects non-empty collections by default — and "non-empty" counts every non-archived row, including expired or `deletion_pending` rows awaiting retention cleanup, which an unforced delete would otherwise hard-delete before retention could archive them. Use `force: true` to override. An unforced delete also re-checks after dropping the Qdrant collection: rows that raced in during that step are kept (marked unsynced) and the delete is refused, exactly as for a non-empty collection:
 
 ```json
 {

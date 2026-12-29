@@ -579,29 +579,36 @@ export class BackupService {
       });
     }
 
-    // Task 3.2: vector-only surplus (points with no row in the restored
-    // SQLite image) must be removed — or explicitly reported as unresolved,
-    // retryable orphan work — before reconciliation is reported healthy.
-    // Otherwise an orphaned point with no expiry can surface forever via
-    // the cross-device Qdrant-payload search fallback even though the
-    // restored source of truth (SQLite) has no record of it.
-    if (outcome.driftedCount === 0 && surplusRemaining === 0) {
-      // BIG-929: "no drift" means every restored row's checksum matched a
-      // Qdrant point — but the restored image can still carry stale
-      // `vector_synced = 0` flags (a backup taken while the flags were
-      // stale). Reporting `reconciled` / `unsynced_vectors: 0` over those
-      // rows contradicts the store's real state (health immediately
-      // re-degrades to "unsynced"), so verify the flags against Qdrant
-      // first: confirmed vectors flip without re-embedding; anything still
-      // unconfirmed is handed to the bounded background reconciliation and
-      // reported with the true count.
+    // BIG-929: "no drift" means every restored row's checksum matched a
+    // Qdrant point — but the restored image can still carry stale
+    // `vector_synced = 0` flags (a backup taken while the flags were
+    // stale). Reporting `reconciled` / `unsynced_vectors: 0` over those
+    // rows contradicts the store's real state (health immediately
+    // re-degrades to "unsynced"), so verify the flags against Qdrant
+    // first: confirmed vectors flip without re-embedding; anything still
+    // unconfirmed is handed to the bounded background reconciliation and
+    // reported with the true count. This runs whenever drift detection
+    // found no drift, whatever the surplus-orphan state: a failed orphan
+    // prune must not skip the flag check and leave unsynced rows with
+    // nothing working on them.
+    if (outcome.driftedCount === 0) {
       const staleFlags = this.storage.sqlite.countUnsyncedVectors();
       if (staleFlags > 0) {
-        const flags = await this.storage.reconcileVectorSyncFlags({
-          batchSize: 100,
-          timeoutMs: BackupService.BACKGROUND_RECONCILE_TIMEOUT_MS,
-          maxBatches: BackupService.BACKGROUND_RECONCILE_MAX_BATCHES,
-        });
+        let flags: Awaited<ReturnType<StorageManager['reconcileVectorSyncFlags']>>;
+        try {
+          flags = await this.storage.reconcileVectorSyncFlags({
+            batchSize: 100,
+            timeoutMs: BackupService.BACKGROUND_RECONCILE_TIMEOUT_MS,
+            maxBatches: BackupService.BACKGROUND_RECONCILE_MAX_BATCHES,
+          });
+        } catch (err) {
+          // The restored database is already active, and this pass runs
+          // after the lifecycle lock is released — a concurrent lifecycle
+          // operation (a second restore) can make its flag writes throw.
+          // That must not surface as "Backup restore failed"; degrade like
+          // the drift-detection step above.
+          return this.toPendingVectorReconciliation(err, 'backup_restore_vector_stale_flags_pending');
+        }
         const remaining = this.storage.sqlite.countUnsyncedVectors();
         this.logger?.info({
           event: 'backup_restore_vector_stale_flags',
@@ -618,7 +625,11 @@ export class BackupService {
             unsynced_vectors: remaining,
             message: `Restore activated SQLite metadata; drift detection found every vector present in Qdrant, ` +
               `but ${remaining} memor${remaining === 1 ? 'y is' : 'ies are'} still flagged unsynced in the restored ` +
-              `image and are being reconciled in the background.`,
+              `image and are being reconciled in the background` +
+              (surplusRemaining > 0
+                ? `; ${surplusRemaining} vector-only orphan point(s) from a previous state could not be pruned and remain retryable work`
+                : '') +
+              '.',
           };
         }
       } else {
@@ -629,6 +640,22 @@ export class BackupService {
       // nothing to reconcile, so a later health poll must not keep
       // reporting a stale cause from before this restore ran.
       this.storage.sqlite.setVectorDriftState(null);
+      if (surplusRemaining > 0) {
+        // Task 3.2: unresolved vector-only orphan work (a surplus delete
+        // that failed) must keep the restore result degraded/retryable even
+        // when there is nothing unsynced on the SQLite side — "semantic
+        // readiness" is not healthy while an orphan can still surface via
+        // the cross-device search fallback. The remaining work is a
+        // Qdrant-side delete retry, not a re-embed, so no background
+        // reconciliation is scheduled for it.
+        return {
+          status: 'degraded',
+          state: 'reconciling',
+          unsynced_vectors: this.storage.sqlite.countUnsyncedVectors(),
+          message: `Restore activated SQLite metadata; ${surplusRemaining} vector-only orphan point(s) ` +
+            `from a previous state could not be pruned and remain retryable work.`,
+        };
+      }
       return {
         status: 'healthy',
         state: 'reconciled',

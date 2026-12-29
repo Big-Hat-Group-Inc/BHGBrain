@@ -4577,9 +4577,10 @@ Cuando se pasa `device_id`, `device_id_filter` contiene ese ID y `all_devices` e
 ```
 
 **Notas:**
-- `verified` cuenta las filas cuyo vector existente en Qdrant fue confirmado (checksum y marca de embedding coincidentes) y cuya marca `vector_synced` se activó — sin ninguna llamada al proveedor de embeddings por ellas.
+- `verified` cuenta las filas cuyo vector existente en Qdrant fue confirmado (checksum y marca de embedding coincidentes) y cuya marca `vector_synced` se activó — sin ninguna llamada al proveedor de embeddings por ellas (antes de activar la marca también se escribe el payload de metadatos actual del punto, de modo que un payload quedado obsoleto por una actualización de metadatos fallida se actualiza en lugar de quedar oculto tras la marca).
 - `re_embedded` cuenta las filas cuyo vector faltaba realmente o tenía drift, y se reconstruyó a partir del contenido de SQLite en la misma ejecución.
-- La pasada de verificación está acotada (tamaño de lote, tiempo y tope de lotes) y es reanudable: una ejecución interrumpida simplemente retoma las filas sin sincronizar restantes en la siguiente invocación.
+- `failed` cuenta solo las filas que la pasada de reconstrucción no pudo re-embeber: las filas cuya lectura de marcas falló en la verificación permanecen sin sincronizar y son reintentadas por la pasada de reconstrucción en la misma ejecución, así que nunca se cuentan dos veces.
+- La pasada de verificación está acotada (tamaño de lote, tiempo y tope de lotes) y es reanudable: una ejecución interrumpida simplemente retoma las filas sin sincronizar restantes en la siguiente invocación. La pasada de reconstrucción posterior se ejecuta con los mismos límites (60 s / 500 lotes) e informa del progreso a lo largo de ambas pasadas.
 - Disponible desde la CLI independientemente de `security.expose_admin_tools`: `bhgbrain repair --reconcile [--batch-size <n>] [--dry-run]`.
 
 ---
@@ -4968,7 +4969,7 @@ La copia de seguridad se almacena en el directorio de datos (`%LOCALAPPDATA%\BHG
 
 ### Semántica de Eliminación de Colecciones
 
-`collections.delete` rechaza las colecciones no vacías por defecto. Usa `force: true` para anular esto:
+`collections.delete` rechaza las colecciones no vacías por defecto — y aquí «no vacía» cuenta cada fila no archivada, incluidas las filas expiradas o `deletion_pending` a la espera de la limpieza de retención, que una eliminación sin `force` de otro modo borraría definitivamente antes de que la retención pudiera archivarlas. Usa `force: true` para anularlo. Una eliminación sin `force` también vuelve a comprobar después de eliminar la colección de Qdrant: las filas que llegaron durante ese paso se conservan (marcadas como no sincronizadas) y la eliminación se rechaza, exactamente como con una colección no vacía:
 
 ```json
 {
