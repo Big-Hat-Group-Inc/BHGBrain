@@ -32,7 +32,7 @@ describe('Qdrant payload round-trip: hydration and search fallback agree (task 3
     type: 'episodic',
     tags: ['round-trip', 'fixture'],
     retention_tier: 'T1',
-    expires_at: '2027-01-01T00:00:00.000Z',
+    expires_at: '2999-12-31T00:00:00.000Z',
     device_id: 'device-round-trip',
     created_at: '2026-01-01T00:00:00.000Z',
     origin: { session_id: 'sess-round-trip', tool: 'claude-code' },
